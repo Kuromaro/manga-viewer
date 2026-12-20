@@ -5,6 +5,8 @@
 Windows 環境に最適化された、超高速・超軽量・低負荷な漫画・コミックビューアーです（ZIP, CBZ, 7z, CB7, EPUB, PDF, MP4, M4V, WebM 対応）。  
 **Rust + GPUI (DirectX 11)** による完全ネイティブ UI とゼロコピーアーカイブ処理により、大規模本棚や HDD 環境でも瞬時に起動し、軽快に閲覧できます。
 
+<img src="docs/screenshot-shelf.jpg" width="600" alt="Manga Viewer 本棚画面">
+
 ---
 
 ## 🌟 主な特徴
@@ -110,10 +112,19 @@ Windows 環境に最適化された、超高速・超軽量・低負荷な漫画
 
 ## 📥 ダウンロード / インストール
 
-1. GitHub の **Releases** ページから最新の `manga-viewer-v*-windows-x64.zip` をダウンロードします。
-2. 任意のフォルダに展開し、`manga-viewer.exe` を起動します。
+GitHub の **Releases** ページから、用途に合わせて以下をダウンロードできます。
 
-- **ポータブル設計**: インストーラーは不要です。設定ファイル（`settings.toml`）とキャッシュ（`cache/`）はデフォルトで実行ファイルと同じフォルダに保存されます（書き込み権限がない場所では `%APPDATA%` 等のユーザー領域を使用します）。
+### インストーラー版（推奨）
+1. 最新の `manga-viewer-v*-windows-x64-setup.exe` をダウンロードして実行します。
+2. インストール時に「現在のユーザーのみ（`%LOCALAPPDATA%\Programs`）」または「すべてのユーザー（`Program Files`）」を選択できます。
+   - 設定ファイル（`settings.toml`）とキャッシュ（`cache/`）は `%LOCALAPPDATA%\MangaViewer` に保存されます。
+   - ファイル関連付け・右クリックメニュー登録は行いません。アンインストール時も設定・キャッシュは保持されます。
+
+### ポータブル版
+1. 最新の `manga-viewer-v*-windows-x64.zip` をダウンロードします。
+2. 任意のフォルダに展開し、`manga-viewer.exe` を起動します。
+   - 設定ファイル（`settings.toml`）とキャッシュ（`cache/`）は実行ファイルと同じフォルダに保存されます（書き込み権限がない場所では `%LOCALAPPDATA%\MangaViewer` を使用します）。
+
 - **Windows SmartScreen の警告について**: リリースバイナリはコード署名されていないため、初回起動時に「Windows によって PC が保護されました」と表示される場合があります。配布元の SHA-256 チェックサム（`SHA256SUMS.txt`）を確認のうえ、「詳細情報」→「実行」で起動できます。
 
 ### 必要環境
@@ -142,6 +153,13 @@ cargo test --workspace --locked
 cargo build --release -p manga-viewer --locked
 ```
 ビルドが完了すると、`target/release/manga-viewer.exe` にアイコン埋め込み済みのスタンドアロン実行ファイルが生成されます。
+
+---
+
+## 🤝 コントリビューション方針
+- **プルリクエスト (PR)**: 現在、外部からのプルリクエストは受け付けていません。
+- **Issues**: **バグ報告のみ** 受け付けています。可能な範囲で再現手順・発生時の環境（Windows バージョン・対象ファイル形式など）を添えてください。
+- **Fork / 改変**: 本プロジェクトはデュアルライセンス（MIT OR Apache-2.0）で提供されているため、ライセンス条件の範囲内で自由に fork・改変・再配布していただけます。
 
 ---
 

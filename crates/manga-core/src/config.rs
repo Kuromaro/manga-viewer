@@ -356,19 +356,30 @@ pub struct StoragePaths {
 }
 
 impl StoragePaths {
+    /// インストーラー配置版であることを示すマーカーファイル名。
+    /// 実行ファイルと同階層にこのファイルが存在する場合、ポータブルモード判定を行わず OS 標準のユーザーデータ領域を使用する。
+    const INSTALLED_MARKER_FILE: &str = ".installed";
+
+    /// 指定ディレクトリにポータブルモード用の設定・キャッシュを保存してよいか判定する
+    fn should_use_portable_dir(exe_dir: &Path) -> bool {
+        !exe_dir.join(Self::INSTALLED_MARKER_FILE).exists()
+    }
+
     /// 実行ファイルのパスを基にストレージパスを解決する（ポータブル優先 & 多段フォールバック）
     pub fn resolve() -> Self {
-        // 1. 第1優先（ポータブル標準）: 実行ファイルと同階層に作成・書き込み可能かチェック
+        // 1. 第1優先（ポータブル標準）: インストールマーカーがなく、実行ファイルと同階層に作成・書き込み可能かチェック
         if let Ok(exe_path) = std::env::current_exe() {
             if let Some(exe_dir) = exe_path.parent() {
-                let portable_cache = exe_dir.join("cache");
-                if Self::can_write_to_dir(exe_dir) && Self::can_write_to_dir(&portable_cache) {
-                    return Self {
-                        base_dir: exe_dir.to_path_buf(),
-                        settings_file: exe_dir.join("settings.toml"),
-                        cache_dir: portable_cache,
-                        is_portable: true,
-                    };
+                if Self::should_use_portable_dir(exe_dir) {
+                    let portable_cache = exe_dir.join("cache");
+                    if Self::can_write_to_dir(exe_dir) && Self::can_write_to_dir(&portable_cache) {
+                        return Self {
+                            base_dir: exe_dir.to_path_buf(),
+                            settings_file: exe_dir.join("settings.toml"),
+                            cache_dir: portable_cache,
+                            is_portable: true,
+                        };
+                    }
                 }
             }
         }
@@ -787,5 +798,14 @@ mod tests {
         assert!(!cfg.toggle_search_bookmark("favorite"));
         assert!(!cfg.is_search_bookmarked("favorite"));
         assert_eq!(cfg.search_history.first().map(String::as_str), Some("favorite"));
+    }
+
+    #[test]
+    fn test_installed_marker_disables_portable_mode() {
+        let dir = tempdir().unwrap();
+        assert!(StoragePaths::should_use_portable_dir(dir.path()));
+
+        fs::write(dir.path().join(StoragePaths::INSTALLED_MARKER_FILE), "").unwrap();
+        assert!(!StoragePaths::should_use_portable_dir(dir.path()));
     }
 }

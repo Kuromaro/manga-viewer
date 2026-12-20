@@ -5,6 +5,8 @@
 A fast, lightweight, low-overhead native manga and comic viewer optimized for Windows (supporting ZIP, CBZ, 7z, CB7, EPUB, PDF, MP4, M4V, and WebM).  
 Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it launches instantly and runs smoothly even with large libraries and HDD storage.
 
+<img src="docs/screenshot-shelf.jpg" width="600" alt="Manga Viewer shelf view">
+
 ---
 
 ## 🌟 Key Features
@@ -46,10 +48,19 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 
 ## 📥 Download / Installation
 
-1. Download the latest `manga-viewer-v*-windows-x64.zip` from the GitHub **Releases** page.
-2. Extract it to any folder and run `manga-viewer.exe`.
+Download either package from the GitHub **Releases** page:
 
-- **Portable design**: No installer is required. Settings (`settings.toml`) and cache (`cache/`) are stored next to the executable by default (falling back to user app data directories if the folder is not writable).
+### Installer (Recommended)
+1. Download and run the latest `manga-viewer-v*-windows-x64-setup.exe`.
+2. Choose **Current user only** (`%LOCALAPPDATA%\Programs`) or **All users** (`Program Files`) during setup.
+   - Settings (`settings.toml`) and cache (`cache/`) are stored in `%LOCALAPPDATA%\MangaViewer`.
+   - No file associations or shell context-menu entries are registered. Settings and cache are preserved on uninstall.
+
+### Portable Archive
+1. Download the latest `manga-viewer-v*-windows-x64.zip`.
+2. Extract it to any folder and run `manga-viewer.exe`.
+   - Settings (`settings.toml`) and cache (`cache/`) are stored next to the executable (falling back to `%LOCALAPPDATA%\MangaViewer` if the folder is not writable).
+
 - **Windows SmartScreen notice**: Because release binaries are unsigned, Windows may show a "Windows protected your PC" prompt on first launch. After verifying the SHA-256 checksum (`SHA256SUMS.txt`), click **More info** → **Run anyway**.
 
 ### System Requirements
@@ -142,6 +153,13 @@ cargo test --workspace --locked
 cargo build --release -p manga-viewer --locked
 ```
 After the build completes, the standalone executable with embedded icon is generated at `target/release/manga-viewer.exe`.
+
+---
+
+## 🤝 Contributing Policy
+- **Pull Requests**: This repository does not currently accept external pull requests.
+- **Issues**: Only **bug reports** are accepted. When reporting an issue, please include reproduction steps and environment details (such as Windows version and file format) if possible.
+- **Forks & Modifications**: Since this project is dual-licensed under MIT OR Apache-2.0, you are free to fork, modify, and redistribute it in accordance with the license terms.
 
 ---
 

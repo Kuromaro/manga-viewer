@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [v2.6.0] - 2026-12-20
+
+### ✨ 新機能
+- **Inno Setup インストーラーの追加**:
+  - Windows 向けの Inno Setup インストーラー（`manga-viewer-v*-windows-x64-setup.exe`）を追加し、インストール時に「現在のユーザーのみ（`%LOCALAPPDATA%\Programs`）」と「すべてのユーザー（`Program Files`）」を選択できるようにしました（日本語／英語 UI 自動選択、スタートメニュー登録、デスクトップショートカット任意選択、既存インスタンス起動検知）。
+  - ファイル関連付け・右クリック連携は含まず、アンインストール時は `%LOCALAPPDATA%\MangaViewer` の設定・キャッシュを保持します。
+  - 既存のポータブル版 `.zip` も引き続き配布し、`SHA256SUMS.txt` に両ファイルのチェックサムを記録します。
+- **インストール版マーカー（`.installed`）の対応 (`manga-core` `v5.1.0`)**:
+  - 実行ファイルと同階層に `.installed` マーカーが存在する場合、書き込み権限の有無にかかわらずポータブルモード判定をスキップし、`%LOCALAPPDATA%\MangaViewer` を使用するよう `StoragePaths::resolve()` を更新しました。
+
 ## [v2.5.2] - 2026-12-20
 
 ### 🐛 UI/UX 改善

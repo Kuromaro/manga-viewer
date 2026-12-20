@@ -28,13 +28,21 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p manga-viewer --locked
 
-      - name: Package release archive
+      - name: Ensure Inno Setup is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Package portable archive and installer
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
           if (-not $tag -or $tag -eq "main") {
             $tag = "dev"
           }
+          $appVersion = if ($tag -match '^v?(\d+\.\d+\.\d+)') { $Matches[1] } else { "0.0.0" }
           $stageDir = "dist/manga-viewer-$tag-windows-x64"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
@@ -45,11 +53,32 @@ jobs:
           Copy-Item "LICENSE-MIT" "$stageDir/"
           Copy-Item "LICENSE-APACHE" "$stageDir/"
 
-          $zipPath = "dist/manga-viewer-$tag-windows-x64.zip"
+          # 1. ポータブル版 ZIP（.installed を含めない）
+          $zipName = "manga-viewer-$tag-windows-x64.zip"
+          $zipPath = "dist/$zipName"
           Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -Force
 
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-          "$hash  manga-viewer-$tag-windows-x64.zip" | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
+          # 2. インストーラー EXE（.installed を含めて AppData 保存を強制）
+          New-Item -ItemType File -Force -Path "$stageDir/.installed" | Out-Null
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          $stageDirAbs = (Resolve-Path $stageDir).Path
+          $distDirAbs = (Resolve-Path "dist").Path
+          & $iscc "/DAppVersion=$appVersion" "/DAppTag=$tag" "/DStageDir=$stageDirAbs" "/DOutputDir=$distDirAbs" "installer/manga-viewer.iss"
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+          $setupName = "manga-viewer-$tag-windows-x64-setup.exe"
+          $setupPath = "dist/$setupName"
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          $setupHash = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$zipHash  $zipName",
+            "$setupHash  $setupName"
+          ) | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
 
       - name: Upload release artifacts
         if: startsWith(github.ref, 'refs/tags/')
@@ -58,6 +87,7 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.zip
+            dist/*.exe
             dist/SHA256SUMS.txt
 
       - name: Upload workflow artifact (manual run)
@@ -67,4 +97,5 @@ jobs:
           name: manga-viewer-windows-x64
           path: |
             dist/*.zip
+            dist/*.exe
             dist/SHA256SUMS.txt
