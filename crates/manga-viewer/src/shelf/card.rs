@@ -74,8 +74,24 @@ pub(super) fn render_book_card(
 
     let dup_overlay = dup_badge.map(|db| render_duplicate_badges(db, theme));
 
+    let hover_contact_shadow = BoxShadow {
+        color: hsla(0., 0., 0., if theme.is_dark { 0.35 } else { 0.14 }),
+        offset: point(px(0.), px(4.)),
+        blur_radius: px(8.),
+        spread_radius: px(0.),
+        inset: false,
+    };
+    let hover_ambient_shadow = BoxShadow {
+        color: hsla(0., 0., 0., if theme.is_dark { 0.50 } else { 0.22 }),
+        offset: point(px(0.), px(12.)),
+        blur_radius: px(28.),
+        spread_radius: px(0.),
+        inset: false,
+    };
+
     div()
         .id(("book-card", pos))
+        .relative()
         .flex()
         .flex_col()
         .w(px(card_width))
@@ -97,13 +113,8 @@ pub(super) fn render_book_card(
                     spread_radius: px(3.),
                     inset: false,
                 },
-                BoxShadow {
-                    color: hsla(0., 0., 0., if theme.is_dark { 0.4 } else { 0.16 }),
-                    offset: point(px(0.), px(6.)),
-                    blur_radius: px(16.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
+                hover_contact_shadow.clone(),
+                hover_ambient_shadow.clone(),
             ];
             el.border_2()
                 .border_color(theme.accent)
@@ -115,24 +126,31 @@ pub(super) fn render_book_card(
                     inset: false,
                 }])
                 .hover(move |s| {
-                    s.bg(theme.card_hover)
+                    s.top(px(-4.))
+                        .bg(theme.card_hover)
                         .border_color(theme.accent_hover)
                         .shadow(hover_shadow)
                 })
         })
         .when(!is_selected, |el| {
-            let hover_shadow = vec![BoxShadow {
-                color: hsla(0., 0., 0., if theme.is_dark { 0.4 } else { 0.16 }),
-                offset: point(px(0.), px(6.)),
-                blur_radius: px(16.),
-                spread_radius: px(0.),
-                inset: false,
-            }];
+            // レイアウトシフト 0 でフォーカス青枠（2px）と同じ太さに見せるため外側 1px リングを重ねる
+            let hover_shadow = vec![
+                BoxShadow {
+                    color: theme.border_hover.into(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(1.),
+                    inset: false,
+                },
+                hover_contact_shadow.clone(),
+                hover_ambient_shadow.clone(),
+            ];
             el.border_1()
                 .border_color(theme.border)
                 .shadow_sm()
                 .hover(move |s| {
-                    s.bg(theme.card_hover)
+                    s.top(px(-4.))
+                        .bg(theme.card_hover)
                         .border_color(theme.border_hover)
                         .shadow(hover_shadow)
                 })
