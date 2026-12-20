@@ -666,10 +666,12 @@ impl MangaArchive {
                         max_size: MAX_ENTRY_UNCOMPRESSED_SIZE,
                     });
                 }
+                let data_start_opt = zip_file.data_start();
                 let is_stored = zip_file.compression() == ::zip::CompressionMethod::Stored
-                    && zip_file.compressed_size() == size;
+                    && zip_file.compressed_size() == size
+                    && data_start_opt.is_some();
                 let loc = zip::ZipEntryLocation {
-                    data_start: zip_file.data_start(),
+                    data_start: data_start_opt.unwrap_or(0),
                     uncompressed_size: size,
                     is_stored,
                     crc32: zip_file.crc32(),
@@ -777,10 +779,12 @@ impl MangaArchive {
                         })?;
                         let zip_file = zip_guard.by_name(&entry.name)?;
                         let size = zip_file.size();
+                        let data_start_opt = zip_file.data_start();
                         let is_stored = zip_file.compression() == ::zip::CompressionMethod::Stored
-                            && zip_file.compressed_size() == size;
+                            && zip_file.compressed_size() == size
+                            && data_start_opt.is_some();
                         let resolved = zip::ZipEntryLocation {
-                            data_start: zip_file.data_start(),
+                            data_start: data_start_opt.unwrap_or(0),
                             uncompressed_size: size,
                             is_stored,
                             crc32: zip_file.crc32(),
@@ -933,10 +937,12 @@ impl MangaArchive {
                             Err(_) => continue,
                         };
                         let size = zip_file.size();
+                        let data_start_opt = zip_file.data_start();
                         let is_stored = zip_file.compression() == ::zip::CompressionMethod::Stored
-                            && zip_file.compressed_size() == size;
+                            && zip_file.compressed_size() == size
+                            && data_start_opt.is_some();
                         let loc = zip::ZipEntryLocation {
-                            data_start: zip_file.data_start(),
+                            data_start: data_start_opt.unwrap_or(0),
                             uncompressed_size: size,
                             is_stored,
                             crc32: zip_file.crc32(),

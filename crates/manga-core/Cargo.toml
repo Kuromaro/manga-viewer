@@ -1,6 +1,6 @@
 [package]
 name = "manga-core"
-version = "5.1.0"
+version = "5.1.1"
 edition = "2021"
 description = "Core engine for manga viewer (ZIP/CBZ/7z/CB7/EPUB/PDF parsing, spread layout, thumbnail caching, natural sorting)"
 authors = ["Kuromaro"]
@@ -11,8 +11,8 @@ license = "MIT OR Apache-2.0"
 # ゼロコピーI/O・メモリストリーム
 memmap2 = "0.9"
 
-# ZIPアーカイブ展開（展開前エントリサイズチェック・SIMD zlib-rs 高速展開対応）
-zip = { version = "2.2", default-features = false, features = ["deflate-flate2", "flate2"] }
+# ZIPアーカイブ展開（展開前エントリサイズチェック・flate2 高速展開対応）
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 
 # 7z/CB7アーカイブ展開 (Pure Rust)
 sevenz-rust2 = { version = "0.25", default-features = false, features = ["aes256", "bzip2", "ppmd"] }

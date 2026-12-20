@@ -48,7 +48,7 @@ pub const RUST_THIRD_PARTY_LICENSES: &[RustCrateLicense] = &[
     },
     RustCrateLicense {
         name: "zip",
-        version: "2.6.1",
+        version: "9.10.0",
         license: "MIT",
         description: "ZIP / CBZ / EPUB アーカイブ解析・展開",
     },

@@ -109,7 +109,8 @@ pub(crate) fn open_zip_archive_cached(
     let mut ugoira_entry_name: Option<String> = None;
 
     // Central Directory のファイル名キャッシュのみを走査（ディスクシーク 0 回）
-    for name in zip.file_names() {
+    for name in zip.file_names().flatten() {
+        let name = name.as_ref();
         if is_macos_system_entry(name) {
             continue;
         }
@@ -204,7 +205,8 @@ pub fn open_zip_archive(
     let mut ugoira_entry_name: Option<String> = None;
 
     // Central Directory のファイル名キャッシュのみを走査（ディスクシーク 0 回）
-    for name in zip.file_names() {
+    for name in zip.file_names().flatten() {
+        let name = name.as_ref();
         if is_macos_system_entry(name) {
             continue;
         }
@@ -378,15 +380,17 @@ pub fn extract_first_zip_image_fast(path: &Path, is_epub: bool) -> CoreResult<Ve
             .map(|(first_name, _)| first_name)
             .or_else(|| {
                 zip.file_names()
-                    .filter(|name| is_valid_static_image_entry(name))
-                    .min_by(|a, b| natural_compare(a, b))
-                    .map(|s| s.to_string())
+                    .flatten()
+                    .filter(|name| is_valid_static_image_entry(name.as_ref()))
+                    .min_by(|a, b| natural_compare(a.as_ref(), b.as_ref()))
+                    .map(|s| s.into_owned())
             })
     } else {
         zip.file_names()
-            .filter(|name| is_valid_static_image_entry(name))
-            .min_by(|a, b| natural_compare(a, b))
-            .map(|s| s.to_string())
+            .flatten()
+            .filter(|name| is_valid_static_image_entry(name.as_ref()))
+            .min_by(|a, b| natural_compare(a.as_ref(), b.as_ref()))
+            .map(|s| s.into_owned())
     };
 
     if let Some(name) = target_name {
@@ -418,9 +422,10 @@ pub fn extract_first_zip_video_fast(path: &Path) -> CoreResult<Option<Vec<u8>>> 
 
     let target_name = zip
         .file_names()
-        .filter(|name| is_video_entry(name))
-        .min_by(|a, b| natural_compare(a, b))
-        .map(|s| s.to_string());
+        .flatten()
+        .filter(|name| is_video_entry(name.as_ref()))
+        .min_by(|a, b| natural_compare(a.as_ref(), b.as_ref()))
+        .map(|s| s.into_owned());
 
     if let Some(name) = target_name {
         let mut file_entry = zip.by_name(&name)?;
@@ -458,9 +463,10 @@ pub fn extract_first_zip_video_range(
 
     let target_name = zip
         .file_names()
-        .filter(|name| is_video_entry(name))
-        .min_by(|a, b| natural_compare(a, b))
-        .map(|s| s.to_string());
+        .flatten()
+        .filter(|name| is_video_entry(name.as_ref()))
+        .min_by(|a, b| natural_compare(a.as_ref(), b.as_ref()))
+        .map(|s| s.into_owned());
 
     let Some(name) = target_name else {
         return Ok(None);
@@ -476,11 +482,12 @@ pub fn extract_first_zip_video_range(
                 max_size: MAX_VIDEO_UNCOMPRESSED_SIZE,
             });
         }
+        let data_start_opt = raw_entry.data_start();
         let is_stored = raw_entry.compression() == CompressionMethod::Stored
             && raw_entry.compressed_size() == size;
         if is_stored {
-            Some(ZipEntryLocation {
-                data_start: raw_entry.data_start(),
+            data_start_opt.map(|data_start| ZipEntryLocation {
+                data_start,
                 uncompressed_size: size,
                 is_stored: true,
                 crc32: raw_entry.crc32(),
@@ -569,7 +576,8 @@ pub(crate) fn prefetch_zip_cover_bytes(path: &Path) -> CoreResult<ZipPrefetchedC
     let mut min_video_entry: Option<String> = None;
     let mut has_ugoira = false;
 
-    for name in zip.file_names() {
+    for name in zip.file_names().flatten() {
+        let name = name.as_ref();
         if is_macos_system_entry(name) {
             continue;
         }

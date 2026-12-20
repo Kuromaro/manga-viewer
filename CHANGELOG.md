@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [v2.6.1] - 2026-12-20
+
+### 🔒 セキュリティ修正
+- **`zip` クレートを `9.10.0` へ更新 (`manga-core` `v5.1.1`)**:
+  - Dependabot で報告されていた `zip` クレートの脆弱性 6 件（critical 2 / high 2 / moderate 2、修正版 `9.0.5`）を解消するため、`zip` を `2.6.1` → `9.10.0` へ更新しました。
+  - `zip 9.x` の API 変更（`file_names()` の `Result<Cow<'_, str>, ZipError>` 化および `data_start()` の `Option<u64>` 化）に対応し、サードパーティライセンス一覧（`settings/licenses.rs`）も同期しました。
+
 ## [v2.6.0] - 2026-12-20
 
 ### ✨ 新機能

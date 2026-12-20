@@ -262,7 +262,8 @@ fn parse_epub_opf_internal<R: Read + std::io::Seek>(
     let mut norm_to_actual: HashMap<String, String> = HashMap::new();
     let mut fallback_opf: Option<String> = None;
 
-    for name in zip.file_names() {
+    for name in zip.file_names().flatten() {
+        let name = name.as_ref();
         if super::is_macos_system_entry(name) {
             continue;
         }
@@ -604,7 +605,8 @@ pub fn resolve_epub_first_image_fast<R: Read + std::io::Seek>(
         EpubOpfResult::Full(_) => return None,
     };
 
-    for name in zip.file_names() {
+    for name in zip.file_names().flatten() {
+        let name = name.as_ref();
         if super::is_valid_static_image_entry(name) && normalize_zip_entry_path(name) == first_norm {
             return Some((name.to_string(), spine_count));
         }
