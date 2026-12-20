@@ -129,6 +129,7 @@ GitHub の **Releases** ページから、用途に合わせて以下をダウ�
 
 ### 必要環境
 - Windows 10 / 11 (64-bit)
+- [Microsoft Visual C++ 再頒布可能パッケージ (x64)](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist)（起動時に `VCRUNTIME140.dll` が見つからないエラーが表示される場合にインストールしてください）
 
 ---
 

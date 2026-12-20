@@ -65,6 +65,7 @@ Download either package from the GitHub **Releases** page:
 
 ### System Requirements
 - Windows 10 / 11 (64-bit)
+- [Microsoft Visual C++ Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) (required if you see a missing `VCRUNTIME140.dll` error on launch)
 
 ---
 

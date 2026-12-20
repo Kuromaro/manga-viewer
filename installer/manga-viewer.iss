@@ -68,6 +68,13 @@ LicenseFile={#StageDir}\LICENSE-MIT
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[LangOptions]
+; 非日本語システムロケールや Windows サンドボックスでの豆腐 (□) 対策として日本語フォントを明示指定
+japanese.DialogFontName=Yu Gothic UI
+japanese.DialogFontSize=9
+japanese.WelcomeFontName=Yu Gothic UI
+japanese.TitleFontName=Yu Gothic UI
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
