@@ -1,0 +1,791 @@
+//! アプリケーション設定、キー/マウスバインド、ポータブル対応のパス解決および永続化モジュール。
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CoreError, CoreResult};
+use crate::layout::ViewMode;
+use crate::library::SortOrder;
+
+/// 外観テーマ
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeMode {
+    /// OS のシステムテーマに追従
+    #[default]
+    System,
+    /// ダークテーマ
+    Dark,
+    /// ライトテーマ
+    Light,
+}
+
+/// ウィンドウ表示状態
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowState {
+    /// ウィンドウ左上の X 座標（物理ピクセル）
+    pub x: i32,
+    /// ウィンドウ左上の Y 座標（物理ピクセル）
+    pub y: i32,
+    /// ウィンドウの幅（物理ピクセル）
+    pub width: u32,
+    /// ウィンドウの高さ（物理ピクセル）
+    pub height: u32,
+    /// 最大化状態かどうか
+    pub is_maximized: bool,
+}
+
+/// マウス操作アクション
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseAction {
+    /// 割り当てなし
+    None,
+    /// 次のスプレッド（ページ）へ進む
+    NextPage,
+    /// 前のスプレッド（ページ）へ戻る
+    PrevPage,
+    /// 見開きを1ページ分だけずらす
+    StepNextPage,
+    /// 次の書籍へ移動
+    NextBook,
+    /// 前の書籍へ移動
+    PrevBook,
+    /// フルスクリーン表示を切り替え
+    ToggleFullscreen,
+    /// 本棚画面へ戻る
+    BackToShelf,
+    /// 表示モード（見開き / 単ページ）を循環切り替え
+    CycleViewMode,
+    /// 現在のページを表紙位置として設定
+    SetCoverPage,
+    /// 最初のスプレッドへ移動
+    FirstSpread,
+    /// 最後のスプレッドへ移動
+    LastSpread,
+}
+
+/// マウス操作設定
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MouseBindings {
+    /// ホイール下回転時のアクション
+    pub wheel_down: MouseAction,
+    /// ホイール上回転時のアクション
+    pub wheel_up: MouseAction,
+    /// 中クリック時のアクション
+    pub middle_click: MouseAction,
+    /// 右クリック時のアクション
+    pub right_click: MouseAction,
+    /// マウスサイドボタン（戻る）時のアクション
+    pub side_back: MouseAction,
+    /// マウスサイドボタン（進む）時のアクション
+    pub side_forward: MouseAction,
+}
+
+impl Default for MouseBindings {
+    fn default() -> Self {
+        Self {
+            wheel_down: MouseAction::NextPage,
+            wheel_up: MouseAction::PrevPage,
+            middle_click: MouseAction::ToggleFullscreen,
+            right_click: MouseAction::BackToShelf,
+            side_back: MouseAction::PrevBook,
+            side_forward: MouseAction::NextBook,
+        }
+    }
+}
+
+/// キーバインド設定（各アクションにつき複数キーを保持、UI上は最大2つまで割り当て）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyBindings {
+    /// リーダー：次のページへ進むキー一覧
+    pub viewer_next_page: Vec<String>,
+    /// リーダー：前のページへ戻るキー一覧
+    pub viewer_prev_page: Vec<String>,
+    /// リーダー：見開きを1ページずらすキー一覧
+    pub viewer_step_next_page: Vec<String>,
+    /// リーダー：次の書籍へ移動するキー一覧
+    pub viewer_next_book: Vec<String>,
+    /// リーダー：前の書籍へ移動するキー一覧
+    pub viewer_prev_book: Vec<String>,
+    /// リーダー：フルスクリーンを切り替えるキー一覧
+    pub viewer_toggle_fullscreen: Vec<String>,
+    /// リーダー：本棚画面へ戻るキー一覧
+    pub viewer_back_to_shelf: Vec<String>,
+    /// リーダー：表示モードを切り替えるキー一覧
+    pub viewer_cycle_view_mode: Vec<String>,
+    /// リーダー：現在ページを表紙に設定するキー一覧
+    pub viewer_set_cover_page: Vec<String>,
+    /// リーダー：先頭スプレッドへ移動するキー一覧
+    pub viewer_first_spread: Vec<String>,
+    /// リーダー：最終スプレッドへ移動するキー一覧
+    pub viewer_last_spread: Vec<String>,
+    /// 本棚：検索バーにフォーカスするキー一覧
+    pub shelf_focus_search: Vec<String>,
+    /// 本棚：フォルダを再スキャンするキー一覧
+    pub shelf_refresh: Vec<String>,
+    /// 本棚：選択中の書籍をリネームするキー一覧
+    pub shelf_rename_book: Vec<String>,
+    /// 本棚：選択中の書籍を削除するキー一覧
+    pub shelf_delete_book: Vec<String>,
+    /// 本棚：選択中の書籍を開くキー一覧
+    pub shelf_open_book: Vec<String>,
+    /// 本棚：選択中の書籍をエクスプローラーで開くキー一覧
+    pub shelf_reveal_in_explorer: Vec<String>,
+}
+
+impl Default for KeyBindings {
+    fn default() -> Self {
+        Self {
+            viewer_next_page: vec!["Left".to_string(), "Space".to_string()], // 日本の漫画（右開き）では左キー/Spaceで次へ
+            viewer_prev_page: vec!["Right".to_string()],
+            viewer_step_next_page: vec!["s".to_string()],
+            viewer_next_book: vec!["PageDown".to_string(), "Down".to_string()],
+            viewer_prev_book: vec!["PageUp".to_string(), "Up".to_string()],
+            viewer_toggle_fullscreen: vec!["F11".to_string()],
+            viewer_back_to_shelf: vec!["Escape".to_string()],
+            viewer_cycle_view_mode: vec!["v".to_string()],
+            viewer_set_cover_page: vec!["t".to_string()],
+            viewer_first_spread: vec!["Home".to_string()],
+            viewer_last_spread: vec!["End".to_string()],
+            shelf_focus_search: vec!["/".to_string(), "Ctrl+F".to_string()],
+            shelf_refresh: vec!["F5".to_string()],
+            shelf_rename_book: vec!["F2".to_string()],
+            shelf_delete_book: vec!["Delete".to_string()],
+            shelf_open_book: vec!["Enter".to_string(), "Space".to_string()],
+            shelf_reveal_in_explorer: vec!["Ctrl+E".to_string()],
+        }
+    }
+}
+
+/// 最近開いたフォルダの履歴エントリ（フォルダごとの表示モード設定を含む）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentFolderEntry {
+    /// フォルダのパス
+    pub path: PathBuf,
+    /// このフォルダに対して記憶された表示モード
+    #[serde(default)]
+    pub view_mode: ViewMode,
+}
+
+impl RecentFolderEntry {
+    /// 指定されたパスと表示モードから [`RecentFolderEntry`] を生成する
+    pub fn new(path: PathBuf, view_mode: ViewMode) -> Self {
+        Self { path, view_mode }
+    }
+}
+
+/// アプリケーション設定構造体
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// 最後に開いたフォルダパス
+    pub last_opened_folder: Option<PathBuf>,
+    /// ユーザー指定のカスタムキャッシュディレクトリ
+    pub custom_cache_dir: Option<PathBuf>,
+    /// 本棚の並び替え順序
+    pub sort_order: SortOrder,
+    /// 外観テーマ
+    pub theme: ThemeMode,
+    /// 見開き表示モード
+    pub spread_mode: ViewMode,
+    /// 2ページ目が本文の場合に左側単独で開始するか（袖・見返し自動判別 / 見開き左右ズレ自動防止）
+    pub auto_left_second_page: bool,
+    /// 自動キーワード抽出から除外するNGワード
+    pub ng_keywords: Vec<String>,
+    /// 本棚の検索履歴（最大20件）
+    pub search_history: Vec<String>,
+    /// お気に入り検索キーワード一覧
+    pub search_bookmarks: Vec<String>,
+    /// キーバインド設定
+    pub key_bindings: KeyBindings,
+    /// マウス操作設定
+    pub mouse_bindings: MouseBindings,
+    /// ウィンドウ状態
+    pub window_state: Option<WindowState>,
+    /// 最近開いたフォルダ履歴（最大10件）
+    pub recent_folders: Vec<RecentFolderEntry>,
+}
+
+/// Windowsパス表記ゆれ（`\` と `/`）・末尾スラッシュ・大文字小文字を正規化したキー文字列を返す
+///
+/// # Examples
+///
+/// ```
+/// use std::path::Path;
+/// use manga_core::normalize_folder_path;
+///
+/// assert_eq!(normalize_folder_path(Path::new(r"C:\Manga\Shelf\")), "c:/manga/shelf");
+/// ```
+pub fn normalize_folder_path(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()
+}
+
+impl AppConfig {
+    /// 指定されたフォルダの表示モードを取得（履歴にあればその設定、なければ None）
+    pub fn find_folder_view_mode(&self, folder_path: &Path) -> Option<ViewMode> {
+        let target_norm = normalize_folder_path(folder_path);
+        for entry in &self.recent_folders {
+            if normalize_folder_path(&entry.path) == target_norm {
+                return Some(entry.view_mode);
+            }
+        }
+        None
+    }
+
+    /// 指定されたフォルダの表示モードを取得（履歴にあればその設定、なければアプリ全体のデフォルト）
+    pub fn get_folder_view_mode(&self, folder_path: &Path) -> ViewMode {
+        self.find_folder_view_mode(folder_path).unwrap_or(self.spread_mode)
+    }
+
+    /// 指定されたフォルダの表示モードを更新（履歴にあれば更新、なければ先頭に追加）
+    pub fn set_folder_view_mode(&mut self, folder_path: PathBuf, mode: ViewMode) {
+        let target_norm = normalize_folder_path(&folder_path);
+        if let Some(pos) = self.recent_folders.iter().position(|e| normalize_folder_path(&e.path) == target_norm) {
+            self.recent_folders[pos].view_mode = mode;
+        } else {
+            self.recent_folders.insert(0, RecentFolderEntry::new(folder_path, mode));
+            if self.recent_folders.len() > 10 {
+                self.recent_folders.truncate(10);
+            }
+        }
+    }
+
+    /// フォルダを開いた際に履歴に追加・先頭移動（既存の表示モード設定は維持）
+    pub fn touch_recent_folder(&mut self, folder_path: PathBuf) {
+        let existing_mode = self.get_folder_view_mode(&folder_path);
+        let target_norm = normalize_folder_path(&folder_path);
+        self.recent_folders.retain(|e| normalize_folder_path(&e.path) != target_norm);
+        self.recent_folders.insert(0, RecentFolderEntry::new(folder_path, existing_mode));
+        if self.recent_folders.len() > 10 {
+            self.recent_folders.truncate(10);
+        }
+    }
+
+    /// フォルダ履歴から削除
+    pub fn remove_recent_folder(&mut self, folder_path: &Path) {
+        let target_norm = normalize_folder_path(folder_path);
+        self.recent_folders.retain(|e| normalize_folder_path(&e.path) != target_norm);
+    }
+
+    /// 検索履歴へクエリを追加（空文字・お気に入り登録済みは無視・重複を排除して先頭移動・最大20件）
+    pub fn add_search_history(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || self.is_search_bookmarked(trimmed) {
+            return;
+        }
+        self.search_history.retain(|q| q != trimmed);
+        self.search_history.insert(0, trimmed.to_string());
+        if self.search_history.len() > 20 {
+            self.search_history.truncate(20);
+        }
+    }
+
+    /// 指定クエリを検索履歴から削除
+    pub fn remove_search_history(&mut self, query: &str) {
+        let trimmed = query.trim();
+        self.search_history.retain(|q| q != trimmed);
+    }
+
+    /// お気に入り検索キーワードをトグル（登録時は `true`、解除時は `false` を返す）
+    pub fn toggle_search_bookmark(&mut self, query: &str) -> bool {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.search_bookmarks.iter().position(|q| q == trimmed) {
+            self.search_bookmarks.remove(pos);
+            self.add_search_history(trimmed);
+            false
+        } else {
+            self.search_bookmarks.insert(0, trimmed.to_string());
+            self.search_history.retain(|q| q != trimmed);
+            true
+        }
+    }
+
+    /// 指定クエリがお気に入り検索に登録済みか判定
+    pub fn is_search_bookmarked(&self, query: &str) -> bool {
+        let trimmed = query.trim();
+        !trimmed.is_empty() && self.search_bookmarks.iter().any(|q| q == trimmed)
+    }
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            last_opened_folder: None,
+            recent_folders: Vec::new(),
+            sort_order: SortOrder::NameNatural,
+            theme: ThemeMode::default(),
+            spread_mode: ViewMode::Spread,
+            auto_left_second_page: true,
+            ng_keywords: vec![
+                "DL版".to_string(),
+                "電子書籍".to_string(),
+                "修正版".to_string(),
+                "1080p".to_string(),
+                "720p".to_string(),
+            ],
+            key_bindings: KeyBindings::default(),
+            mouse_bindings: MouseBindings::default(),
+            custom_cache_dir: None,
+            window_state: None,
+            search_history: Vec::new(),
+            search_bookmarks: Vec::new(),
+        }
+    }
+}
+
+/// ストレージパス解決器（ポータブルモード優先 & フォールバック）
+pub struct StoragePaths {
+    /// 設定・データを格納する基準ディレクトリ
+    pub base_dir: PathBuf,
+    /// `settings.toml` のフルパス
+    pub settings_file: PathBuf,
+    /// デフォルトのキャッシュディレクトリパス
+    pub cache_dir: PathBuf,
+    /// 実行ファイルと同階層を使用するポータブルモードで動作しているか
+    pub is_portable: bool,
+}
+
+impl StoragePaths {
+    /// 実行ファイルのパスを基にストレージパスを解決する（ポータブル優先 & 多段フォールバック）
+    pub fn resolve() -> Self {
+        // 1. 第1優先（ポータブル標準）: 実行ファイルと同階層に作成・書き込み可能かチェック
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                let portable_cache = exe_dir.join("cache");
+                if Self::can_write_to_dir(exe_dir) && Self::can_write_to_dir(&portable_cache) {
+                    return Self {
+                        base_dir: exe_dir.to_path_buf(),
+                        settings_file: exe_dir.join("settings.toml"),
+                        cache_dir: portable_cache,
+                        is_portable: true,
+                    };
+                }
+            }
+        }
+
+        // 2. 第2優先（AppData フォールバック）: %LOCALAPPDATA%\MangaViewer
+        if let Some(proj) = ProjectDirs::from("", "", "MangaViewer") {
+            let local_dir = proj.data_local_dir().to_path_buf();
+            let local_cache = local_dir.join("cache");
+            if Self::can_write_to_dir(&local_dir) && Self::can_write_to_dir(&local_cache) {
+                return Self {
+                    base_dir: local_dir.clone(),
+                    settings_file: local_dir.join("settings.toml"),
+                    cache_dir: local_cache,
+                    is_portable: false,
+                };
+            }
+        }
+
+        // 3. 最終フォールバック: システム一時ディレクトリ (%TEMP%\MangaViewer)
+        let temp_base = std::env::temp_dir().join("MangaViewer");
+        let temp_cache = temp_base.join("cache");
+        let _ = fs::create_dir_all(&temp_cache);
+        Self {
+            base_dir: temp_base.clone(),
+            settings_file: temp_base.join("settings.toml"),
+            cache_dir: temp_cache,
+            is_portable: false,
+        }
+    }
+
+    /// テスト用など、任意のディレクトリをベースにして解決する
+    pub fn from_custom_base(base_dir: impl AsRef<Path>, is_portable: bool) -> Self {
+        let base = base_dir.as_ref().to_path_buf();
+        Self {
+            base_dir: base.clone(),
+            settings_file: base.join("settings.toml"),
+            cache_dir: base.join("cache"),
+            is_portable,
+        }
+    }
+
+    /// ディレクトリを作成し、実際に書き込み権限があるか検証する
+    pub fn can_write_to_dir(dir: &Path) -> bool {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static WRITE_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        if !dir.exists() && fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        let seq = WRITE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let test_file = dir.join(format!(".write_test_{}_{}", std::process::id(), seq));
+        match File::create(&test_file) {
+            Ok(_) => {
+                let _ = fs::remove_file(test_file);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// ロック外で設定ファイルをアトミック書き込みするための準備済みペイロード
+pub struct PendingConfigWrite {
+    parent: PathBuf,
+    target: PathBuf,
+    toml: String,
+    save_seq: u64,
+    write_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    latest_written_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl PendingConfigWrite {
+    /// 設定 TOML を一時ファイル経由でアトミックにディスクへ書き込む
+    pub fn write_atomic(self) -> CoreResult<()> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // ロック解放後に別スレッドがより新しい設定を既に書き込んでいた場合は古いペイロードで上書きしない
+        let latest = self
+            .latest_written_seq
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if self.save_seq < latest {
+            return Ok(());
+        }
+
+        if !self.parent.exists() {
+            fs::create_dir_all(&self.parent)?;
+        }
+
+        static SAVE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SAVE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_file = self
+            .parent
+            .join(format!(".settings.toml.tmp.{}.{}", std::process::id(), seq));
+
+        let write_result = (|| -> CoreResult<()> {
+            let mut file = File::create(&tmp_file)?;
+            file.write_all(self.toml.as_bytes())?;
+            file.flush()?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_file, &self.target)?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_file);
+        } else {
+            self.latest_written_seq
+                .store(self.save_seq, std::sync::atomic::Ordering::SeqCst);
+        }
+        write_result
+    }
+}
+
+/// 設定ファイルの管理マネージャー
+pub struct ConfigManager {
+    paths: StoragePaths,
+    config: AppConfig,
+    cached_effective_cache_dir: PathBuf,
+    last_resolved_custom_cache_dir: Option<PathBuf>,
+    write_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    save_seq: std::sync::atomic::AtomicU64,
+    latest_written_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ConfigManager {
+    /// パス解決器を指定してマネージャーを初期化し、設定をロードする
+    pub fn new(paths: StoragePaths) -> Self {
+        let config = match Self::load_config_internal(&paths.settings_file) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!(
+                    "Failed to load settings.toml ({:?}): {}. Backing up corrupted file.",
+                    paths.settings_file, e
+                );
+                if paths.settings_file.exists() {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let backup = paths
+                        .settings_file
+                        .with_extension(format!("toml.corrupt.{}.bak", ts));
+                    let _ = fs::rename(&paths.settings_file, &backup);
+                }
+                AppConfig::default()
+            }
+        };
+        let cached_effective_cache_dir = Self::resolve_effective_cache_dir(&paths, &config);
+        let last_resolved_custom_cache_dir = config.custom_cache_dir.clone();
+        Self {
+            paths,
+            config,
+            cached_effective_cache_dir,
+            last_resolved_custom_cache_dir,
+            write_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            save_seq: std::sync::atomic::AtomicU64::new(0),
+            latest_written_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    /// 現在の設定を参照
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    /// 現在の設定を可変参照
+    pub fn config_mut(&mut self) -> &mut AppConfig {
+        &mut self.config
+    }
+
+    /// ストレージパス情報を参照
+    pub fn paths(&self) -> &StoragePaths {
+        &self.paths
+    }
+
+    /// デフォルトのキャッシュディレクトリ（ポータブルまたはフォールバック先）を取得
+    pub fn default_cache_dir(&self) -> PathBuf {
+        Self::resolve_default_cache_dir(&self.paths)
+    }
+
+    /// デフォルトのキャッシュディレクトリを解決（内部ヘルパー）
+    fn resolve_default_cache_dir(paths: &StoragePaths) -> PathBuf {
+        if StoragePaths::can_write_to_dir(&paths.cache_dir) {
+            return paths.cache_dir.clone();
+        }
+        let fallback = StoragePaths::resolve();
+        fallback.cache_dir
+    }
+
+    /// 実際に使用するキャッシュディレクトリを検証・解決（起動時および設定保存時のみ実行）
+    fn resolve_effective_cache_dir(paths: &StoragePaths, config: &AppConfig) -> PathBuf {
+        if let Some(ref custom) = config.custom_cache_dir {
+            if !custom.as_os_str().is_empty() {
+                let dir = if custom
+                    .file_name()
+                    .map(|n| n.to_string_lossy().eq_ignore_ascii_case("MangaViewerCache"))
+                    .unwrap_or(false)
+                {
+                    custom.clone()
+                } else {
+                    custom.join("MangaViewerCache")
+                };
+                if StoragePaths::can_write_to_dir(&dir) {
+                    return dir;
+                }
+            }
+        }
+        Self::resolve_default_cache_dir(paths)
+    }
+
+    /// キャッシュディレクトリパスを再計算して更新
+    pub fn update_effective_cache_dir(&mut self) {
+        self.cached_effective_cache_dir =
+            Self::resolve_effective_cache_dir(&self.paths, &self.config);
+        self.last_resolved_custom_cache_dir = self.config.custom_cache_dir.clone();
+    }
+
+    /// 実際に使用するキャッシュディレクトリを取得（キャッシュ済みパスを返し、HDDテスト書き込みを発生させない）
+    pub fn effective_cache_dir(&self) -> PathBuf {
+        self.cached_effective_cache_dir.clone()
+    }
+
+    /// 設定保存用の TOML ペイロードを準備する（`custom_cache_dir` が変更された場合のみディレクトリ検証・移行を実行）
+    /// 戻り値の [`PendingConfigWrite::write_atomic`] はロック解放後に呼び出すことで、並行するサムネイル配信を阻害しない。
+    pub fn prepare_save_payload(&mut self) -> CoreResult<PendingConfigWrite> {
+        if self.config.custom_cache_dir != self.last_resolved_custom_cache_dir {
+            self.update_effective_cache_dir();
+        }
+        let parent = self
+            .paths
+            .settings_file
+            .parent()
+            .ok_or_else(|| {
+                CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "親ディレクトリが存在しません",
+                ))
+            })?
+            .to_path_buf();
+        let toml = toml::to_string_pretty(&self.config)?;
+        let save_seq = self.save_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        Ok(PendingConfigWrite {
+            parent,
+            target: self.paths.settings_file.clone(),
+            toml,
+            save_seq,
+            write_lock: std::sync::Arc::clone(&self.write_lock),
+            latest_written_seq: std::sync::Arc::clone(&self.latest_written_seq),
+        })
+    }
+
+    /// 設定をディスクへアトミック書き込み（.settings.toml.tmp -> リネーム）で安全に永続化する
+    pub fn save(&mut self) -> CoreResult<()> {
+        self.prepare_save_payload()?.write_atomic()
+    }
+
+    fn load_config_internal(path: &Path) -> CoreResult<AppConfig> {
+        if !path.exists() {
+            return Ok(AppConfig::default());
+        }
+        let content = fs::read_to_string(path)?;
+        let config: AppConfig = toml::from_str(&content)?;
+        Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_config_save_and_load() {
+        let dir = tempdir().unwrap();
+        let paths = StoragePaths::from_custom_base(dir.path(), true);
+
+        let mut manager = ConfigManager::new(paths);
+        assert_eq!(manager.config().theme, ThemeMode::System);
+        assert!(manager.config().auto_left_second_page);
+
+        // 設定を変更
+        manager.config_mut().theme = ThemeMode::Dark;
+        manager.config_mut().auto_left_second_page = false;
+        manager.config_mut().sort_order = SortOrder::ModifiedDesc;
+        manager.config_mut().last_opened_folder = Some(PathBuf::from("E:\\Manga"));
+        manager.config_mut().window_state = Some(WindowState {
+            x: 100,
+            y: 50,
+            width: 1280,
+            height: 800,
+            is_maximized: false,
+        });
+        manager
+            .config_mut()
+            .set_folder_view_mode(PathBuf::from("E:\\Manga"), ViewMode::Single);
+        manager.save().unwrap();
+
+        // settings.toml が生成されていること
+        assert!(dir.path().join("settings.toml").exists());
+
+        // 別インスタンスで再読込
+        let paths2 = StoragePaths::from_custom_base(dir.path(), true);
+        let manager2 = ConfigManager::new(paths2);
+
+        assert_eq!(manager2.config().theme, ThemeMode::Dark);
+        assert!(!manager2.config().auto_left_second_page);
+        assert_eq!(manager2.config().sort_order, SortOrder::ModifiedDesc);
+        assert_eq!(
+            manager2.config().last_opened_folder,
+            Some(PathBuf::from("E:\\Manga"))
+        );
+        assert_eq!(
+            manager2.config().window_state,
+            Some(WindowState {
+                x: 100,
+                y: 50,
+                width: 1280,
+                height: 800,
+                is_maximized: false,
+            })
+        );
+        assert_eq!(
+            manager2
+                .config()
+                .find_folder_view_mode(Path::new("E:\\Manga")),
+            Some(ViewMode::Single)
+        );
+    }
+
+    #[test]
+    fn test_default_ng_keywords() {
+        let config = AppConfig::default();
+        assert_eq!(config.last_opened_folder, None);
+        assert!(config.ng_keywords.contains(&"DL版".to_string()));
+        assert!(config.ng_keywords.contains(&"電子書籍".to_string()));
+    }
+
+    #[test]
+    fn test_mouse_and_key_bindings_default() {
+        let config = AppConfig::default();
+        assert_eq!(config.mouse_bindings.wheel_down, MouseAction::NextPage);
+        assert_eq!(config.mouse_bindings.wheel_up, MouseAction::PrevPage);
+        assert_eq!(config.mouse_bindings.right_click, MouseAction::BackToShelf);
+        assert_eq!(
+            config.key_bindings.viewer_next_page,
+            vec!["Left".to_string(), "Space".to_string()]
+        );
+        assert_eq!(
+            config.key_bindings.shelf_focus_search,
+            vec!["/".to_string(), "Ctrl+F".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_effective_cache_dir_fallback() {
+        let dir = tempdir().unwrap();
+        let paths = StoragePaths::from_custom_base(dir.path(), true);
+        let expected_default = dir.path().join("cache");
+
+        let mut manager = ConfigManager::new(paths);
+        assert_eq!(manager.effective_cache_dir(), expected_default);
+
+        // 書き込み可能なカスタム保存先を指定した場合（専用サブフォルダ MangaViewerCache 配下になること）
+        let custom_dir = tempdir().unwrap();
+        manager.config_mut().custom_cache_dir = Some(custom_dir.path().to_path_buf());
+        manager.update_effective_cache_dir();
+        assert_eq!(manager.effective_cache_dir(), custom_dir.path().join("MangaViewerCache"));
+
+        // すでに MangaViewerCache で終わるパスを指定した場合は二重ネストしないこと
+        let already_nested = custom_dir.path().join("MangaViewerCache");
+        manager.config_mut().custom_cache_dir = Some(already_nested.clone());
+        manager.update_effective_cache_dir();
+        assert_eq!(manager.effective_cache_dir(), already_nested);
+
+        // 存在しないドライブ・不正パスなど書き込み不可なパスが指定された場合はデフォルトへ安全にフォールバック
+        manager.config_mut().custom_cache_dir = Some(PathBuf::from("Z:\\?:invalid_drive\\cache"));
+        manager.update_effective_cache_dir();
+        assert_eq!(manager.effective_cache_dir(), expected_default);
+    }
+
+    #[test]
+    fn test_search_history_and_bookmarks() {
+        // 旧設定TOML（search_history / search_bookmarks 未記載）からのデシリアライズ互換
+        let cfg_legacy: AppConfig = toml::from_str("").unwrap();
+        assert!(cfg_legacy.search_history.is_empty());
+        assert!(cfg_legacy.search_bookmarks.is_empty());
+
+        let mut cfg = AppConfig::default();
+        cfg.add_search_history("   ");
+        assert!(cfg.search_history.is_empty());
+
+        for i in 1..=25 {
+            cfg.add_search_history(&format!("query-{}", i));
+        }
+        assert_eq!(cfg.search_history.len(), 20);
+        assert_eq!(cfg.search_history[0], "query-25");
+
+        // 重複追加は先頭に移動し総数は増えない
+        cfg.add_search_history(" query-10 ");
+        assert_eq!(cfg.search_history.len(), 20);
+        assert_eq!(cfg.search_history[0], "query-10");
+
+        cfg.remove_search_history("query-10");
+        assert!(!cfg.search_history.contains(&"query-10".to_string()));
+
+        assert!(!cfg.is_search_bookmarked("favorite"));
+        assert!(cfg.toggle_search_bookmark(" favorite "));
+        assert!(cfg.is_search_bookmarked("favorite"));
+        // お気に入り登録済み語句は検索履歴へ重複追加されない
+        cfg.add_search_history("favorite");
+        assert!(!cfg.search_history.contains(&"favorite".to_string()));
+        // お気に入り解除時は履歴先頭へ復帰する
+        assert!(!cfg.toggle_search_bookmark("favorite"));
+        assert!(!cfg.is_search_bookmarked("favorite"));
+        assert_eq!(cfg.search_history.first().map(String::as_str), Some("favorite"));
+    }
+}

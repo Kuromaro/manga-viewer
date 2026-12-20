@@ -1,0 +1,369 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+use gpui::*;
+use manga_core::archive::is_video_entry;
+use manga_core::{
+    classify_front_matter_with_video, FrontMatterSpec, LibraryManager, MangaArchive,
+    SupportedFormat,
+};
+
+use super::{PrefetchJob, ReaderEvent, ReaderView, PREFETCH_AHEAD, PREFETCH_BEHIND};
+use crate::media::wmf_player::{WmfVideoPlayer, WmfVideoSource};
+
+impl ReaderView {
+    pub(super) fn spawn_dimension_scan(
+        &mut self,
+        gen_id: u64,
+        archive: Arc<MangaArchive>,
+        cx: &mut Context<Self>,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dimension_scan_cancel = Some(Arc::clone(&cancel));
+        let gen_ref = Arc::clone(&self.generation);
+        let total = self.total_pages;
+        cx.spawn(async move |this, cx| {
+            let dims = cx
+                .background_executor()
+                .spawn(async move {
+                    let indices: Vec<usize> = (0..total).collect();
+                    archive.get_dimensions_batch_with_cancel(&indices, Some(&cancel))
+                })
+                .await;
+
+            if let Ok(dims) = dims {
+                let _ = this.update(cx, |view, cx| {
+                    if gen_ref.load(Ordering::SeqCst) != gen_id {
+                        return;
+                    }
+                    for (idx, dim) in dims {
+                        view.record_fallback_dimension(dim);
+                        if let Some(slot) = view.dimensions.get_mut(idx) {
+                            *slot = Some(dim);
+                        }
+                    }
+                    view.recompute_spreads();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn spawn_front_matter_detection(
+        &mut self,
+        gen_id: u64,
+        archive: Arc<MangaArchive>,
+        cx: &mut Context<Self>,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.front_matter_cancel = Some(Arc::clone(&cancel));
+        let gen_ref = Arc::clone(&self.generation);
+        let video_pages = self.video_pages.clone();
+        let total = self.total_pages;
+        let book_path = self.book_path.clone();
+        let cache_dir = self.config_manager.lock().effective_cache_dir();
+
+        cx.spawn(async move |this, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async move {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let res = classify_front_matter_with_video(total, &video_pages, |idx| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        archive.extract_page_bytes(idx).ok()
+                    })?;
+                    if !cancel.load(Ordering::Relaxed) {
+                        if let Some(ref p) = book_path {
+                            if let Ok((store, key)) = resolve_book_store_and_key(&cache_dir, p) {
+                                let _ = store.set_book_front_matter(&key, res.spec);
+                            }
+                        }
+                    }
+                    Some(res)
+                })
+                .await;
+
+            if let Some(res) = detected {
+                let _ = this.update(cx, |view, cx| {
+                    if gen_ref.load(Ordering::SeqCst) != gen_id {
+                        return;
+                    }
+                    for (idx, dim) in &res.scanned_dimensions {
+                        view.record_fallback_dimension(*dim);
+                        if let Some(slot) = view.dimensions.get_mut(*idx) {
+                            if slot.is_none() {
+                                *slot = Some(*dim);
+                            }
+                        }
+                    }
+                    if view.front_matter.is_none() {
+                        view.front_matter = Some(res.spec);
+                        view.recompute_spreads();
+                        view.sync_media_or_prefetch();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn sync_media_or_prefetch(&mut self) {
+        if self.ugoira_state.is_some() {
+            return;
+        }
+        let Some(archive) = self.archive.clone() else {
+            return;
+        };
+        let Some(spread) = self.spreads.get(self.current_spread_idx).cloned() else {
+            return;
+        };
+
+        // 動画ページが現在スプレッドにある場合は WMF プレイヤーを起動
+        let active_video_page = spread
+            .page_indices()
+            .into_iter()
+            .find(|&p| archive.entries().get(p).is_some_and(|e| is_video_entry(&e.name)));
+
+        if let Some(vp) = active_video_page {
+            if self.video_page_idx != Some(vp) {
+                self.stop_video();
+                self.video_page_idx = Some(vp);
+                let is_single = self
+                    .book_path
+                    .as_ref()
+                    .and_then(SupportedFormat::from_path)
+                    .is_some_and(SupportedFormat::is_single_video);
+
+                self.video_gen = self.video_gen.wrapping_add(1);
+                let v_gen = self.video_gen;
+                if is_single {
+                    if let Some(path) = self.book_path.clone() {
+                        self.video_player = Some(WmfVideoPlayer::start(
+                            v_gen,
+                            WmfVideoSource::File(path),
+                            Arc::clone(&self.video_target_box),
+                            self.video_tx.clone(),
+                        ));
+                    }
+                } else {
+                    self.video_player = Some(WmfVideoPlayer::start(
+                        v_gen,
+                        WmfVideoSource::ArchivePage {
+                            archive: Arc::clone(&archive),
+                            page_index: vp,
+                        },
+                        Arc::clone(&self.video_target_box),
+                        self.video_tx.clone(),
+                    ));
+                }
+            }
+        } else {
+            self.stop_video();
+        }
+
+        // 静止画ページの有界プール先読みデコード
+        let current_pages = spread.page_indices();
+        let current_set: HashSet<usize> = current_pages.iter().copied().collect();
+        let min_p = current_pages.iter().copied().min().unwrap_or(0);
+        let max_p = current_pages.iter().copied().max().unwrap_or(0);
+
+        let mut targets = current_pages;
+        for offset in 1..=PREFETCH_AHEAD {
+            let p = max_p + offset;
+            if p < self.total_pages {
+                targets.push(p);
+            }
+        }
+        for offset in 1..=PREFETCH_BEHIND {
+            if let Some(p) = min_p.checked_sub(offset) {
+                targets.push(p);
+            }
+        }
+
+        let gen_id = self.generation.load(Ordering::SeqCst);
+        let prefetch_gen = self.prefetch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        for page_idx in targets {
+            let desired_box = self.target_box_for_page(page_idx);
+            let is_cached_fresh = self.page_cache.contains_key(&page_idx)
+                && self.page_cache_phys_size.get(&page_idx).copied() == Some(desired_box);
+            if is_cached_fresh || self.loading_pages.contains(&page_idx) {
+                continue;
+            }
+            if archive
+                .entries()
+                .get(page_idx)
+                .is_some_and(|e| is_video_entry(&e.name))
+            {
+                continue;
+            }
+            self.loading_pages.insert(page_idx);
+            let _ = self.prefetch_tx.send(PrefetchJob {
+                gen_id,
+                prefetch_gen,
+                archive: Arc::clone(&archive),
+                page_idx,
+                is_current: current_set.contains(&page_idx),
+                target_box: desired_box,
+            });
+        }
+    }
+
+    pub(super) fn spawn_book_store_update(
+        &self,
+        f: impl FnOnce(&manga_core::store::FolderRedbStore, &str) + Send + 'static,
+    ) {
+        let Some(path) = self.book_path.clone() else {
+            return;
+        };
+        let cache_dir = self.config_manager.lock().effective_cache_dir();
+        std::thread::spawn(move || {
+            if let Ok((store, key)) = resolve_book_store_and_key(&cache_dir, &path) {
+                f(&store, &key);
+            }
+        });
+    }
+
+    pub(super) fn persist_front_matter(&self, spec: FrontMatterSpec) {
+        self.spawn_book_store_update(move |store, key| {
+            let _ = store.set_book_front_matter(key, spec);
+        });
+    }
+
+    pub(super) fn persist_view_mode(&self) {
+        let mode = self.view_mode;
+        self.spawn_book_store_update(move |store, key| {
+            let _ = store.set_book_view_mode(key, mode);
+        });
+    }
+
+    pub(super) fn set_page_as_cover(&mut self, page_idx: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.book_path.clone() else {
+            return;
+        };
+        let Some(archive) = self.archive.clone() else {
+            return;
+        };
+        let cache_dir = self.config_manager.lock().effective_cache_dir();
+
+        if archive
+            .entries()
+            .get(page_idx)
+            .is_some_and(|e| is_video_entry(&e.name))
+        {
+            self.emit_event(
+                ReaderEvent::ShowToast {
+                    message: "動画ページは表紙に設定できません".to_string(),
+                    is_error: true,
+                },
+                cx,
+            );
+            return;
+        }
+
+        let total = archive.entries().len();
+        let is_ugoira = archive.ugoira_metadata().is_some();
+        let (tx, rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            let res = archive
+                .generate_page_thumbnail(page_idx, 240, 340)
+                .map_err(|e| e.to_string())
+                .and_then(|jpeg| {
+                    let mt = if is_ugoira { 2 } else { 0 };
+                    let tok = LibraryManager::save_thumbnail_bytes_with_options(
+                        &path,
+                        &cache_dir,
+                        &jpeg,
+                        Some(total as u32),
+                        Some(mt),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok((path, jpeg, tok))
+                });
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv_async().await {
+                let _ = this.update(cx, |view, cx| match res {
+                    Ok((book_path, jpeg_bytes, token_path)) => {
+                        view.emit_event(
+                            ReaderEvent::CoverUpdated {
+                                book_path,
+                                jpeg_bytes,
+                                token_path,
+                            },
+                            cx,
+                        );
+                        view.emit_event(
+                            ReaderEvent::ShowToast {
+                                message: format!("{} ページ目を表紙に設定しました", page_idx + 1),
+                                is_error: false,
+                            },
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        view.emit_event(
+                            ReaderEvent::ShowToast {
+                                message: format!("表紙設定失敗: {}", e),
+                                is_error: true,
+                            },
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+fn compute_book_db_and_key(cache_dir: &Path, path: &Path) -> Result<(PathBuf, String), String> {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Invalid path".to_string())?;
+    let parent = path.parent().ok_or_else(|| "No parent dir".to_string())?;
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let file_size = meta.len();
+    let modified_time = meta
+        .modified()
+        .map_err(|e| e.to_string())?
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let thumb_key = LibraryManager::compute_thumbnail_key(file_name, file_size, modified_time);
+    let folder_hash = LibraryManager::get_folder_hash(parent);
+    let db_path = LibraryManager::get_cache_file_by_hash(cache_dir, &folder_hash);
+    Ok((db_path, thumb_key))
+}
+
+pub(super) fn resolve_book_store_and_key(
+    cache_dir: &Path,
+    path: &Path,
+) -> Result<(Arc<manga_core::store::FolderRedbStore>, String), String> {
+    let (db_path, thumb_key) = compute_book_db_and_key(cache_dir, path)?;
+    let store =
+        manga_core::store::get_or_create_redb_store(&db_path).map_err(|e| e.to_string())?;
+    Ok((store, thumb_key))
+}
+
+pub(super) fn load_book_settings_from_store(
+    cache_dir: &Path,
+    path: &Path,
+) -> Option<manga_core::store::BookSettings> {
+    let (db_path, thumb_key) = compute_book_db_and_key(cache_dir, path).ok()?;
+    let store = manga_core::store::get_existing_redb_store(&db_path)?;
+    store.get_book_settings(&thumb_key)
+}

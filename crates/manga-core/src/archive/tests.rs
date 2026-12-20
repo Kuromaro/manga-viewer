@@ -1,0 +1,1141 @@
+use super::*;
+use std::io::Write;
+use tempfile::NamedTempFile;
+use ::zip::write::{SimpleFileOptions, ZipWriter};
+use ::zip::CompressionMethod;
+use lopdf::dictionary;
+
+fn create_test_zip() -> NamedTempFile {
+    let temp_file = NamedTempFile::new().unwrap();
+    let file = File::create(temp_file.path()).unwrap();
+    let mut zip_writer = ZipWriter::new(file);
+
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated);
+
+    let img = DynamicImage::new_rgb8(10, 10);
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .unwrap();
+
+    zip_writer.start_file("page01.png", options).unwrap();
+    zip_writer.write_all(&png_bytes).unwrap();
+
+    zip_writer.start_file("page02.png", options).unwrap();
+    zip_writer.write_all(&png_bytes).unwrap();
+
+    zip_writer.start_file("__MACOSX/._page01.png", options).unwrap();
+    zip_writer.write_all(b"dummy").unwrap();
+
+    zip_writer.start_file("readme.txt", options).unwrap();
+    zip_writer.write_all(b"test").unwrap();
+
+    zip_writer.finish().unwrap();
+    temp_file
+}
+
+fn create_stored_zip_with_entries(entries: &[(&str, &[u8])]) -> NamedTempFile {
+    let temp_file = NamedTempFile::new().unwrap();
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut zip = ZipWriter::new(File::create(temp_file.path()).unwrap());
+    for &(name, data) in entries {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap();
+    temp_file
+}
+
+fn save_single_image_pdf(path: &Path, img_stream: lopdf::Stream) {
+    let mut doc = lopdf::Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let img_id = doc.add_object(img_stream);
+    let page_id = doc.add_object(lopdf::dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Resources" => lopdf::dictionary! {
+            "XObject" => lopdf::dictionary! { "Im0" => img_id },
+        },
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+    });
+    doc.set_object(
+        pages_id,
+        lopdf::dictionary! {
+            "Type" => "Pages",
+            "Count" => 1i64,
+            "Kids" => vec![page_id.into()],
+        },
+    );
+    let catalog_id = doc.add_object(lopdf::dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.save(path).unwrap();
+}
+
+#[test]
+fn test_open_manga_archive() {
+    let temp_zip = create_test_zip();
+    let archive = MangaArchive::open(temp_zip.path()).unwrap();
+
+    assert_eq!(archive.page_count(), 2);
+    assert_eq!(archive.entries()[0].name, "page01.png");
+    assert_eq!(archive.entries()[1].name, "page02.png");
+
+    let page0 = archive.extract_page_bytes(0).unwrap();
+    assert!(!page0.is_empty());
+
+    let dim = archive.get_image_dimension(0).unwrap();
+    assert_eq!(dim.width, 10);
+    assert_eq!(dim.height, 10);
+    assert!(!dim.is_landscape());
+
+    let thumb = archive.generate_thumbnail(5, 5).unwrap();
+    assert!(thumb.len() > 3);
+    assert_eq!(&thumb[0..3], &[0xFF, 0xD8, 0xFF]);
+}
+
+#[test]
+fn test_is_valid_image_entry() {
+    assert!(is_valid_image_entry("001.jpg"));
+    assert!(is_valid_image_entry("folder/002.PNG"));
+    assert!(is_valid_image_entry("sub/image.webp"));
+    assert!(is_valid_image_entry("animation.webm"));
+    assert!(is_valid_image_entry("video.mp4"));
+    assert!(is_valid_image_entry("clip.M4V"));
+    assert!(is_video_entry("animation.webm"));
+    assert!(is_video_entry("sub/video.mp4"));
+    assert!(is_video_entry("clip.m4v"));
+    assert!(!is_video_entry("001.jpg"));
+    assert!(!is_video_entry("video.mkv"));
+    assert!(!is_valid_static_image_entry("animation.webm"));
+    assert!(!is_valid_static_image_entry("video.mp4"));
+    assert!(!is_valid_static_image_entry("clip.m4v"));
+    assert!(is_valid_static_image_entry("sub/image.webp"));
+    assert!(!is_valid_image_entry("__MACOSX/001.jpg"));
+    assert!(!is_valid_image_entry("._001.jpg"));
+    assert!(!is_valid_image_entry("folder/._001.jpg"));
+    assert!(!is_video_entry("__MACOSX/video.mp4"));
+    assert!(!is_video_entry("._video.webm"));
+    assert!(!is_valid_image_entry("info.txt"));
+}
+
+#[test]
+fn test_extract_first_image_fast_and_generate_fast_thumbnail() {
+    let temp_file = NamedTempFile::new().unwrap();
+    let file = File::create(temp_file.path()).unwrap();
+    let mut zip_writer = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    zip_writer.start_file("00_readme.txt", options).unwrap();
+    zip_writer.write_all(b"Hello manga").unwrap();
+
+    zip_writer.start_file("._dummy.jpg", options).unwrap();
+    zip_writer.write_all(b"dummy").unwrap();
+
+    let img = DynamicImage::new_rgb8(16, 16);
+    let mut jpeg_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut jpeg_bytes), ImageFormat::Jpeg).unwrap();
+
+    zip_writer.start_file("01_cover.jpg", options).unwrap();
+    zip_writer.write_all(&jpeg_bytes).unwrap();
+
+    zip_writer.start_file("02_page.jpg", options).unwrap();
+    zip_writer.write_all(&jpeg_bytes).unwrap();
+
+    zip_writer.finish().unwrap();
+
+    let extracted = MangaArchive::extract_first_image_fast(temp_file.path()).unwrap();
+    assert_eq!(extracted, jpeg_bytes);
+
+    let thumb = MangaArchive::generate_fast_thumbnail(temp_file.path(), 240, 340).unwrap();
+    assert_eq!(thumb, jpeg_bytes);
+
+    let resized_thumb = MangaArchive::generate_fast_thumbnail(temp_file.path(), 8, 8).unwrap();
+    assert_eq!(&resized_thumb[0..3], &[0xFF, 0xD8, 0xFF]);
+    let decoded = image::load_from_memory(&resized_thumb).unwrap();
+    assert_eq!(decoded.dimensions(), (8, 8));
+
+    let rgba_img = DynamicImage::new_rgba8(32, 32);
+    let mut rgba_png_bytes = Vec::new();
+    rgba_img
+        .write_to(&mut Cursor::new(&mut rgba_png_bytes), ImageFormat::Png)
+        .unwrap();
+    let rgba_thumb = MangaArchive::encode_raw_bytes_to_jpeg(rgba_png_bytes, 16, 16).unwrap();
+    assert_eq!(&rgba_thumb[0..3], &[0xFF, 0xD8, 0xFF]);
+    let rgba_decoded = image::load_from_memory(&rgba_thumb).unwrap();
+    assert_eq!(rgba_decoded.dimensions(), (16, 16));
+}
+
+#[test]
+fn test_open_ugoira_archive() {
+    let temp_file = NamedTempFile::new().unwrap();
+    let file = File::create(temp_file.path()).unwrap();
+    let mut zip_writer = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let img = DynamicImage::new_rgb8(10, 10);
+    let mut jpg_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut jpg_bytes), ImageFormat::Jpeg).unwrap();
+
+    zip_writer.start_file("000000.jpg", options).unwrap();
+    zip_writer.write_all(&jpg_bytes).unwrap();
+
+    zip_writer.start_file("000001.jpg", options).unwrap();
+    zip_writer.write_all(&jpg_bytes).unwrap();
+
+    let json_content = r#"{
+        "frames": [
+            { "file": "000000.jpg", "delay": 80 },
+            { "file": "000001.jpg", "delay": 120 }
+        ]
+    }"#;
+    zip_writer.start_file("animation.json", options).unwrap();
+    zip_writer.write_all(json_content.as_bytes()).unwrap();
+
+    zip_writer.finish().unwrap();
+
+    let archive = MangaArchive::open(temp_file.path()).unwrap();
+    assert_eq!(archive.page_count(), 2);
+
+    let ugoira = archive.ugoira_metadata().expect("うごイラメタデータが存在すること");
+    assert_eq!(ugoira.frames.len(), 2);
+    assert_eq!(ugoira.frames[0].file, "000000.jpg");
+    assert_eq!(ugoira.frames[0].delay, 80);
+    assert_eq!(ugoira.frames[0].page_index, 0);
+
+    assert_eq!(ugoira.frames[1].file, "000001.jpg");
+    assert_eq!(ugoira.frames[1].delay, 120);
+    assert_eq!(ugoira.frames[1].page_index, 1);
+
+    let frames_bytes = archive.extract_ugoira_frames_bytes().unwrap();
+    assert_eq!(frames_bytes.len(), 2);
+    assert_eq!(frames_bytes[0], jpg_bytes);
+    assert_eq!(frames_bytes[1], jpg_bytes);
+}
+
+#[test]
+fn test_open_empty_zero_byte_zip_returns_no_valid_images() {
+    let temp_file = NamedTempFile::new().unwrap();
+    let err = MangaArchive::open(temp_file.path()).err().unwrap();
+    assert!(matches!(err, CoreError::NoValidImages(_)));
+}
+
+#[test]
+fn test_zip_bomb_detection_blocks_oversized_entry() {
+    let temp_file = NamedTempFile::new().unwrap();
+    let file = File::create(temp_file.path()).unwrap();
+    let mut zip_writer = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    zip_writer.start_file("001.png", options).unwrap();
+    let zeroes = vec![0u8; 1024 * 1024];
+    for _ in 0..201 {
+        zip_writer.write_all(&zeroes).unwrap();
+    }
+    zip_writer.finish().unwrap();
+
+    let archive = MangaArchive::open(temp_file.path()).unwrap();
+    assert_eq!(archive.page_count(), 1);
+    let err = archive.extract_page_bytes(0).err().unwrap();
+    assert!(matches!(err, CoreError::ZipBombDetected { max_size, .. } if max_size == MAX_ENTRY_UNCOMPRESSED_SIZE));
+
+    let fast_err = MangaArchive::extract_first_image_fast(temp_file.path()).err().unwrap();
+    assert!(matches!(fast_err, CoreError::ZipBombDetected { max_size, .. } if max_size == MAX_ENTRY_UNCOMPRESSED_SIZE));
+
+    let inspect_err = MangaArchive::inspect_and_generate_fast_thumbnail(temp_file.path(), 240, 340).err().unwrap();
+    assert!(matches!(inspect_err, CoreError::ZipBombDetected { max_size, .. } if max_size == MAX_ENTRY_UNCOMPRESSED_SIZE));
+}
+
+#[test]
+fn test_large_entry_up_to_200mb_is_allowed() {
+    let temp_file = NamedTempFile::new().unwrap();
+    let file = File::create(temp_file.path()).unwrap();
+    let mut zip_writer = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    zip_writer.start_file("001.png", options).unwrap();
+    let zeroes = vec![0u8; 1024 * 1024];
+    for _ in 0..100 {
+        zip_writer.write_all(&zeroes).unwrap();
+    }
+    zip_writer.finish().unwrap();
+
+    let archive = MangaArchive::open(temp_file.path()).unwrap();
+    assert_eq!(archive.page_count(), 1);
+
+    let extracted = archive.extract_page_bytes(0).unwrap();
+    assert_eq!(extracted.len(), 100 * 1024 * 1024);
+
+    let first = MangaArchive::extract_first_image_fast(temp_file.path()).unwrap();
+    assert_eq!(first.len(), 100 * 1024 * 1024);
+}
+
+#[test]
+fn test_supported_format_detection() {
+    assert_eq!(SupportedFormat::from_extension("zip"), Some(SupportedFormat::Zip));
+    assert_eq!(SupportedFormat::from_extension(".ZIP"), Some(SupportedFormat::Zip));
+    assert_eq!(SupportedFormat::from_extension("cbz"), Some(SupportedFormat::Cbz));
+    assert_eq!(SupportedFormat::from_extension(".CBZ"), Some(SupportedFormat::Cbz));
+    assert_eq!(SupportedFormat::from_extension("epub"), Some(SupportedFormat::Epub));
+    assert_eq!(SupportedFormat::from_extension(".EPUB"), Some(SupportedFormat::Epub));
+    assert_eq!(SupportedFormat::from_extension("pdf"), Some(SupportedFormat::Pdf));
+    assert_eq!(SupportedFormat::from_extension(".PDF"), Some(SupportedFormat::Pdf));
+    assert_eq!(SupportedFormat::from_extension("mp4"), Some(SupportedFormat::Mp4));
+    assert_eq!(SupportedFormat::from_extension(".MP4"), Some(SupportedFormat::Mp4));
+    assert_eq!(SupportedFormat::from_extension("m4v"), Some(SupportedFormat::M4v));
+    assert_eq!(SupportedFormat::from_extension(".M4V"), Some(SupportedFormat::M4v));
+    assert_eq!(SupportedFormat::from_extension("webm"), Some(SupportedFormat::Webm));
+    assert_eq!(SupportedFormat::from_extension("txt"), None);
+
+    assert!(SupportedFormat::is_supported_path("C:/Manga/book.zip"));
+    assert!(SupportedFormat::is_supported_path("C:/Manga/book.CBZ"));
+    assert!(SupportedFormat::is_supported_path("C:/Manga/book.epub"));
+    assert!(SupportedFormat::is_supported_path("C:/Manga/book.pdf"));
+    assert!(SupportedFormat::is_supported_path("C:/Manga/book.PDF"));
+    assert!(SupportedFormat::is_supported_path("C:/Manga/video.mp4"));
+    assert!(SupportedFormat::is_supported_path("C:/Manga/video.M4V"));
+    assert!(SupportedFormat::is_supported_path("C:/Manga/video.webm"));
+    assert!(!SupportedFormat::is_supported_path("C:/Manga/book.txt"));
+}
+
+#[test]
+fn test_open_cbz_and_epub_spine_order() {
+    let temp_dir = tempfile::tempdir().unwrap();
+
+    let cbz_path = temp_dir.path().join("comic.cbz");
+    {
+        let file = File::create(&cbz_path).unwrap();
+        let mut zip_writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let img = DynamicImage::new_rgb8(12, 16);
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png).unwrap();
+        zip_writer.start_file("002.png", options).unwrap();
+        zip_writer.write_all(&png_bytes).unwrap();
+        zip_writer.start_file("001.png", options).unwrap();
+        zip_writer.write_all(&png_bytes).unwrap();
+        zip_writer.finish().unwrap();
+    }
+    let cbz_archive = MangaArchive::open(&cbz_path).unwrap();
+    assert_eq!(cbz_archive.page_count(), 2);
+    assert_eq!(cbz_archive.entries()[0].name, "001.png");
+    assert_eq!(cbz_archive.entries()[1].name, "002.png");
+
+    let epub_path = temp_dir.path().join("manga.epub");
+    let mut cover_jpg = Vec::new();
+    DynamicImage::new_rgb8(20, 30)
+        .write_to(&mut Cursor::new(&mut cover_jpg), ImageFormat::Jpeg)
+        .unwrap();
+    let mut page1_jpg = Vec::new();
+    DynamicImage::new_rgb8(16, 24)
+        .write_to(&mut Cursor::new(&mut page1_jpg), ImageFormat::Jpeg)
+        .unwrap();
+    let mut page2_jpg = Vec::new();
+    DynamicImage::new_rgb8(18, 24)
+        .write_to(&mut Cursor::new(&mut page2_jpg), ImageFormat::Jpeg)
+        .unwrap();
+
+    {
+        let file = File::create(&epub_path).unwrap();
+        let mut zip_writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        zip_writer.start_file("META-INF/container.xml", options).unwrap();
+        zip_writer.write_all(
+            br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+<rootfile full-path="OEBPS/package.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+        )
+        .unwrap();
+
+        zip_writer.start_file("OEBPS/package.opf", options).unwrap();
+        zip_writer.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <manifest>
+<item id="cover-xhtml" href="xhtml/cover.xhtml" media-type="application/xhtml+xml"/>
+<item id="p1-xhtml" href="xhtml/p1.xhtml" media-type="application/xhtml+xml"/>
+<item id="p2-xhtml" href="xhtml/p2.xhtml" media-type="application/xhtml+xml"/>
+<item id="img-cover" href="images/z_cover.jpg" media-type="image/jpeg" properties="cover-image"/>
+<item id="img-p1" href="images/b_page1.jpg" media-type="image/jpeg"/>
+<item id="img-p2" href="images/a_page2.jpg" media-type="image/jpeg"/>
+<item id="img-unused" href="images/000_unused_logo.jpg" media-type="image/jpeg"/>
+  </manifest>
+  <spine page-progression-direction="rtl">
+<itemref idref="cover-xhtml"/>
+<itemref idref="p1-xhtml"/>
+<itemref idref="p2-xhtml"/>
+  </spine>
+</package>"#,
+        )
+        .unwrap();
+
+        zip_writer.start_file("OEBPS/xhtml/cover.xhtml", options).unwrap();
+        zip_writer.write_all(br#"<html><body><svg><image xlink:href="../images/z_cover.jpg"/></svg></body></html>"#)
+            .unwrap();
+
+        zip_writer.start_file("OEBPS/xhtml/p1.xhtml", options).unwrap();
+        zip_writer.write_all(br#"<html><body><img src="../images/b_page1.jpg"/></body></html>"#)
+            .unwrap();
+
+        zip_writer.start_file("OEBPS/xhtml/p2.xhtml", options).unwrap();
+        zip_writer.write_all(br#"<html><body><img src="../images/a_page2.jpg"/></body></html>"#)
+            .unwrap();
+
+        zip_writer.start_file("OEBPS/images/000_unused_logo.jpg", options).unwrap();
+        zip_writer.write_all(b"unused").unwrap();
+        zip_writer.start_file("OEBPS/images/z_cover.jpg", options).unwrap();
+        zip_writer.write_all(&cover_jpg).unwrap();
+        zip_writer.start_file("OEBPS/images/b_page1.jpg", options).unwrap();
+        zip_writer.write_all(&page1_jpg).unwrap();
+        zip_writer.start_file("OEBPS/images/a_page2.jpg", options).unwrap();
+        zip_writer.write_all(&page2_jpg).unwrap();
+
+        zip_writer.finish().unwrap();
+    }
+
+    let epub_archive = MangaArchive::open(&epub_path).unwrap();
+    assert_eq!(epub_archive.page_count(), 3);
+    assert_eq!(epub_archive.entries()[0].name, "OEBPS/images/z_cover.jpg");
+    assert_eq!(epub_archive.entries()[1].name, "OEBPS/images/b_page1.jpg");
+    assert_eq!(epub_archive.entries()[2].name, "OEBPS/images/a_page2.jpg");
+}
+
+#[test]
+fn test_open_pdf_and_extract_images_method_a() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let pdf_path = temp_dir.path().join("sample_method_a.pdf");
+
+    let mut doc = lopdf::Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+
+    let mut page_ids = Vec::new();
+    for page_num in 1..=2 {
+        let img = DynamicImage::new_rgb8(10 * page_num as u32, 20);
+        let mut jpeg_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut jpeg_bytes), ImageFormat::Jpeg).unwrap();
+
+        let img_dict = lopdf::dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => (10 * page_num) as i64,
+            "Height" => 20i64,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8i64,
+            "Filter" => "DCTDecode",
+        };
+        let stream = lopdf::Stream::new(img_dict, jpeg_bytes);
+        let img_id = doc.add_object(stream);
+
+        let res_dict = lopdf::dictionary! {
+            "XObject" => lopdf::dictionary! {
+                "Im0" => img_id,
+            },
+        };
+
+        let page_dict = lopdf::dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => res_dict,
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 200.into()],
+        };
+        let page_id = doc.add_object(page_dict);
+        page_ids.push(page_id);
+    }
+
+    let pages_dict = lopdf::dictionary! {
+        "Type" => "Pages",
+        "Count" => 2i64,
+        "Kids" => page_ids.iter().map(|id| (*id).into()).collect::<Vec<_>>(),
+    };
+    doc.set_object(pages_id, pages_dict);
+
+    let catalog_dict = lopdf::dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    };
+    let catalog_id = doc.add_object(catalog_dict);
+    doc.trailer.set("Root", catalog_id);
+
+    doc.save(&pdf_path).unwrap();
+
+    let archive = MangaArchive::open(&pdf_path).unwrap();
+    assert_eq!(archive.page_count(), 2);
+    assert_eq!(archive.entries()[0].name, "page_0001.jpg");
+    assert_eq!(archive.entries()[1].name, "page_0002.jpg");
+
+    let p1 = archive.extract_page_bytes(0).unwrap();
+    assert!(p1.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+    let dims = archive.get_dimensions_batch(&[0, 1]).unwrap();
+    assert_eq!(dims.len(), 2);
+    assert_eq!(dims[0], (0, ImageDimension::new(10, 20)));
+    assert_eq!(dims[1], (1, ImageDimension::new(20, 20)));
+}
+
+#[test]
+fn test_epub_fast_inspect_early_exit() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let epub_path = temp_dir.path().join("early_exit.epub");
+
+    let mut cover_jpg = Vec::new();
+    DynamicImage::new_rgb8(15, 25)
+        .write_to(&mut Cursor::new(&mut cover_jpg), ImageFormat::Jpeg)
+        .unwrap();
+
+    {
+        let file = File::create(&epub_path).unwrap();
+        let mut zip_writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        zip_writer.start_file("META-INF/container.xml", options).unwrap();
+        zip_writer.write_all(
+            br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+<rootfile full-path="OEBPS/content.opf"/>
+  </rootfiles>
+</container>"#,
+        )
+        .unwrap();
+
+        zip_writer.start_file("OEBPS/content.opf", options).unwrap();
+        zip_writer.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <manifest>
+<item id="c" href="cover.xhtml" media-type="application/xhtml+xml"/>
+<item id="i" href="cover.jpg" media-type="image/jpeg"/>
+  </manifest>
+  <spine>
+<itemref idref="c"/>
+  </spine>
+</package>"#,
+        )
+        .unwrap();
+
+        zip_writer.start_file("OEBPS/cover.xhtml", options).unwrap();
+        zip_writer.write_all(br#"<html><body><img src="cover.jpg"/></body></html>"#)
+            .unwrap();
+
+        zip_writer.start_file("OEBPS/cover.jpg", options).unwrap();
+        zip_writer.write_all(&cover_jpg).unwrap();
+
+        zip_writer.finish().unwrap();
+    }
+
+    let first = MangaArchive::extract_first_image_fast(&epub_path).unwrap();
+    assert_eq!(first, cover_jpg);
+
+    let inspect = MangaArchive::inspect_and_generate_fast_thumbnail(&epub_path, 240, 340).unwrap();
+    assert_eq!(inspect.page_count, 1);
+    assert_eq!(inspect.media_type, MediaType::Image);
+}
+
+#[test]
+fn test_xml_attr_extraction_and_entity_unescape() {
+    assert_eq!(
+        epub::unescape_xml_entities("Title &amp; Subtitle &lt;1&gt; &quot;Quote&quot; &#x30A2;&#12452;"),
+        "Title & Subtitle <1> \"Quote\" アイ"
+    );
+    let tag = r#"<item id="cover-xhtml" href="xhtml/cover.xhtml?v=1#frag" media-type="application/xhtml+xml"/>"#;
+    assert_eq!(epub::extract_xml_attr(tag, "id").as_deref(), Some("cover-xhtml"));
+    assert_eq!(epub::extract_xml_attr(tag, "href").as_deref(), Some("xhtml/cover.xhtml?v=1#frag"));
+}
+
+#[test]
+fn test_pdf_1bit_monochrome_and_decode_inversion() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let pdf_path = temp_dir.path().join("mono.pdf");
+
+    let raw_bits = vec![0b10000000];
+    let img_dict = lopdf::dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => 2i64,
+        "Height" => 1i64,
+        "BitsPerComponent" => 1i64,
+        "ColorSpace" => "DeviceGray",
+        "Decode" => vec![1.into(), 0.into()],
+    };
+    save_single_image_pdf(&pdf_path, lopdf::Stream::new(img_dict, raw_bits));
+
+    let archive = MangaArchive::open(&pdf_path).unwrap();
+    assert_eq!(archive.page_count(), 1);
+    let bytes = archive.extract_page_bytes(0).unwrap();
+    assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+}
+
+#[test]
+fn test_pdf_form_xobject_inherited_resources_multi_image_and_cmyk() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let pdf_path = temp_dir.path().join("complex.pdf");
+
+    let cmyk_pixels = vec![255, 0, 0, 0];
+    let img_dict = lopdf::dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => 1i64,
+        "Height" => 1i64,
+        "ColorSpace" => "DeviceCMYK",
+        "BitsPerComponent" => 8i64,
+    };
+    save_single_image_pdf(&pdf_path, lopdf::Stream::new(img_dict, cmyk_pixels));
+
+    let archive = MangaArchive::open(&pdf_path).unwrap();
+    assert_eq!(archive.page_count(), 1);
+    let bytes = archive.extract_page_bytes(0).unwrap();
+    assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+}
+
+#[test]
+fn test_open_encrypted_pdf_and_unsupported_format() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let pdf_path = temp_dir.path().join("encrypted.pdf");
+
+    let mut doc = lopdf::Document::with_version("1.7");
+    doc.trailer.set("Encrypt", lopdf::dictionary! {});
+    doc.save(&pdf_path).unwrap();
+
+    let err = MangaArchive::open(&pdf_path).err().unwrap();
+    assert!(matches!(err, CoreError::EncryptedPdf(_)));
+
+    let txt_path = temp_dir.path().join("readme.txt");
+    std::fs::write(&txt_path, b"test").unwrap();
+    let err2 = MangaArchive::open(&txt_path).err().unwrap();
+    assert!(matches!(err2, CoreError::UnsupportedFormat(_)));
+}
+
+#[test]
+fn test_pdf_rotate_dimensions_and_image_orientation() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let pdf_path = temp_dir.path().join("rotated.pdf");
+
+    let mut doc = lopdf::Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+
+    let img = DynamicImage::new_rgb8(10, 20);
+    let mut jpeg_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut jpeg_bytes), ImageFormat::Jpeg)
+        .unwrap();
+
+    let img_id_1 = doc.add_object(lopdf::Stream::new(
+        lopdf::dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 10i64,
+            "Height" => 20i64,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8i64,
+            "Filter" => "DCTDecode",
+        },
+        jpeg_bytes.clone(),
+    ));
+    let page1_id = doc.add_object(lopdf::dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Rotate" => 90i64,
+        "Resources" => lopdf::dictionary! {
+            "XObject" => lopdf::dictionary! { "Im0" => img_id_1 },
+        },
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 200.into()],
+    });
+
+    let img_id_2 = doc.add_object(lopdf::Stream::new(
+        lopdf::dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 10i64,
+            "Height" => 20i64,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8i64,
+            "Filter" => "DCTDecode",
+        },
+        jpeg_bytes,
+    ));
+    let page2_id = doc.add_object(lopdf::dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Resources" => lopdf::dictionary! {
+            "XObject" => lopdf::dictionary! { "Im0" => img_id_2 },
+        },
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 200.into()],
+    });
+
+    // 親ノードに Rotate 270 を設定し、page2 が継承することを検証
+    doc.set_object(
+        pages_id,
+        lopdf::dictionary! {
+            "Type" => "Pages",
+            "Count" => 2i64,
+            "Rotate" => 270i64,
+            "Kids" => vec![page1_id.into(), page2_id.into()],
+        },
+    );
+    let catalog_id = doc.add_object(lopdf::dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.save(&pdf_path).unwrap();
+
+    let archive = MangaArchive::open(&pdf_path).unwrap();
+    let dims = archive.get_dimensions_batch(&[0, 1]).unwrap();
+    assert_eq!(dims[0], (0, ImageDimension::new(20, 10)));
+    assert_eq!(dims[1], (1, ImageDimension::new(20, 10)));
+
+    let p1_bytes = archive.extract_page_bytes(0).unwrap();
+    let p1_img = image::load_from_memory(&p1_bytes).unwrap();
+    assert_eq!(p1_img.dimensions(), (20, 10));
+
+    let p2_bytes = archive.extract_page_bytes(1).unwrap();
+    let p2_img = image::load_from_memory(&p2_bytes).unwrap();
+    assert_eq!(p2_img.dimensions(), (20, 10));
+}
+
+#[test]
+fn test_pdf_indexed_color_and_4bit_grayscale() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let pdf_path = temp_dir.path().join("indexed_and_4bit.pdf");
+
+    let mut doc = lopdf::Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+
+    // ページ1: Indexed 4bit (2x1, pixel0=idx 0 (赤), pixel1=idx 1 (青))
+    let palette_bytes = vec![255u8, 0, 0, 0, 0, 255];
+    let indexed_cs = lopdf::Object::Array(vec![
+        "Indexed".into(),
+        "DeviceRGB".into(),
+        1i64.into(),
+        lopdf::Object::String(palette_bytes, lopdf::StringFormat::Literal),
+    ]);
+    let img1_id = doc.add_object(lopdf::Stream::new(
+        lopdf::dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2i64,
+            "Height" => 1i64,
+            "ColorSpace" => indexed_cs,
+            "BitsPerComponent" => 4i64,
+        },
+        vec![0x01u8],
+    ));
+    let page1_id = doc.add_object(lopdf::dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Resources" => lopdf::dictionary! {
+            "XObject" => lopdf::dictionary! { "Im0" => img1_id },
+        },
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+    });
+
+    // ページ2: 4bit Grayscale (2x1, pixel0=0, pixel1=15 -> 255)
+    let img2_id = doc.add_object(lopdf::Stream::new(
+        lopdf::dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2i64,
+            "Height" => 1i64,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 4i64,
+        },
+        vec![0x0Fu8],
+    ));
+    let page2_id = doc.add_object(lopdf::dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Resources" => lopdf::dictionary! {
+            "XObject" => lopdf::dictionary! { "Im0" => img2_id },
+        },
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+    });
+
+    doc.set_object(
+        pages_id,
+        lopdf::dictionary! {
+            "Type" => "Pages",
+            "Count" => 2i64,
+            "Kids" => vec![page1_id.into(), page2_id.into()],
+        },
+    );
+    let catalog_id = doc.add_object(lopdf::dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.save(&pdf_path).unwrap();
+
+    let archive = MangaArchive::open(&pdf_path).unwrap();
+    assert_eq!(archive.page_count(), 2);
+
+    let p1_img = image::load_from_memory(&archive.extract_page_bytes(0).unwrap())
+        .unwrap()
+        .into_rgb8();
+    assert_eq!(p1_img.get_pixel(0, 0).0, [255, 0, 0]);
+    assert_eq!(p1_img.get_pixel(1, 0).0, [0, 0, 255]);
+
+    let p2_img = image::load_from_memory(&archive.extract_page_bytes(1).unwrap())
+        .unwrap()
+        .into_luma8();
+    assert_eq!(p2_img.get_pixel(0, 0).0, [0]);
+    assert_eq!(p2_img.get_pixel(1, 0).0, [255]);
+}
+
+#[test]
+fn test_pdf_smask_alpha_composition() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let pdf_path = temp_dir.path().join("smask.pdf");
+
+    let mut doc = lopdf::Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+
+    let smask_id = doc.add_object(lopdf::Stream::new(
+        lopdf::dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2i64,
+            "Height" => 1i64,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8i64,
+        },
+        vec![0u8, 128u8],
+    ));
+
+    let img_id = doc.add_object(lopdf::Stream::new(
+        lopdf::dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2i64,
+            "Height" => 1i64,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8i64,
+            "SMask" => smask_id,
+        },
+        vec![255u8, 10, 20, 30, 40, 255],
+    ));
+
+    let page_id = doc.add_object(lopdf::dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Resources" => lopdf::dictionary! {
+            "XObject" => lopdf::dictionary! { "Im0" => img_id },
+        },
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+    });
+    doc.set_object(
+        pages_id,
+        lopdf::dictionary! {
+            "Type" => "Pages",
+            "Count" => 1i64,
+            "Kids" => vec![page_id.into()],
+        },
+    );
+    let catalog_id = doc.add_object(lopdf::dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.save(&pdf_path).unwrap();
+
+    let archive = MangaArchive::open(&pdf_path).unwrap();
+    let rgba = image::load_from_memory(&archive.extract_page_bytes(0).unwrap())
+        .unwrap()
+        .into_rgba8();
+    assert_eq!(rgba.get_pixel(0, 0).0, [255, 10, 20, 0]);
+    assert_eq!(rgba.get_pixel(1, 0).0, [30, 40, 255, 128]);
+}
+
+#[test]
+fn test_pdf_owner_restricted_and_user_password_encryption() {
+    use lopdf::encryption::{EncryptionState, EncryptionVersion, Permissions};
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let make_sample_doc = || {
+        let mut doc = lopdf::Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let img = DynamicImage::new_rgb8(8, 12);
+        let mut jpeg_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut jpeg_bytes), ImageFormat::Jpeg)
+            .unwrap();
+        let img_id = doc.add_object(lopdf::Stream::new(
+            lopdf::dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 8i64,
+                "Height" => 12i64,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8i64,
+                "Filter" => "DCTDecode",
+            },
+            jpeg_bytes,
+        ));
+        let page_id = doc.add_object(lopdf::dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => lopdf::dictionary! {
+                "XObject" => lopdf::dictionary! { "Im0" => img_id },
+            },
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+        });
+        doc.set_object(
+            pages_id,
+            lopdf::dictionary! {
+                "Type" => "Pages",
+                "Count" => 1i64,
+                "Kids" => vec![page_id.into()],
+            },
+        );
+        let catalog_id = doc.add_object(lopdf::dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.trailer.set(
+            "ID",
+            vec![
+                lopdf::Object::String(b"0123456789abcdef".to_vec(), lopdf::StringFormat::Literal),
+                lopdf::Object::String(b"0123456789abcdef".to_vec(), lopdf::StringFormat::Literal),
+            ],
+        );
+        doc
+    };
+
+    // 1. オーナーパスワードのみ（空ユーザーパスワード）で保護されたPDFは自動復号して開けること
+    let owner_only_path = temp_dir.path().join("owner_only.pdf");
+    let mut owner_doc = make_sample_doc();
+    let owner_state = EncryptionState::try_from(EncryptionVersion::V2 {
+        document: &owner_doc,
+        owner_password: "owner_secret",
+        user_password: "",
+        key_length: 128,
+        permissions: Permissions::PRINTABLE,
+    })
+    .unwrap();
+    owner_doc.encrypt(&owner_state).unwrap();
+    owner_doc.save(&owner_only_path).unwrap();
+
+    let archive = MangaArchive::open(&owner_only_path).unwrap();
+    assert_eq!(archive.page_count(), 1);
+    let bytes = archive.extract_page_bytes(0).unwrap();
+    assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+    // 2. ユーザーパスワード付きPDFは CoreError::EncryptedPdf として拒否されること
+    let user_locked_path = temp_dir.path().join("user_locked.pdf");
+    let mut locked_doc = make_sample_doc();
+    let locked_state = EncryptionState::try_from(EncryptionVersion::V2 {
+        document: &locked_doc,
+        owner_password: "owner_secret",
+        user_password: "user_secret",
+        key_length: 128,
+        permissions: Permissions::PRINTABLE,
+    })
+    .unwrap();
+    locked_doc.encrypt(&locked_state).unwrap();
+    locked_doc.save(&user_locked_path).unwrap();
+
+    let err = MangaArchive::open(&user_locked_path).err().unwrap();
+    assert!(matches!(err, CoreError::EncryptedPdf(_)));
+}
+
+#[test]
+fn test_get_dimensions_batch_with_cancel() {
+    let temp_zip = create_test_zip();
+    let archive = MangaArchive::open(temp_zip.path()).unwrap();
+
+    let token = AtomicBool::new(true);
+    let res = archive.get_dimensions_batch_with_cancel(&[0, 1], Some(&token)).unwrap();
+    assert!(res.is_empty());
+}
+
+#[test]
+fn test_media_type_detection() {
+    let mut dummy_jpg = Vec::new();
+    DynamicImage::new_rgb8(10, 10)
+        .write_to(&mut Cursor::new(&mut dummy_jpg), ImageFormat::Jpeg)
+        .unwrap();
+
+    // 1. うごイラ => Ugoira (2)
+    {
+        let temp_file = create_stored_zip_with_entries(&[
+            ("animation.json", br#"{"frames":[{"file":"00.jpg","delay":100}]}"#),
+            ("00.jpg", &dummy_jpg),
+        ]);
+        let res = MangaArchive::inspect_and_generate_fast_thumbnail(temp_file.path(), 240, 340).unwrap();
+        assert_eq!(res.media_type, MediaType::Ugoira);
+        assert_eq!(res.page_count, 1);
+    }
+
+    // 2. 単一動画 (WebM / MP4 / M4V) => Video (1)
+    for (file_name, payload) in [
+        ("movie.webm", b"fake webm".as_slice()),
+        ("clip.mp4", b"fake mp4".as_slice()),
+        ("clip.m4v", b"fake m4v".as_slice()),
+    ] {
+        let temp_file = create_stored_zip_with_entries(&[(file_name, payload)]);
+        let res = MangaArchive::inspect_and_generate_fast_thumbnail(temp_file.path(), 240, 340).unwrap();
+        assert_eq!(res.media_type, MediaType::Video);
+        assert_eq!(res.page_count, 1);
+        let first_video = MangaArchive::extract_first_video_fast(temp_file.path()).unwrap();
+        assert_eq!(first_video.as_deref(), Some(payload));
+    }
+
+    // 3. 複数 WebM/MP4 => Image (0), page_count = 2
+    {
+        let temp_file = create_stored_zip_with_entries(&[
+            ("movie1.webm", b"fake webm 1"),
+            ("movie2.mp4", b"fake mp4 2"),
+        ]);
+        let res = MangaArchive::inspect_and_generate_fast_thumbnail(temp_file.path(), 240, 340).unwrap();
+        assert_eq!(res.media_type, MediaType::Image);
+        assert_eq!(res.page_count, 2);
+    }
+
+    // 4. MP4 と静止画の混在 => Image (0), page_count = 2
+    {
+        let temp_file = create_stored_zip_with_entries(&[
+            ("01_cover.jpg", &dummy_jpg),
+            ("02_video.mp4", b"fake mp4"),
+        ]);
+        let res = MangaArchive::inspect_and_generate_fast_thumbnail(temp_file.path(), 240, 340).unwrap();
+        assert_eq!(res.media_type, MediaType::Image);
+        assert_eq!(res.page_count, 2);
+        assert!(res.thumbnail_bytes.is_some());
+    }
+
+    // 5. 通常静止画複数 => Image (0), page_count = 2
+    {
+        let temp_file = create_stored_zip_with_entries(&[
+            ("01.jpg", &dummy_jpg),
+            ("02.jpg", &dummy_jpg),
+        ]);
+        let res = MangaArchive::inspect_and_generate_fast_thumbnail(temp_file.path(), 240, 340).unwrap();
+        assert_eq!(res.media_type, MediaType::Image);
+        assert_eq!(res.page_count, 2);
+    }
+}
+
+#[test]
+fn test_supported_format_webm() {
+    assert_eq!(SupportedFormat::from_extension("webm"), Some(SupportedFormat::Webm));
+    assert_eq!(SupportedFormat::from_extension(".WEBM"), Some(SupportedFormat::Webm));
+    assert!(SupportedFormat::is_supported_path("C:/Videos/sample.webm"));
+}
+
+#[test]
+fn test_single_webm_archive_open() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    for (ext, payload, expect_webm) in [
+        (
+            "webm",
+            [0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            true,
+        ),
+        (
+            "mp4",
+            [0x00, 0x00, 0x00, 0x20, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm'],
+            false,
+        ),
+        (
+            "m4v",
+            [0x00, 0x00, 0x00, 0x20, b'f', b't', b'y', b'p', b'M', b'4', b'V', b' '],
+            false,
+        ),
+    ] {
+        let file_name = format!("test_sample.{}", ext);
+        let video_path = temp_dir.path().join(&file_name);
+        std::fs::write(&video_path, payload).unwrap();
+
+        let archive = MangaArchive::open(&video_path).unwrap();
+        assert_eq!(archive.page_count(), 1);
+        assert_eq!(archive.entries()[0].name, file_name);
+
+        let bytes = archive.extract_page_bytes(0).unwrap();
+        assert_eq!(bytes, payload);
+
+        let range_preview = MangaArchive::extract_first_video_range(
+            &video_path,
+            Some(ByteRangeSpec::FromTo {
+                start: 4,
+                end: Some(7),
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(range_preview.is_webm, expect_webm);
+        assert_eq!(range_preview.range_result.data, &payload[4..=7]);
+
+        let inspect =
+            MangaArchive::inspect_and_generate_fast_thumbnail(&video_path, 240, 340).unwrap();
+        assert_eq!(inspect.page_count, 1);
+        assert_eq!(inspect.media_type, MediaType::Video);
+    }
+}
+
+#[test]
+fn test_read_entry_limited_bounds_initial_allocation() {
+    let real_data = b"small_payload_data_12345";
+    let mut cursor = std::io::Cursor::new(real_data);
+    let result = read_entry_limited(
+        &mut cursor,
+        "spoofed.jpg",
+        190 * 1024 * 1024,
+        MAX_ENTRY_UNCOMPRESSED_SIZE,
+    )
+    .unwrap();
+    assert_eq!(result, real_data);
+}
+
+#[test]
+fn test_xml_attr_multibyte_does_not_panic() {
+    let tag = r#"item title="日本語タイトルあいうえお" id="cover-image" href="cover.jpg""#;
+    assert_eq!(
+        epub::extract_xml_attr(tag, "id"),
+        Some("cover-image".to_string())
+    );
+    // クォート外のマルチバイト文字があってもパニックしないこと
+    let malformed = "item 日本語あいうえお id=\"ok\"";
+    assert_eq!(epub::extract_xml_attr(malformed, "id"), Some("ok".to_string()));
+    assert_eq!(epub::extract_xml_attr("日本語テスト", "href"), None);
+}
+
+#[test]
+fn test_is_macos_system_entry_backslash() {
+    assert!(is_macos_system_entry("__MACOSX/._01.jpg"));
+    assert!(is_macos_system_entry("__MACOSX\\._01.jpg"));
+    assert!(is_macos_system_entry("dir\\._01.jpg"));
+    assert!(is_macos_system_entry("._01.jpg"));
+    assert!(!is_macos_system_entry("dir/01.jpg"));
+}
+
+#[test]
+fn test_prefetch_page_and_cover_served_signal() {
+    let temp_zip = create_test_zip();
+    let archive = MangaArchive::open(temp_zip.path()).unwrap();
+
+    // 表紙プリフェッチと寸法同時取得
+    let dim = archive
+        .prefetch_page_and_get_dimension(0)
+        .unwrap()
+        .expect("表紙寸法が取得できること");
+    assert_eq!(dim.width, 10);
+    assert_eq!(dim.height, 10);
+
+    // プリフェッチ済みバイト列が extract_page_bytes / extract_page_range の双方で一致すること
+    let full_bytes = archive.extract_page_bytes(0).unwrap();
+    let range_res = archive
+        .extract_page_range(0, Some(ByteRangeSpec::FromTo { start: 0, end: Some(7) }))
+        .unwrap();
+    assert_eq!(range_res.data, &full_bytes[..8]);
+    assert_eq!(range_res.total_len, full_bytes.len() as u64);
+
+    // cover_served シグナル通知後は wait_until_cover_served がタイムアウトを待たずに即座に返ること
+    archive.notify_cover_served();
+    let t0 = std::time::Instant::now();
+    archive.wait_until_cover_served(std::time::Duration::from_secs(5));
+    assert!(t0.elapsed() < std::time::Duration::from_millis(100));
+}

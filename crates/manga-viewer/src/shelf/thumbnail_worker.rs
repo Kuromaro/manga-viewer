@@ -1,0 +1,361 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use gpui::RenderImage;
+use manga_core::library::BatchCancelState;
+use manga_core::{BatchThumbnailItem, LibraryManager, MangaArchive, SupportedFormat};
+
+use crate::image_util::decode_bytes_to_render_image;
+use crate::media::wmf_player::{extract_first_frame_jpeg, WmfVideoSource};
+
+/// サムネイル生成のディスク I/O 競合を防ぐ直列化ロック
+static THUMBNAIL_IO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// サムネイル生成・キャッシュ削除等のディスク I/O を直列化するロックを取得する
+pub fn lock_thumbnail_io() -> parking_lot::MutexGuard<'static, ()> {
+    THUMBNAIL_IO_LOCK.lock()
+}
+
+/// UI へ返すサムネイル準備完了通知（`failed == true` は生成/読込失敗）
+pub struct ThumbnailReadyEvent {
+    pub folder_gen: u64,
+    pub book_path: PathBuf,
+    pub item: Option<BatchThumbnailItem>,
+    pub render_image: Option<Arc<RenderImage>>,
+    pub failed: bool,
+}
+
+/// 重複チェック事前一括生成の進捗イベント
+pub enum PreGenProgressEvent {
+    ItemReady {
+        folder_gen: u64,
+        book_path: PathBuf,
+        item: BatchThumbnailItem,
+        render_image: Option<Arc<RenderImage>>,
+    },
+    ItemFailed {
+        folder_gen: u64,
+        book_path: PathBuf,
+    },
+    Completed {
+        folder_gen: u64,
+        cancelled: bool,
+    },
+}
+
+/// 可視範囲のキャッシュ済みサムネイルを redb から即座にオンデマンド読込・デコードする。
+/// 全冊一括読込による LRU 追い出しを防ぎ、1万冊超でも表示中のサムネイルを即座に描画する。
+pub fn spawn_cached_thumbnails_loader(
+    folder_gen: u64,
+    folder_gen_ref: Arc<AtomicU64>,
+    cache_dir: PathBuf,
+    cached_targets: Vec<(PathBuf, String)>,
+    tx: flume::Sender<ThumbnailReadyEvent>,
+) {
+    if cached_targets.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for (book_path, token) in cached_targets {
+            if folder_gen_ref.load(Ordering::SeqCst) != folder_gen {
+                return;
+            }
+            let decoded = LibraryManager::read_thumbnail_by_token(&cache_dir, &token)
+                .ok()
+                .and_then(|bytes| decode_bytes_to_render_image(&bytes).ok());
+            let failed = decoded.is_none();
+            let _ = tx.send(ThumbnailReadyEvent {
+                folder_gen,
+                book_path,
+                item: None,
+                render_image: decoded,
+                failed,
+            });
+        }
+    });
+}
+
+/// 未キャッシュサムネイル生成ジョブのパラメータ。
+pub struct UncachedThumbnailJob {
+    pub folder_gen: u64,
+    pub batch_gen: u64,
+    pub folder_gen_ref: Arc<AtomicU64>,
+    pub batch_gen_ref: Arc<AtomicU64>,
+    pub is_reader_active: Arc<AtomicBool>,
+    pub cache_dir: PathBuf,
+    pub uncached_paths: Vec<PathBuf>,
+    pub tx: flume::Sender<ThumbnailReadyEvent>,
+}
+
+/// 未キャッシュ書籍のサムネイルをバックグラウンドで順次プログレッシブ生成する。
+pub fn spawn_uncached_thumbnail_generator(job: UncachedThumbnailJob) {
+    let UncachedThumbnailJob {
+        folder_gen,
+        batch_gen,
+        folder_gen_ref,
+        batch_gen_ref,
+        is_reader_active,
+        cache_dir,
+        uncached_paths,
+        tx,
+    } = job;
+    if uncached_paths.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let is_cancelled = || {
+            if folder_gen_ref.load(Ordering::SeqCst) != folder_gen {
+                return BatchCancelState::CancelledFolderChanged;
+            }
+            if batch_gen_ref.load(Ordering::SeqCst) != batch_gen
+                || is_reader_active.load(Ordering::SeqCst)
+            {
+                return BatchCancelState::CancelledSameFolder;
+            }
+            BatchCancelState::Continue
+        };
+
+        if is_cancelled() != BatchCancelState::Continue {
+            return;
+        }
+
+        let _io_guard = THUMBNAIL_IO_LOCK.lock();
+        if is_cancelled() != BatchCancelState::Continue {
+            return;
+        }
+
+        let mut succeeded: HashSet<PathBuf> = HashSet::new();
+
+        // 未キャッシュ書籍のプログレッシブ生成
+        let (_, video_fallbacks) = LibraryManager::generate_thumbnails_batch_progressive_cancellable(
+            &uncached_paths,
+            &cache_dir,
+            |path_str, batch_item| {
+                // 中間イベント（サムネイル未確定）は無視して不要な読込・二重カウントを防ぐ
+                if batch_item.thumbnail_path.is_empty() {
+                    return;
+                }
+                let bp = PathBuf::from(path_str);
+                succeeded.insert(bp.clone());
+                let render_image = LibraryManager::read_thumbnail_by_token(
+                    &cache_dir,
+                    &batch_item.thumbnail_path,
+                )
+                .ok()
+                .and_then(|bytes| decode_bytes_to_render_image(&bytes).ok());
+                let _ = tx.send(ThumbnailReadyEvent {
+                    folder_gen,
+                    book_path: bp,
+                    item: Some(batch_item.clone()),
+                    render_image,
+                    failed: false,
+                });
+            },
+            is_cancelled,
+        );
+
+        let mut video_fallback_set: HashSet<PathBuf> = HashSet::new();
+        // Pure Rust 動画サムネイル非対応コーデック向けの Media Foundation フォールバック
+        for video_path_str in video_fallbacks {
+            if is_cancelled() != BatchCancelState::Continue {
+                return;
+            }
+            let path = PathBuf::from(&video_path_str);
+            video_fallback_set.insert(path.clone());
+            if let Some((item, render_image)) = generate_wmf_fallback_thumb(&path, &cache_dir, true)
+            {
+                succeeded.insert(path.clone());
+                let _ = tx.send(ThumbnailReadyEvent {
+                    folder_gen,
+                    book_path: path,
+                    item: Some(item),
+                    render_image,
+                    failed: false,
+                });
+            } else {
+                let _ = tx.send(ThumbnailReadyEvent {
+                    folder_gen,
+                    book_path: path,
+                    item: None,
+                    render_image: None,
+                    failed: true,
+                });
+            }
+        }
+
+        // キャンセルされていないのに成功しなかった本（破損書庫・非対応等）を失敗通知し無限リトライを防止
+        if is_cancelled() == BatchCancelState::Continue {
+            for p in uncached_paths {
+                if !succeeded.contains(&p) && !video_fallback_set.contains(&p) {
+                    let _ = tx.send(ThumbnailReadyEvent {
+                        folder_gen,
+                        book_path: p,
+                        item: None,
+                        render_image: None,
+                        failed: true,
+                    });
+                }
+            }
+        }
+    });
+}
+
+/// 重複チェック前の全未生成サムネイル一括生成ワーカーを起動する
+pub fn spawn_duplicate_pregen_worker(
+    folder_gen: u64,
+    folder_gen_ref: Arc<AtomicU64>,
+    cancel_flag: Arc<AtomicBool>,
+    cache_dir: PathBuf,
+    targets: Vec<PathBuf>,
+    tx: flume::Sender<PreGenProgressEvent>,
+) {
+    std::thread::spawn(move || {
+        const CHUNK_SIZE: usize = 64;
+        let check_cancel = || {
+            if folder_gen_ref.load(Ordering::SeqCst) != folder_gen {
+                BatchCancelState::CancelledFolderChanged
+            } else if cancel_flag.load(Ordering::SeqCst) {
+                BatchCancelState::CancelledSameFolder
+            } else {
+                BatchCancelState::Continue
+            }
+        };
+
+        for chunk in targets.chunks(CHUNK_SIZE) {
+            if check_cancel() != BatchCancelState::Continue {
+                let _ = tx.send(PreGenProgressEvent::Completed {
+                    folder_gen,
+                    cancelled: true,
+                });
+                return;
+            }
+
+            let _io_guard = THUMBNAIL_IO_LOCK.lock();
+            if check_cancel() != BatchCancelState::Continue {
+                let _ = tx.send(PreGenProgressEvent::Completed {
+                    folder_gen,
+                    cancelled: true,
+                });
+                return;
+            }
+
+            let mut succeeded_in_chunk = HashSet::<PathBuf>::new();
+            let (generated, video_fallbacks) =
+                LibraryManager::generate_thumbnails_batch_progressive_cancellable(
+                    chunk,
+                    &cache_dir,
+                    |path_str, batch_item| {
+                        // 中間イベント（サムネイル未確定）は無視して二重カウントを防ぐ
+                        if batch_item.thumbnail_path.is_empty() {
+                            return;
+                        }
+                        let p = PathBuf::from(path_str);
+                        let _ = tx.send(PreGenProgressEvent::ItemReady {
+                            folder_gen,
+                            book_path: p,
+                            item: batch_item.clone(),
+                            render_image: None,
+                        });
+                    },
+                    check_cancel,
+                );
+
+            for p in generated.keys() {
+                succeeded_in_chunk.insert(PathBuf::from(p));
+            }
+            let video_set: HashSet<PathBuf> = video_fallbacks.iter().map(PathBuf::from).collect();
+
+            if check_cancel() != BatchCancelState::Continue {
+                let _ = tx.send(PreGenProgressEvent::Completed {
+                    folder_gen,
+                    cancelled: true,
+                });
+                return;
+            }
+
+            for p in chunk {
+                if !succeeded_in_chunk.contains(p) && !video_set.contains(p) {
+                    let _ = tx.send(PreGenProgressEvent::ItemFailed {
+                        folder_gen,
+                        book_path: p.clone(),
+                    });
+                }
+            }
+
+            for vp in video_fallbacks {
+                if check_cancel() != BatchCancelState::Continue {
+                    let _ = tx.send(PreGenProgressEvent::Completed {
+                        folder_gen,
+                        cancelled: true,
+                    });
+                    return;
+                }
+                let path = PathBuf::from(&vp);
+                if let Some((item, render_image)) =
+                    generate_wmf_fallback_thumb(&path, &cache_dir, false)
+                {
+                    let _ = tx.send(PreGenProgressEvent::ItemReady {
+                        folder_gen,
+                        book_path: path,
+                        item,
+                        render_image,
+                    });
+                } else {
+                    let _ = tx.send(PreGenProgressEvent::ItemFailed {
+                        folder_gen,
+                        book_path: path,
+                    });
+                }
+            }
+        }
+
+        let cancelled = check_cancel() != BatchCancelState::Continue;
+        let _ = tx.send(PreGenProgressEvent::Completed {
+            folder_gen,
+            cancelled,
+        });
+    });
+}
+
+fn generate_wmf_fallback_thumb(
+    path: &PathBuf,
+    cache_dir: &Path,
+    decode_render_image: bool,
+) -> Option<(BatchThumbnailItem, Option<Arc<RenderImage>>)> {
+    let source = if SupportedFormat::from_path(path).is_some_and(SupportedFormat::is_single_video) {
+        Some(WmfVideoSource::File(path.clone()))
+    } else if let Ok(bytes) = MangaArchive::extract_first_video_fast(path) {
+        bytes.map(WmfVideoSource::Bytes)
+    } else {
+        None
+    };
+    let src = source?;
+    let raw_jpeg = extract_first_frame_jpeg(src, 240, 340).ok()?;
+    let (normalized_jpeg, dhash_opt) =
+        MangaArchive::encode_raw_bytes_to_jpeg_with_dhash(raw_jpeg, 240, 340).ok()?;
+    let token_path = LibraryManager::save_thumbnail_bytes_with_options(
+        path,
+        cache_dir,
+        &normalized_jpeg,
+        None,
+        Some(1),
+    )
+    .ok()?;
+    let token_str = token_path.to_string_lossy().to_string();
+    let render_image = if decode_render_image {
+        decode_bytes_to_render_image(&normalized_jpeg).ok()
+    } else {
+        None
+    };
+    Some((
+        BatchThumbnailItem {
+            thumbnail_path: token_str,
+            page_count: Some(1),
+            media_type: 1,
+            cover_dhash: dhash_opt.map(|h| format!("{:016x}", h)),
+        },
+        render_image,
+    ))
+}

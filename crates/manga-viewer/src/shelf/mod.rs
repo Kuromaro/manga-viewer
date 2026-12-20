@@ -1,0 +1,1611 @@
+mod actions;
+mod card;
+pub mod dialogs;
+mod header;
+pub mod thumbnail_worker;
+mod thumbnails;
+mod watcher;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+use manga_core::{
+    matches_search_tokens, normalize_folder_path, parse_search_tokens, AppConfig, BookNameParser,
+    ConfigManager, DuplicateBadgeInfo, DuplicateDetectionResult, LibraryManager, MangaBookItem,
+    SortOrder, ViewMode,
+};
+use parking_lot::Mutex;
+
+use crate::image_util::decode_bytes_to_render_image;
+use crate::input_bindings::{resolve_shelf_key_action, ShelfAction};
+use crate::shelf::card::{render_book_card, BookCardProps};
+use crate::shelf::dialogs::{
+    render_context_menu, render_drop_import_modal, render_duplicate_pregen_modal,
+    render_rename_modal, BookContextMenuState, DropImportModalState, DuplicatePreGenAction,
+    DuplicatePreGenModalState, PopupScrollbarArg, RenameModalState,
+};
+use crate::shelf::header::ShelfHeaderState;
+use crate::shelf::thumbnail_worker::{PreGenProgressEvent, ThumbnailReadyEvent};
+use crate::ui::components::format_thousands;
+use crate::ui::icon::{icon, IconName};
+use crate::ui::image_cache::{ManagedImageCache, TextureGcQueue};
+use crate::ui::modal::{render_confirm_dialog, ConfirmModalState};
+use crate::ui::scrollbar::{
+    compute_scrollbar_metrics, render_vertical_scrollbar, ScrollbarController, ScrollbarProps,
+    VerticalScrollbarState, COMPACT_MIN_THUMB_HEIGHT_PX, COMPACT_TRACK_PAD_Y_PX,
+    DEFAULT_MIN_THUMB_HEIGHT_PX, DEFAULT_TRACK_PAD_Y_PX,
+};
+use crate::ui::text_context_menu::{
+    render_text_input_context_menu, TextInputContextMenuState,
+};
+use crate::ui::text_input::{TextInput, TextInputEvent};
+use crate::ui::theme::ThemeTokens;
+
+const GRID_GAP_PX: f32 = 20.0;
+const GRID_PAD_PX: f32 = 20.0;
+const CARD_WIDTH_PX: f32 = 170.0;
+const CARD_INFO_HEIGHT_PX: f32 = 52.0;
+const THUMB_CACHE_LIMIT: usize = 600;
+const VISIBLE_BUFFER_ROWS: usize = 3;
+
+pub enum ShelfEvent {
+    OpenBook(PathBuf),
+    OpenSettings,
+    ShowToast { message: String, is_error: bool },
+}
+
+enum SearchDropdownItem {
+    Bookmark(String),
+    History(String),
+}
+
+type ShelfEventCallback = Box<dyn Fn(ShelfEvent, &mut Window, &mut Context<ShelfView>)>;
+
+pub struct ShelfView {
+    focus_handle: FocusHandle,
+    config_manager: Arc<Mutex<ConfigManager>>,
+    is_reader_active: Arc<AtomicBool>,
+    gc: TextureGcQueue,
+    theme: ThemeTokens,
+
+    folder: Option<PathBuf>,
+    all_books: Vec<MangaBookItem>,
+    filtered_indices: Vec<usize>,
+    selected_index: Option<usize>,
+    last_columns: usize,
+    has_rendered_grid: bool,
+
+    duplicate_mode: bool,
+    duplicate_result: Option<DuplicateDetectionResult>,
+    is_checking_duplicates: bool,
+
+    thumbnails: ManagedImageCache<PathBuf>,
+    queued_thumbs: HashSet<PathBuf>,
+    queued_uncached: HashSet<PathBuf>,
+    active_priority_uncached: HashSet<PathBuf>,
+    failed_thumbs: HashSet<PathBuf>,
+    visible_pos_range: std::ops::Range<usize>,
+    is_scanning: bool,
+    status_text: String,
+
+    folder_gen: Arc<AtomicU64>,
+    batch_gen: Arc<AtomicU64>,
+    visible_uncached_gen: Arc<AtomicU64>,
+    thumb_tx: flume::Sender<ThumbnailReadyEvent>,
+    pregen_tx: flume::Sender<PreGenProgressEvent>,
+    pregen_cancel_flag: Option<Arc<AtomicBool>>,
+    watcher_stop: Option<Arc<AtomicBool>>,
+    last_internal_fs_action_at: Option<Instant>,
+    pending_watcher_rescan: bool,
+
+    search_input: Entity<TextInput>,
+    search_dropdown_open: bool,
+    search_dropdown_highlight: Option<usize>,
+    suppress_blur_history_once: bool,
+    pre_search_book_path: Option<PathBuf>,
+    pending_restore_book_path: Option<PathBuf>,
+
+    scroll_handle: UniformListScrollHandle,
+    scrollbar: VerticalScrollbarState,
+    recent_scroll: ScrollbarController,
+    search_scroll: ScrollbarController,
+    ctx_submenu_scroll: ScrollbarController,
+    rename_sug_scroll: ScrollbarController,
+    drop_list_scroll: ScrollbarController,
+    recent_dropdown_open: bool,
+    sort_dropdown_open: bool,
+
+    rename_modal: Option<RenameModalState>,
+    rename_sub: Option<Subscription>,
+    drop_modal: Option<DropImportModalState>,
+    is_importing_drop: bool,
+    pregen_modal: Option<DuplicatePreGenModalState>,
+    context_menu: Option<BookContextMenuState>,
+    text_context_menu: Option<TextInputContextMenuState>,
+    confirm_modal: Option<ConfirmModalState>,
+
+    _subscriptions: Vec<Subscription>,
+    on_event: Option<ShelfEventCallback>,
+}
+
+impl ShelfView {
+    pub fn new(
+        config_manager: Arc<Mutex<ConfigManager>>,
+        is_reader_active: Arc<AtomicBool>,
+        gc: TextureGcQueue,
+        theme: ThemeTokens,
+        initial_folder: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (thumb_tx, thumb_rx) = flume::unbounded::<ThumbnailReadyEvent>();
+        let (pregen_tx, pregen_rx) = flume::unbounded::<PreGenProgressEvent>();
+        let folder_gen = Arc::new(AtomicU64::new(0));
+        let batch_gen = Arc::new(AtomicU64::new(0));
+        let visible_uncached_gen = Arc::new(AtomicU64::new(0));
+
+        // サムネイル非同期受信ループ
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = thumb_rx.recv_async().await {
+                let ok = this
+                    .update(cx, |view, cx| {
+                        view.queued_thumbs.remove(&ev.book_path);
+                        view.queued_uncached.remove(&ev.book_path);
+                        view.active_priority_uncached.remove(&ev.book_path);
+                        if view.folder_gen.load(Ordering::SeqCst) != ev.folder_gen
+                            || !view.all_books.iter().any(|b| b.path == ev.book_path)
+                        {
+                            if let Some(img) = ev.render_image {
+                                view.gc.push(img);
+                            }
+                            return;
+                        }
+                        if ev.failed {
+                            view.failed_thumbs.insert(ev.book_path);
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(batch_item) = &ev.item {
+                            view.apply_batch_item_to_book(&ev.book_path, batch_item);
+                        }
+                        if let Some(render_image) = ev.render_image {
+                            // バックグラウンド一括生成(item.is_some())で画面外にある本は
+                            // メタデータのみ更新し、表示中のサムネイルLRUキャッシュを追い出さない
+                            let keep_in_cache = ev.item.is_none()
+                                || view.is_book_near_visible(&ev.book_path);
+                            if keep_in_cache {
+                                view.thumbnails.insert(ev.book_path, render_image);
+                            } else {
+                                view.gc.push(render_image);
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // 重複チェック事前生成イベント受信ループ
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = pregen_rx.recv_async().await {
+                let ok = this
+                    .update(cx, |view, cx| {
+                        view.handle_pregen_progress(ev, cx);
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let search_esc_ent = cx.entity().clone();
+        let search_sub_ent = cx.entity().clone();
+        let search_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "検索 (スペースAND / -除外)")
+                .borderless(true)
+                .transparent_bg(true)
+                .with_height(32.0)
+                .with_padding_x(4.0)
+                .with_font_size(13.0);
+            input.set_theme(theme);
+            input
+                .on_submit(move |txt, window, cx| {
+                    let txt = txt.to_string();
+                    search_sub_ent.update(cx, |view, cx| {
+                        view.submit_search_query(&txt, window, cx);
+                    });
+                })
+                .on_escape(move |window, cx| {
+                    search_esc_ent.update(cx, |view, cx| {
+                        if view.text_context_menu.is_some() {
+                            view.text_context_menu = None;
+                            cx.notify();
+                        } else if view.search_dropdown_open {
+                            view.search_dropdown_open = false;
+                            view.search_dropdown_highlight = None;
+                            cx.notify();
+                        } else if !view.search_input.read(cx).text().is_empty() {
+                            view.clear_search(cx);
+                        } else {
+                            view.focus(window, cx);
+                        }
+                    });
+                })
+        });
+
+        let sub_observe = cx.observe(&search_input, |this, input_ent, cx| {
+            let text_now = input_ent.read(cx).text().to_string();
+            if text_now.trim().is_empty() {
+                // 空時は clear_search 等で復元できるようここでは消さない
+            } else if this.pre_search_book_path.is_none() {
+                this.pre_search_book_path = this.selected_book().map(|b| b.path.clone());
+            }
+            this.search_dropdown_highlight = None;
+            this.rebuild_filtered_indices(cx);
+            cx.notify();
+        });
+
+        let sub_events = cx.subscribe(&search_input, |this, _, ev: &TextInputEvent, cx| {
+            this.handle_search_input_event(ev, cx);
+        });
+
+        let mut view = Self {
+            focus_handle: cx.focus_handle(),
+            config_manager,
+            is_reader_active,
+            gc: gc.clone(),
+            theme,
+            folder: None,
+            all_books: Vec::new(),
+            filtered_indices: Vec::new(),
+            selected_index: None,
+            last_columns: 5,
+            has_rendered_grid: false,
+            duplicate_mode: false,
+            duplicate_result: None,
+            is_checking_duplicates: false,
+            thumbnails: ManagedImageCache::new(THUMB_CACHE_LIMIT, gc),
+            queued_thumbs: HashSet::new(),
+            queued_uncached: HashSet::new(),
+            active_priority_uncached: HashSet::new(),
+            failed_thumbs: HashSet::new(),
+            visible_pos_range: 0..0,
+            is_scanning: false,
+            status_text: "フォルダを開くかドラッグ＆ドロップしてください".to_string(),
+            folder_gen,
+            batch_gen,
+            visible_uncached_gen,
+            thumb_tx,
+            pregen_tx,
+            pregen_cancel_flag: None,
+            watcher_stop: None,
+            last_internal_fs_action_at: None,
+            pending_watcher_rescan: false,
+            search_input,
+            search_dropdown_open: false,
+            search_dropdown_highlight: None,
+            suppress_blur_history_once: false,
+            pre_search_book_path: None,
+            pending_restore_book_path: None,
+            scroll_handle: UniformListScrollHandle::new(),
+            scrollbar: VerticalScrollbarState::new(),
+            recent_scroll: ScrollbarController::new(),
+            search_scroll: ScrollbarController::new(),
+            ctx_submenu_scroll: ScrollbarController::new(),
+            rename_sug_scroll: ScrollbarController::new(),
+            drop_list_scroll: ScrollbarController::new(),
+            recent_dropdown_open: false,
+            sort_dropdown_open: false,
+            rename_modal: None,
+            rename_sub: None,
+            drop_modal: None,
+            is_importing_drop: false,
+            pregen_modal: None,
+            context_menu: None,
+            text_context_menu: None,
+            confirm_modal: None,
+            _subscriptions: vec![sub_observe, sub_events],
+            on_event: None,
+        };
+
+        if let Some(folder) = initial_folder {
+            view.load_folder(folder, cx);
+        }
+
+        view
+    }
+
+    pub fn on_event(
+        mut self,
+        cb: impl Fn(ShelfEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Self {
+        self.on_event = Some(Box::new(cb));
+        self
+    }
+
+    fn emit_event(&mut self, event: ShelfEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cb) = self.on_event.take() {
+            cb(event, window, cx);
+            self.on_event = Some(cb);
+        }
+    }
+
+    fn notify_toast(
+        &mut self,
+        message: impl Into<String>,
+        is_error: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.emit_event(
+            ShelfEvent::ShowToast {
+                message: message.into(),
+                is_error,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn set_theme(&mut self, theme: ThemeTokens, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.search_input.update(cx, |i, cx| {
+            i.set_theme(theme);
+            cx.notify();
+        });
+        if let Some(rm) = &self.rename_modal {
+            rm.input.update(cx, |i, cx| {
+                i.set_theme(theme);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    pub fn search_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.search_input.read(cx).focus_handle(cx)
+    }
+
+    pub fn books_in_display_order(&self) -> Vec<PathBuf> {
+        self.filtered_indices
+            .iter()
+            .filter_map(|&idx| self.all_books.get(idx).map(|b| b.path.clone()))
+            .collect()
+    }
+
+    pub fn update_thumbnail_from_bytes(
+        &mut self,
+        book_path: &Path,
+        jpeg_bytes: &[u8],
+        token_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(render_img) = decode_bytes_to_render_image(jpeg_bytes) {
+            self.thumbnails.insert(book_path.to_path_buf(), render_img);
+            if let Some(tok) = token_path {
+                if let Some(book) = self.all_books.iter_mut().find(|b| b.path == book_path) {
+                    book.thumbnail_path = Some(tok);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn apply_batch_item_to_book(
+        &mut self,
+        book_path: &Path,
+        batch_item: &manga_core::BatchThumbnailItem,
+    ) {
+        if let Some(book) = self.all_books.iter_mut().find(|b| b.path == book_path) {
+            if !batch_item.thumbnail_path.is_empty() {
+                book.thumbnail_path = Some(PathBuf::from(&batch_item.thumbnail_path));
+            }
+            book.page_count = batch_item.page_count;
+            book.media_type = batch_item.media_type;
+            book.cover_dhash = batch_item.cover_dhash.clone();
+        }
+    }
+
+    fn save_config_async(&self, cx: &Context<Self>) {
+        let pending = self.config_manager.lock().prepare_save_payload();
+        if let Ok(pending) = pending {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = pending.write_atomic();
+                })
+                .detach();
+        }
+    }
+
+    fn effective_cache_dir(&self) -> PathBuf {
+        self.config_manager.lock().effective_cache_dir()
+    }
+
+    fn config_snapshot(&self) -> AppConfig {
+        self.config_manager.lock().config().clone()
+    }
+
+    fn search_dropdown_items(&self, cfg: &AppConfig) -> Vec<SearchDropdownItem> {
+        let mut items = Vec::with_capacity(cfg.search_bookmarks.len() + cfg.search_history.len());
+        let mut seen = HashSet::new();
+        for b in &cfg.search_bookmarks {
+            if seen.insert(b.clone()) {
+                items.push(SearchDropdownItem::Bookmark(b.clone()));
+            }
+        }
+        for h in &cfg.search_history {
+            if seen.insert(h.clone()) {
+                items.push(SearchDropdownItem::History(h.clone()));
+            }
+        }
+        items
+    }
+
+    fn handle_search_input_event(&mut self, ev: &TextInputEvent, cx: &mut Context<Self>) {
+        match ev {
+            TextInputEvent::FocusChanged(focused) => {
+                if *focused {
+                    self.recent_dropdown_open = false;
+                    self.sort_dropdown_open = false;
+                    let cfg = self.config_snapshot();
+                    let has_items = !self.search_dropdown_items(&cfg).is_empty();
+                    if has_items && self.text_context_menu.is_none() {
+                        self.search_dropdown_open = true;
+                        self.search_dropdown_highlight = None;
+                    }
+                } else {
+                    if self.suppress_blur_history_once {
+                        self.suppress_blur_history_once = false;
+                        self.search_dropdown_open = false;
+                        self.search_dropdown_highlight = None;
+                        cx.notify();
+                        return;
+                    }
+                    if self.text_context_menu.is_none() {
+                        self.search_dropdown_open = false;
+                        self.search_dropdown_highlight = None;
+                        let q = self.search_input.read(cx).text().trim().to_string();
+                        if !q.is_empty() {
+                            self.record_search_history(&q, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            TextInputEvent::ClickedWhileFocused => {
+                let cfg = self.config_snapshot();
+                if !self.search_dropdown_items(&cfg).is_empty() {
+                    self.search_dropdown_open = !self.search_dropdown_open;
+                    self.search_dropdown_highlight = None;
+                    cx.notify();
+                }
+            }
+            TextInputEvent::RightClicked(pos) => {
+                self.search_dropdown_open = false;
+                let inp = self.search_input.clone();
+                let ent = cx.entity().clone();
+                self.text_context_menu = Some(TextInputContextMenuState::for_input(
+                    inp,
+                    *pos,
+                    Some(Arc::new(move |_, cx| {
+                        ent.update(cx, |this, cx| this.clear_search(cx));
+                    })),
+                    cx,
+                ));
+                cx.notify();
+            }
+            TextInputEvent::KeyNavigate(delta) => {
+                let cfg = self.config_snapshot();
+                let items = self.search_dropdown_items(&cfg);
+                if items.is_empty() {
+                    return;
+                }
+                if !self.search_dropdown_open {
+                    self.search_dropdown_open = true;
+                    self.search_dropdown_highlight = Some(0);
+                } else {
+                    let len = items.len() as isize;
+                    let next = match self.search_dropdown_highlight {
+                        Some(cur) => ((cur as isize + *delta).rem_euclid(len)) as usize,
+                        None if *delta >= 0 => 0,
+                        None => (len - 1) as usize,
+                    };
+                    self.search_dropdown_highlight = Some(next);
+                }
+                cx.notify();
+            }
+            TextInputEvent::Submitted => {}
+            TextInputEvent::Escaped => {
+                self.search_dropdown_open = false;
+                self.search_dropdown_highlight = None;
+                cx.notify();
+            }
+            TextInputEvent::Changed
+            | TextInputEvent::CursorMoved
+            | TextInputEvent::TabPressed
+            | TextInputEvent::FormatShortcut => {}
+        }
+    }
+
+    fn record_search_history(&self, query: &str, cx: &Context<Self>) {
+        {
+            let mut mgr = self.config_manager.lock();
+            mgr.config_mut().add_search_history(query);
+        }
+        self.save_config_async(cx);
+    }
+
+    fn submit_search_query(&mut self, txt: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_dropdown_open {
+            if let Some(hi) = self.search_dropdown_highlight {
+                let cfg = self.config_snapshot();
+                let items = self.search_dropdown_items(&cfg);
+                if let Some(item) = items.get(hi) {
+                    let kw = match item {
+                        SearchDropdownItem::Bookmark(s) | SearchDropdownItem::History(s) => {
+                            s.clone()
+                        }
+                    };
+                    self.apply_search_dropdown_choice(&kw, Some(window), cx);
+                    return;
+                }
+            }
+        }
+        let trimmed = txt.trim().to_string();
+        if !trimmed.is_empty() {
+            self.record_search_history(&trimmed, cx);
+        }
+        self.search_dropdown_open = false;
+        self.search_dropdown_highlight = None;
+        self.suppress_blur_history_once = true;
+        self.focus(window, cx);
+        if !self.filtered_indices.is_empty() {
+            self.selected_index = Some(0);
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    fn apply_search_dropdown_choice(
+        &mut self,
+        query: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pre_search_book_path.is_none() {
+            self.pre_search_book_path = self.selected_book().map(|b| b.path.clone());
+        }
+        self.search_dropdown_open = false;
+        self.search_dropdown_highlight = None;
+        self.search_input.update(cx, |ti, cx| ti.set_text(query, cx));
+        self.record_search_history(query, cx);
+        self.rebuild_filtered_indices(cx);
+        if let Some(w) = window {
+            self.suppress_blur_history_once = true;
+            self.focus(w, cx);
+        }
+        if !self.filtered_indices.is_empty() {
+            self.selected_index = Some(0);
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        let cur_selected = self.selected_book().map(|b| b.path.clone());
+        let pre_search = self.pre_search_book_path.take();
+        self.search_input.update(cx, |ti, cx| ti.clear(cx));
+        self.search_dropdown_highlight = None;
+        self.rebuild_filtered_indices(cx);
+        let restore_target = cur_selected.or(pre_search);
+        if let Some(p) = restore_target {
+            self.select_book_by_path(&p, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_search_bookmark(&mut self, query: &str, cx: &mut Context<Self>) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        {
+            let mut mgr = self.config_manager.lock();
+            mgr.config_mut().toggle_search_bookmark(trimmed);
+        }
+        self.save_config_async(cx);
+        let cfg = self.config_snapshot();
+        if self.search_dropdown_items(&cfg).is_empty() {
+            self.search_dropdown_open = false;
+            self.search_dropdown_highlight = None;
+        }
+        cx.notify();
+    }
+
+    fn remove_search_history_item(&mut self, query: &str, cx: &mut Context<Self>) {
+        {
+            let mut mgr = self.config_manager.lock();
+            mgr.config_mut().remove_search_history(query);
+        }
+        self.save_config_async(cx);
+        let cfg = self.config_snapshot();
+        if self.search_dropdown_items(&cfg).is_empty() {
+            self.search_dropdown_open = false;
+            self.search_dropdown_highlight = None;
+        }
+        cx.notify();
+    }
+
+    pub fn load_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.load_folder_internal(folder, true, cx);
+    }
+
+    pub(super) fn load_folder_internal(
+        &mut self,
+        folder: PathBuf,
+        reset_to_top: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !folder.is_dir() {
+            self.status_text = format!("フォルダが存在しません: {}", folder.display());
+            cx.notify();
+            return;
+        }
+
+        let same_folder = self
+            .folder
+            .as_ref()
+            .is_some_and(|cur| normalize_folder_path(cur) == normalize_folder_path(&folder));
+        if reset_to_top || !same_folder {
+            self.pending_restore_book_path = None;
+        }
+        if reset_to_top {
+            self.pre_search_book_path = None;
+            self.search_dropdown_highlight = None;
+            if !self.search_input.read(cx).text().is_empty() {
+                self.search_input.update(cx, |ti, cx| ti.clear(cx));
+            }
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.pending_watcher_rescan = false;
+
+        let f_gen = self.folder_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let b_gen = self.batch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(cancel) = self.pregen_cancel_flag.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.pregen_modal = None;
+        self.folder = Some(folder.clone());
+        self.all_books.clear();
+        self.filtered_indices.clear();
+        self.selected_index = None;
+        self.duplicate_mode = false;
+        self.duplicate_result = None;
+        self.is_checking_duplicates = false;
+        self.thumbnails.clear();
+        self.queued_thumbs.clear();
+        self.queued_uncached.clear();
+        self.active_priority_uncached.clear();
+        self.failed_thumbs.clear();
+        self.visible_pos_range = 0..0;
+        self.recent_dropdown_open = false;
+        self.sort_dropdown_open = false;
+        self.search_dropdown_open = false;
+        self.context_menu = None;
+        self.text_context_menu = None;
+        self.is_scanning = true;
+        self.status_text = format!("スキャン中: {}", folder.display());
+
+        let (cache_dir, sort_order, ng_words) = {
+            let mut mgr = self.config_manager.lock();
+            mgr.config_mut().last_opened_folder = Some(folder.clone());
+            mgr.config_mut().touch_recent_folder(folder.clone());
+            (
+                mgr.effective_cache_dir(),
+                mgr.config().sort_order,
+                mgr.config().ng_keywords.clone(),
+            )
+        };
+        self.save_config_async(cx);
+
+        self.restart_watcher(folder.clone(), f_gen, cx);
+        cx.notify();
+
+        let folder_gen_ref = Arc::clone(&self.folder_gen);
+        let batch_gen_ref = Arc::clone(&self.batch_gen);
+        let reader_active = Arc::clone(&self.is_reader_active);
+        let thumb_tx = self.thumb_tx.clone();
+
+        cx.spawn(async move |this, cx| {
+            let scan_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let folder_hash = LibraryManager::get_folder_hash(&folder);
+                    let active_db = LibraryManager::get_cache_file_by_hash(&cache_dir, &folder_hash);
+                    manga_core::store::retain_active_store(&active_db);
+                    manga_core::store::clear_all_pending_thumbnails();
+
+                    let parser = BookNameParser::new(ng_words);
+                    let mut books = LibraryManager::scan_folder(&folder, &cache_dir, &parser)?;
+                    LibraryManager::sort_books(&mut books, sort_order);
+                    Ok::<_, manga_core::CoreError>(books)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if folder_gen_ref.load(Ordering::SeqCst) != f_gen {
+                    return;
+                }
+                view.is_scanning = false;
+                match scan_res {
+                    Ok(books) => {
+                        view.status_text = format!("{} 冊", format_thousands(books.len()));
+                        view.all_books = books;
+                        view.rebuild_filtered_indices(cx);
+                        let restore_path = view.pending_restore_book_path.take();
+                        if reset_to_top {
+                            if !view.filtered_indices.is_empty() {
+                                view.selected_index = Some(0);
+                                view.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+                                let e_scroll = cx.entity().clone();
+                                cx.defer(move |cx| {
+                                    e_scroll.update(cx, |this, cx| {
+                                        if !this.filtered_indices.is_empty()
+                                            && this.selected_index == Some(0)
+                                        {
+                                            this.scroll_handle
+                                                .scroll_to_item(0, ScrollStrategy::Top);
+                                            cx.notify();
+                                        }
+                                    });
+                                });
+                            }
+                        } else if let Some(ref p) = restore_path {
+                            view.select_book_by_path(p, cx);
+                        } else if !view.filtered_indices.is_empty() {
+                            view.selected_index = Some(0);
+                        }
+                        view.start_batch_thumbnails(
+                            f_gen,
+                            b_gen,
+                            folder_gen_ref,
+                            batch_gen_ref,
+                            reader_active,
+                            thumb_tx,
+                        );
+                    }
+                    Err(e) => {
+                        view.status_text = format!("スキャンエラー: {}", e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn reload_current_folder(&mut self, cx: &mut Context<Self>) {
+        if let Some(folder) = self.folder.clone() {
+            self.pending_restore_book_path = self.selected_book().map(|b| b.path.clone());
+            self.load_folder_internal(folder, false, cx);
+        }
+    }
+
+    pub fn select_book_by_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .filtered_indices
+            .iter()
+            .position(|&idx| self.all_books.get(idx).is_some_and(|b| b.path == path))
+        {
+            self.selected_index = Some(pos);
+            let row = pos / self.last_columns.max(1);
+            self.scroll_handle.scroll_to_item(row, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    pub fn on_return_from_reader(
+        &mut self,
+        last_book_path: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(p) = last_book_path {
+            self.select_book_by_path(p, cx);
+        }
+        if self.pending_watcher_rescan {
+            self.pending_watcher_rescan = false;
+            self.reload_current_folder(cx);
+        } else {
+            self.resume_thumbnail_batch_if_needed();
+        }
+    }
+
+    fn rebuild_filtered_indices(&mut self, cx: &App) {
+        let query = self.search_input.read(cx).text().to_string();
+        let parsed = parse_search_tokens(&query);
+
+        if self.duplicate_mode {
+            if let Some(res) = &self.duplicate_result {
+                self.filtered_indices = res
+                    .duplicate_indices
+                    .iter()
+                    .copied()
+                    .filter(|&idx| {
+                        let Some(b) = self.all_books.get(idx) else {
+                            return false;
+                        };
+                        parsed.as_ref().is_none_or(|t| matches_search_tokens(b, t))
+                    })
+                    .collect();
+            } else {
+                self.filtered_indices.clear();
+            }
+        } else {
+            self.filtered_indices = self
+                .all_books
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| parsed.as_ref().is_none_or(|t| matches_search_tokens(b, t)))
+                .map(|(i, _)| i)
+                .collect();
+        }
+
+        if self.filtered_indices.is_empty() {
+            self.selected_index = None;
+        } else if let Some(sel) = self.selected_index {
+            if sel >= self.filtered_indices.len() {
+                self.selected_index = Some(self.filtered_indices.len() - 1);
+            }
+        } else {
+            self.selected_index = Some(0);
+        }
+    }
+
+    fn selected_book(&self) -> Option<&MangaBookItem> {
+        let pos = self.selected_index?;
+        let &idx = self.filtered_indices.get(pos)?;
+        self.all_books.get(idx)
+    }
+
+    fn set_sort_order(&mut self, order: SortOrder, cx: &mut Context<Self>) {
+        let cur_path = self.selected_book().map(|b| b.path.clone());
+        self.sort_dropdown_open = false;
+        {
+            let mut mgr = self.config_manager.lock();
+            mgr.config_mut().sort_order = order;
+        }
+        self.save_config_async(cx);
+        LibraryManager::sort_books(&mut self.all_books, order);
+        self.refresh_duplicates_if_active();
+        self.rebuild_filtered_indices(cx);
+        if let Some(p) = cur_path {
+            self.select_book_by_path(&p, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_current_folder_view_mode(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = self.folder.clone() else {
+            return;
+        };
+        let next = {
+            let mut mgr = self.config_manager.lock();
+            let cur = mgr.config().get_folder_view_mode(&folder);
+            let next = match cur {
+                ViewMode::Spread => ViewMode::Single,
+                ViewMode::Single => ViewMode::Spread,
+            };
+            mgr.config_mut().set_folder_view_mode(folder, next);
+            next
+        };
+        self.save_config_async(cx);
+        let label = match next {
+            ViewMode::Spread => "このフォルダの既定表示を「見開き」に変更しました",
+            ViewMode::Single => "このフォルダの既定表示を「単頁」に変更しました",
+        };
+        self.notify_toast(label, false, window, cx);
+        cx.notify();
+    }
+
+    fn open_folder_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recent_dropdown_open = false;
+        self.sort_dropdown_open = false;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("本棚フォルダを選択".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(dir) = paths.into_iter().next() {
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        view.load_folder(dir, cx);
+                        view.focus(window, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.filtered_indices.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.selected_index.unwrap_or(0) as isize;
+        let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
+        self.selected_index = Some(next);
+        let row = next / self.last_columns.max(1);
+        self.scroll_handle.scroll_to_item(row, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pre) = &self.pregen_modal {
+            if event.keystroke.key.as_str() == "escape" {
+                if pre.is_generating && !pre.is_cancelling {
+                    self.handle_pregen_action(DuplicatePreGenAction::CancelGeneration, window, cx);
+                } else if !pre.is_generating {
+                    self.handle_pregen_action(DuplicatePreGenAction::Close, window, cx);
+                }
+            }
+            return;
+        }
+
+        if self.confirm_modal.is_some()
+            || self.drop_modal.is_some()
+            || self.context_menu.is_some()
+            || self.text_context_menu.is_some()
+            || self.recent_dropdown_open
+            || self.sort_dropdown_open
+            || self.search_dropdown_open
+        {
+            if event.keystroke.key.as_str() == "escape" {
+                self.confirm_modal = None;
+                self.drop_modal = None;
+                self.context_menu = None;
+                self.text_context_menu = None;
+                self.recent_dropdown_open = false;
+                self.sort_dropdown_open = false;
+                self.search_dropdown_open = false;
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.rename_modal.is_some() {
+            return;
+        }
+
+        if self.search_input.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+
+        let kb = self.config_snapshot().key_bindings;
+        if let Some(action) = resolve_shelf_key_action(&event.keystroke, &kb) {
+            match action {
+                ShelfAction::FocusSearch => {
+                    self.recent_dropdown_open = false;
+                    self.sort_dropdown_open = false;
+                    self.context_menu = None;
+                    self.search_input.update(cx, |ti, cx| ti.select_all(cx));
+                    let handle = self.search_focus_handle(cx);
+                    window.focus(&handle, cx);
+                }
+                ShelfAction::OpenBook => {
+                    if let Some(book) = self.selected_book().cloned() {
+                        self.emit_event(ShelfEvent::OpenBook(book.path), window, cx);
+                    }
+                }
+                ShelfAction::RenameBook => {
+                    if self.is_importing_drop {
+                        return;
+                    }
+                    if let Some(book) = self.selected_book().cloned() {
+                        self.open_rename_modal(book, window, cx);
+                    }
+                }
+                ShelfAction::RevealInExplorer => {
+                    if let Some(book) = self.selected_book() {
+                        cx.reveal_path(&book.path);
+                    }
+                }
+                ShelfAction::DeleteBook => {
+                    if self.is_importing_drop {
+                        return;
+                    }
+                    if let Some(book) = self.selected_book().cloned() {
+                        self.request_delete_book(book, cx);
+                    }
+                }
+                ShelfAction::Refresh => {
+                    if self.is_importing_drop {
+                        return;
+                    }
+                    self.reload_current_folder(cx);
+                }
+            }
+            return;
+        }
+
+        let cols = self.last_columns.max(1) as isize;
+        let vis_items = self.visible_pos_range.len() as isize;
+        let vis_rows = (vis_items / cols.max(1))
+            .saturating_sub(VISIBLE_BUFFER_ROWS as isize * 2)
+            .max(3);
+        let page_step = cols * vis_rows;
+        match event.keystroke.key.as_str() {
+            "left" => self.move_selection(-1, cx),
+            "right" => self.move_selection(1, cx),
+            "up" => self.move_selection(-cols, cx),
+            "down" => self.move_selection(cols, cx),
+            "pageup" => self.move_selection(-page_step, cx),
+            "pagedown" => self.move_selection(page_step, cx),
+            "home" => {
+                if !self.filtered_indices.is_empty() {
+                    self.selected_index = Some(0);
+                    self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
+            }
+            "end" if !self.filtered_indices.is_empty() => {
+                let last = self.filtered_indices.len() - 1;
+                self.selected_index = Some(last);
+                self.scroll_handle
+                    .scroll_to_item(last / cols as usize, ScrollStrategy::Top);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn set_uniform_list_scroll_offset(&self, offset_y: f32) {
+        let mut state = self.scroll_handle.0.borrow_mut();
+        state.deferred_scroll_to_item = None;
+        let current = state.base_handle.offset();
+        state.base_handle.set_offset(point(current.x, px(offset_y)));
+    }
+
+    fn popup_scrollbar_arg(
+        controller: &mut ScrollbarController,
+        entity: Entity<Self>,
+        get_ctrl: fn(&mut Self) -> &mut ScrollbarController,
+    ) -> PopupScrollbarArg {
+        let (metrics, track_origin_y) =
+            controller.metrics(COMPACT_TRACK_PAD_Y_PX, COMPACT_MIN_THUMB_HEIGHT_PX);
+        let handle = controller.handle.clone();
+        let is_hovered = controller.state.is_hovered();
+        let is_dragging = controller.state.is_dragging();
+        let e_hover = entity.clone();
+        let e_down = entity;
+        PopupScrollbarArg {
+            handle,
+            metrics,
+            track_origin_y,
+            is_hovered,
+            is_dragging,
+            on_hover: Rc::new(move |hovered, _window, cx| {
+                e_hover.update(cx, |this, cx| {
+                    if get_ctrl(this).state.set_hovered(hovered) {
+                        cx.notify();
+                    }
+                });
+            }),
+            on_mouse_down: Rc::new(move |ev, origin_y, m, _window, cx| {
+                e_down.update(cx, |this, cx| {
+                    let ctrl = get_ctrl(this);
+                    if let Some(seek_y) =
+                        ctrl.state.begin_drag(f32::from(ev.position.y), origin_y, m)
+                    {
+                        ctrl.set_offset_y(seek_y);
+                    }
+                    cx.notify();
+                });
+            }),
+        }
+    }
+
+    fn handle_all_scrollbars_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let pointer_y = f32::from(ev.position.y);
+        let left_pressed = ev.pressed_button == Some(MouseButton::Left);
+        let mut changed = false;
+
+        if self.scrollbar.is_dragging() {
+            if !left_pressed {
+                changed |= self.scrollbar.end_drag();
+            } else if let Some(new_offset_y) = self.scrollbar.update_drag(pointer_y) {
+                self.set_uniform_list_scroll_offset(new_offset_y);
+                changed = true;
+            }
+        }
+        changed |= self.recent_scroll.handle_drag_move(pointer_y, left_pressed);
+        changed |= self.search_scroll.handle_drag_move(pointer_y, left_pressed);
+        changed |= self
+            .ctx_submenu_scroll
+            .handle_drag_move(pointer_y, left_pressed);
+        changed |= self
+            .rename_sug_scroll
+            .handle_drag_move(pointer_y, left_pressed);
+        changed |= self
+            .drop_list_scroll
+            .handle_drag_move(pointer_y, left_pressed);
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn handle_all_scrollbars_mouse_up(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        changed |= self.scrollbar.end_drag();
+        changed |= self.recent_scroll.state.end_drag();
+        changed |= self.search_scroll.state.end_drag();
+        changed |= self.ctx_submenu_scroll.state.end_drag();
+        changed |= self.rename_sug_scroll.state.end_drag();
+        changed |= self.drop_list_scroll.state.end_drag();
+        if changed {
+            cx.notify();
+        }
+    }
+}
+
+impl Drop for ShelfView {
+    fn drop(&mut self) {
+        self.shutdown_background_work();
+    }
+}
+
+impl Focusable for ShelfView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for ShelfView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let viewport = window.viewport_size();
+        let cols = compute_shelf_grid_columns(f32::from(viewport.width));
+        let cols_changed = self.has_rendered_grid && self.last_columns != cols;
+        self.has_rendered_grid = true;
+        self.last_columns = cols;
+
+        let card_width = CARD_WIDTH_PX;
+        let thumb_height = (card_width * 1.42).round();
+        let card_height = thumb_height + CARD_INFO_HEIGHT_PX;
+        let row_height = card_height + GRID_GAP_PX;
+
+        let total_books = self.filtered_indices.len();
+        let all_count = self.all_books.len();
+        let row_count = total_books.div_ceil(cols);
+        if cols_changed && total_books > 0 {
+            if let Some(sel) = self.selected_index {
+                let target_row = sel.min(total_books - 1) / cols;
+                let e_scroll = cx.entity().clone();
+                cx.defer(move |cx| {
+                    e_scroll.update(cx, |this, cx| {
+                        this.scroll_handle
+                            .scroll_to_item(target_row, ScrollStrategy::Nearest);
+                        cx.notify();
+                    });
+                });
+            }
+        }
+        let cfg = self.config_snapshot();
+
+        let search_query = self.search_input.read(cx).text().to_string();
+        let has_query = !search_query.is_empty();
+        let is_bookmarked = cfg.is_search_bookmarked(&search_query);
+        let dropdown_items = self.search_dropdown_items(&cfg);
+
+        let dup_badges: Option<HashMap<PathBuf, DuplicateBadgeInfo>> = self
+            .duplicate_result
+            .as_ref()
+            .map(|r| r.badge_by_path.clone());
+        let dup_group_count = self
+            .duplicate_result
+            .as_ref()
+            .map(|r| r.group_count)
+            .unwrap_or(0);
+
+        let view_entity = cx.entity();
+
+        let (scrollbar_metrics, scrollbar_track_origin_y) = if total_books > 0 {
+            let state = self.scroll_handle.0.borrow();
+            let viewport_h = state
+                .last_item_size
+                .map(|s| f32::from(s.item.height))
+                .filter(|h| *h > 1.0)
+                .unwrap_or_else(|| f32::from(state.base_handle.bounds().size.height));
+            let content_h = row_count as f32 * row_height;
+            let offset_y = f32::from(state.base_handle.offset().y);
+            let origin_y = f32::from(state.base_handle.bounds().origin.y) + DEFAULT_TRACK_PAD_Y_PX;
+            (
+                compute_scrollbar_metrics(
+                    viewport_h,
+                    content_h,
+                    offset_y,
+                    DEFAULT_TRACK_PAD_Y_PX,
+                    DEFAULT_MIN_THUMB_HEIGHT_PX,
+                ),
+                origin_y,
+            )
+        } else {
+            self.scrollbar.end_drag();
+            (None, 0.0)
+        };
+        self.scrollbar.sync_metrics(scrollbar_metrics);
+        let scrollbar_hovered = self.scrollbar.is_hovered();
+        let scrollbar_dragging = self.scrollbar.is_dragging();
+        let hover_entity = view_entity.clone();
+        let down_entity = view_entity.clone();
+
+        div()
+            .id("shelf-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                this.handle_all_scrollbars_mouse_move(ev, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    this.handle_all_scrollbars_mouse_up(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    this.handle_all_scrollbars_mouse_up(cx);
+                }),
+            )
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.bg)
+            .text_color(theme.text)
+            // ヘッダーツールバー
+            .child(self.render_header(
+                &cfg,
+                ShelfHeaderState {
+                    search_query: &search_query,
+                    has_query,
+                    is_bookmarked,
+                    dup_group_count,
+                },
+                theme,
+                window,
+                cx,
+            ))
+            // メイングリッドエリア
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .size_full()
+                    .px(px(GRID_PAD_PX))
+                    .child(if total_books == 0 {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(theme.text_secondary)
+                            .child(icon(
+                                if self.is_scanning {
+                                    IconName::RefreshCw
+                                } else if self.folder.is_none() {
+                                    IconName::FolderOpen
+                                } else {
+                                    IconName::BookOpen
+                                },
+                                px(36.),
+                                Hsla::from(theme.text_muted).opacity(0.6),
+                            ))
+                            .child(if self.is_scanning {
+                                "フォルダをスキャンしています...".to_string()
+                            } else if self.folder.is_none() {
+                                "左上の「フォルダを開く」ボタン、またはフォルダ／書庫ファイルをドロップしてください".to_string()
+                            } else if self.duplicate_mode {
+                                "重複・類似する書籍は見つかりませんでした".to_string()
+                            } else if all_count == 0 {
+                                "対応している書籍・動画ファイルがありません".to_string()
+                            } else {
+                                "検索条件に一致する書籍がありません".to_string()
+                            })
+                            .into_any_element()
+                    } else {
+                        uniform_list("shelf-grid", row_count, move |range, _window, cx| {
+                            let buf_start_row = range.start.saturating_sub(VISIBLE_BUFFER_ROWS);
+                            let buf_end_row = (range.end + VISIBLE_BUFFER_ROWS).min(row_count);
+                            let buf_start_pos = (buf_start_row * cols).min(total_books);
+                            let buf_end_pos = (buf_end_row * cols).min(total_books);
+
+                            let e_vis = view_entity.clone();
+                            cx.defer(move |cx| {
+                                e_vis.update(cx, |this, cx| {
+                                    this.load_visible_range_thumbnails(
+                                        buf_start_pos,
+                                        buf_end_pos,
+                                        cx,
+                                    );
+                                });
+                            });
+
+                            let mut rows = Vec::with_capacity(range.len());
+                            for row_idx in range {
+                                let start = row_idx * cols;
+                                let end = (start + cols).min(total_books);
+                                let mut row_cards = Vec::with_capacity(cols);
+
+                                for pos in start..end {
+                                    let (book, thumb, is_selected) =
+                                        view_entity.update(cx, |this, _| {
+                                            let book_idx = this.filtered_indices[pos];
+                                            let book = this.all_books[book_idx].clone();
+                                            // get() で LRU を更新し、現在表示中のカードが追い出されないよう保護する
+                                            let thumb = this.thumbnails.get(&book.path);
+                                            (book, thumb, this.selected_index == Some(pos))
+                                        });
+
+                                    let dup_badge =
+                                        dup_badges.as_ref().and_then(|m| m.get(&book.path));
+
+                                    row_cards.push(render_book_card(
+                                        BookCardProps {
+                                            pos,
+                                            book,
+                                            thumb,
+                                            is_selected,
+                                            dup_badge,
+                                            card_width,
+                                            card_height,
+                                            thumb_height,
+                                            theme,
+                                        },
+                                        &view_entity,
+                                    ));
+                                }
+
+                                for _ in end..(start + cols) {
+                                    row_cards.push(
+                                        div()
+                                            .w(px(card_width))
+                                            .flex_shrink_0()
+                                            .into_any_element(),
+                                    );
+                                }
+
+                                rows.push(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_center()
+                                        .gap(px(GRID_GAP_PX))
+                                        .h(px(row_height))
+                                        .py(px(GRID_GAP_PX / 2.0))
+                                        .children(row_cards),
+                                );
+                            }
+                            rows
+                        })
+                        .track_scroll(&self.scroll_handle)
+                        .size_full()
+                        .into_any_element()
+                    })
+                    .when_some(scrollbar_metrics, |el, metrics| {
+                        el.child(render_vertical_scrollbar(
+                            "shelf-scrollbar",
+                            ScrollbarProps {
+                                metrics,
+                                track_pad_y: DEFAULT_TRACK_PAD_Y_PX,
+                                is_hovered: scrollbar_hovered,
+                                is_dragging: scrollbar_dragging,
+                                theme,
+                            },
+                            move |hovered, _window, cx| {
+                                hover_entity.update(cx, |this, cx| {
+                                    if this.scrollbar.set_hovered(hovered) {
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                            move |ev, _window, cx| {
+                                down_entity.update(cx, |this, cx| {
+                                    if let Some(seek_y) = this.scrollbar.begin_drag(
+                                        f32::from(ev.position.y),
+                                        scrollbar_track_origin_y,
+                                        metrics,
+                                    ) {
+                                        this.set_uniform_list_scroll_offset(seek_y);
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                    }),
+            )
+            // 最近開いたフォルダドロップダウン
+            .when(self.recent_dropdown_open, |el| {
+                el.child(self.render_recent_dropdown(&cfg.recent_folders, theme, cx))
+            })
+            // 検索履歴 & お気に入りドロップダウン（入力継続できるようバックドロップなし）
+            .when(self.search_dropdown_open && !dropdown_items.is_empty(), |el| {
+                el.child(self.render_search_dropdown(&cfg, theme, cx))
+            })
+            // ソート選択ドロップダウン
+            .when(self.sort_dropdown_open, |el| {
+                el.child(self.render_sort_dropdown(cfg.sort_order, theme, cx))
+            })
+            // 書籍右クリックコンテキストメニュー
+            .when_some(self.context_menu.clone(), |el, ctx_state| {
+                let ent = cx.entity().clone();
+                let sb_arg = Self::popup_scrollbar_arg(
+                    &mut self.ctx_submenu_scroll,
+                    ent.clone(),
+                    |s| &mut s.ctx_submenu_scroll,
+                );
+                el.child(render_context_menu(
+                    &ctx_state,
+                    viewport,
+                    sb_arg,
+                    theme,
+                    move |action, window, cx| {
+                        ent.update(cx, |this, cx| {
+                            this.handle_context_menu_action(action, window, cx);
+                        });
+                    },
+                ))
+            })
+            // リネームモーダル
+            .when_some(self.rename_modal.as_ref(), |el, rm| {
+                let ent = cx.entity().clone();
+                let ctx_open = self.text_context_menu.is_some();
+                let sb_arg = Self::popup_scrollbar_arg(
+                    &mut self.rename_sug_scroll,
+                    ent.clone(),
+                    |s| &mut s.rename_sug_scroll,
+                );
+                el.child(render_rename_modal(
+                    rm,
+                    ctx_open,
+                    sb_arg,
+                    theme,
+                    cx,
+                    move |action, window, cx| {
+                        ent.update(cx, |this, cx| {
+                            this.handle_rename_action(action, window, cx);
+                        });
+                    },
+                ))
+            })
+            // D&D インポートモーダル
+            .when_some(self.drop_modal.clone(), |el, dm| {
+                let ent = cx.entity().clone();
+                let sb_arg = Self::popup_scrollbar_arg(
+                    &mut self.drop_list_scroll,
+                    ent.clone(),
+                    |s| &mut s.drop_list_scroll,
+                );
+                el.child(render_drop_import_modal(
+                    &dm,
+                    sb_arg,
+                    theme,
+                    move |action, window, cx| {
+                        ent.update(cx, |this, cx| {
+                            this.handle_drop_action(action, window, cx);
+                        });
+                    },
+                ))
+            })
+            // 重複チェック前サムネイル生成モーダル
+            .when_some(self.pregen_modal.as_ref(), |el, pm| {
+                let ent = cx.entity().clone();
+                el.child(render_duplicate_pregen_modal(
+                    pm,
+                    theme,
+                    move |action, window, cx| {
+                        ent.update(cx, |this, cx| {
+                            this.handle_pregen_action(action, window, cx);
+                        });
+                    },
+                ))
+            })
+            // 確認ダイアログ
+            .when_some(self.confirm_modal.clone(), |el, cm| {
+                let ent = cx.entity().clone();
+                el.child(render_confirm_dialog(&cm, theme, move |window, cx| {
+                    ent.update(cx, |this, cx| {
+                        this.confirm_modal = None;
+                        this.focus(window, cx);
+                        cx.notify();
+                    });
+                }))
+            })
+            // テキスト入力欄用右クリックメニュー（リネーム・検索欄の上に最前面表示）
+            .when_some(self.text_context_menu.clone(), |el, tctx| {
+                let ent = cx.entity().clone();
+                el.child(render_text_input_context_menu(
+                    &tctx,
+                    viewport,
+                    theme,
+                    move |window, cx| {
+                        ent.update(cx, |this, cx| {
+                            let target_focus = this
+                                .text_context_menu
+                                .as_ref()
+                                .map(|m| m.input.read(cx).focus_handle(cx));
+                            this.text_context_menu = None;
+                            if let Some(h) = target_focus {
+                                window.focus(&h, cx);
+                            }
+                            cx.notify();
+                        });
+                    },
+                ))
+            })
+    }
+}
+
+/// ビューポート幅（論理 px）から本棚グリッドの列数を算出する
+pub(super) fn compute_shelf_grid_columns(viewport_width: f32) -> usize {
+    let avail_w = (viewport_width - GRID_PAD_PX * 2.0)
+        .floor()
+        .max(CARD_WIDTH_PX);
+    ((avail_w + GRID_GAP_PX) / (CARD_WIDTH_PX + GRID_GAP_PX))
+        .floor()
+        .max(1.0) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_shelf_grid_columns;
+
+    #[test]
+    fn compute_shelf_grid_columns_handles_min_standard_and_ultrawide() {
+        // 極端に狭い場合でも最低 1 列
+        assert_eq!(compute_shelf_grid_columns(100.0), 1);
+        assert_eq!(compute_shelf_grid_columns(210.0), 1);
+        // ちょうど 2 列（左右余白40 + 170*2 + gap20 = 400）
+        assert_eq!(compute_shelf_grid_columns(399.0), 1);
+        assert_eq!(compute_shelf_grid_columns(400.0), 2);
+        // 最小ウィンドウ幅 1024px → 5 列（40 + 170*5 + 20*4 = 970）
+        assert_eq!(compute_shelf_grid_columns(1024.0), 5);
+        // 1920px → (1880 + 20) / 190 = 10 列
+        assert_eq!(compute_shelf_grid_columns(1920.0), 10);
+        // 列数上限なし（ウルトラワイド）
+        assert_eq!(compute_shelf_grid_columns(2560.0), 13);
+    }
+}
+

@@ -1,0 +1,1667 @@
+mod hud;
+mod loader;
+mod stage;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+use manga_core::archive::is_video_entry;
+use manga_core::{
+    get_scrubber_page_index, resolve_target_spread_from_scrubber, BookNameParser, ConfigManager,
+    FrontMatterSpec, ImageDimension, LayoutEngine, MangaArchive, PageSpread, ViewMode,
+};
+use parking_lot::Mutex;
+
+use crate::image_util::{dynamic_image_to_render_image_fitted, pack_target_box};
+use crate::input_bindings::{
+    format_key_display, resolve_mouse_button_action, resolve_reader_key_action,
+    resolve_wheel_action, ReaderAction,
+};
+use crate::media::ugoira_player::{AdvanceOutcome, UgoiraEvent, UgoiraPlayerState};
+use crate::media::wmf_player::{VideoFrameEvent, WmfVideoPlayer};
+use crate::reader::hud::{
+    compute_dummy_blank_size, compute_narrow_right_page_frame, fit_size_in_stage, format_spread_current_page_text, render_bottom_island_hud, render_top_bar,
+    resolve_cover_menu_options, resolve_step_next_page_state, rtl_scrubber_target_page,
+    BottomHudProps, HudAction, HudButtonId,
+};
+use crate::reader::loader::load_book_settings_from_store;
+use crate::ui::image_cache::{ManagedImageCache, TextureGcQueue};
+use crate::ui::theme::ThemeTokens;
+
+const PREFETCH_AHEAD: usize = 4;
+const PREFETCH_BEHIND: usize = 2;
+const PREFETCH_WORKER_COUNT: usize = 3;
+const PAGE_CACHE_LIMIT: usize = 24;
+const HUD_EDGE_ZONE_PX: f32 = 76.0;
+const KEY_REPEAT_THROTTLE_MS: u64 = 85;
+const WHEEL_COOLDOWN_MS: u64 = 75;
+const SCRUB_PREFETCH_THROTTLE_MS: u64 = 85;
+const CURSOR_HIDE_DELAY_MS: u64 = 2000;
+const RESIZE_REDECODE_DEBOUNCE_MS: u64 = 180;
+
+struct PrefetchJob {
+    gen_id: u64,
+    prefetch_gen: u64,
+    archive: Arc<MangaArchive>,
+    page_idx: usize,
+    is_current: bool,
+    target_box: Option<(u32, u32)>,
+}
+
+enum PageLoadOutcome {
+    Loaded(Arc<RenderImage>, Option<ImageDimension>, Option<(u32, u32)>),
+    Failed(String),
+    Skipped,
+}
+
+type PageLoadResult = (u64, usize, PageLoadOutcome);
+
+pub enum ReaderEvent {
+    BackToShelf,
+    OpenFailed(String),
+    OpenAdjacentBook(isize),
+    CoverUpdated {
+        book_path: PathBuf,
+        jpeg_bytes: Vec<u8>,
+        token_path: PathBuf,
+    },
+    ShowToast {
+        message: String,
+        is_error: bool,
+    },
+}
+
+pub struct ReaderView {
+    focus_handle: FocusHandle,
+    config_manager: Arc<Mutex<ConfigManager>>,
+    is_reader_active: Arc<AtomicBool>,
+    gc: TextureGcQueue,
+    theme: ThemeTokens,
+
+    book_path: Option<PathBuf>,
+    archive: Option<Arc<MangaArchive>>,
+    total_pages: usize,
+    dimensions: Vec<Option<ImageDimension>>,
+    last_known_portrait_dim: Option<ImageDimension>,
+    video_pages: Vec<usize>,
+    view_mode: ViewMode,
+    front_matter: Option<FrontMatterSpec>,
+    is_manual_offset_adjusted: bool,
+    anchor_page: Option<usize>,
+    spreads: Vec<PageSpread>,
+    current_spread_idx: usize,
+
+    page_cache: ManagedImageCache<usize>,
+    page_cache_phys_size: HashMap<usize, Option<(u32, u32)>>,
+    stage_phys_size: (u32, u32),
+    resize_debounce_gen: Arc<AtomicU64>,
+    loading_pages: HashSet<usize>,
+    page_errors: HashMap<usize, String>,
+    status_message: Option<String>,
+
+    generation: Arc<AtomicU64>,
+    open_req_gen: Arc<AtomicU64>,
+    is_opening_book: bool,
+    prefetch_gen: Arc<AtomicU64>,
+    front_matter_cancel: Option<Arc<AtomicBool>>,
+    dimension_scan_cancel: Option<Arc<AtomicBool>>,
+    prefetch_tx: flume::Sender<PrefetchJob>,
+
+    // うごイラ再生状態
+    ugoira_state: Option<UgoiraPlayerState>,
+    ugoira_tx: flume::Sender<UgoiraEvent>,
+    ugoira_anim_gen: Arc<AtomicU64>,
+
+    // 動画再生状態
+    video_player: Option<WmfVideoPlayer>,
+    video_gen: u64,
+    video_frame: Option<Arc<RenderImage>>,
+    video_page_idx: Option<usize>,
+    video_error: Option<String>,
+    video_target_box: Arc<AtomicU64>,
+    video_tx: flume::Sender<VideoFrameEvent>,
+
+    // HUD / スクラブ / フライアウト設定 / カーソル自動非表示 / 85ms 連射制御
+    show_top_hud: bool,
+    show_bottom_hud: bool,
+    is_settings_open: bool,
+    hovered_hud_btn: Option<HudButtonId>,
+    scrubber_hovered: bool,
+    is_scrubbing: bool,
+    scrubber_bounds: Option<Bounds<Pixels>>,
+    last_key_nav_at: Instant,
+    last_wheel_at: Instant,
+    last_scrub_sync_at: Instant,
+    cursor_hide_gen: Arc<AtomicU64>,
+}
+
+impl EventEmitter<ReaderEvent> for ReaderView {}
+
+impl ReaderView {
+    pub fn new(
+        config_manager: Arc<Mutex<ConfigManager>>,
+        is_reader_active: Arc<AtomicBool>,
+        gc: TextureGcQueue,
+        theme: ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (page_tx, page_rx) = flume::unbounded::<PageLoadResult>();
+        let (prefetch_tx, prefetch_rx) = flume::unbounded::<PrefetchJob>();
+        let (ugoira_tx, ugoira_rx) = flume::unbounded::<UgoiraEvent>();
+        let (video_tx, video_rx) = flume::bounded::<VideoFrameEvent>(2);
+        let generation = Arc::new(AtomicU64::new(0));
+        let open_req_gen = Arc::new(AtomicU64::new(0));
+        let prefetch_gen = Arc::new(AtomicU64::new(0));
+        let ugoira_anim_gen = Arc::new(AtomicU64::new(0));
+        let cursor_hide_gen = Arc::new(AtomicU64::new(0));
+        let resize_debounce_gen = Arc::new(AtomicU64::new(0));
+        let video_target_box = Arc::new(AtomicU64::new(0));
+
+        // ページ先読みデコード用 有界ワーカースレッドプール（最大 2 回自動リトライ付き）
+        for _ in 0..PREFETCH_WORKER_COUNT {
+            let rx = prefetch_rx.clone();
+            let gen_ref = Arc::clone(&generation);
+            let pgen_ref = Arc::clone(&prefetch_gen);
+            let tx = page_tx.clone();
+            std::thread::spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if gen_ref.load(Ordering::SeqCst) != job.gen_id {
+                        let _ = tx.send((job.gen_id, job.page_idx, PageLoadOutcome::Skipped));
+                        continue;
+                    }
+                    if !job.is_current && pgen_ref.load(Ordering::SeqCst) != job.prefetch_gen {
+                        let _ = tx.send((job.gen_id, job.page_idx, PageLoadOutcome::Skipped));
+                        continue;
+                    }
+                    let mut res = job.archive.decode_page(job.page_idx).map(|dyn_img| {
+                        let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
+                        let render_img =
+                            dynamic_image_to_render_image_fitted(dyn_img, job.target_box);
+                        (render_img, Some(dim), job.target_box)
+                    });
+                    if res.is_err() && gen_ref.load(Ordering::SeqCst) == job.gen_id {
+                        std::thread::sleep(Duration::from_millis(40));
+                        if gen_ref.load(Ordering::SeqCst) == job.gen_id {
+                            res = job.archive.decode_page(job.page_idx).map(|dyn_img| {
+                                let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
+                                let render_img =
+                                    dynamic_image_to_render_image_fitted(dyn_img, job.target_box);
+                                (render_img, Some(dim), job.target_box)
+                            });
+                        }
+                    }
+                    let outcome = match res {
+                        Ok((img, dim, target_box)) => {
+                            PageLoadOutcome::Loaded(img, dim, target_box)
+                        }
+                        Err(e) => PageLoadOutcome::Failed(e.to_string()),
+                    };
+                    let _ = tx.send((job.gen_id, job.page_idx, outcome));
+                }
+            });
+        }
+
+        // ページ画像受信タスク
+        cx.spawn(async move |this, cx| {
+            while let Ok((gen_id, page_idx, res)) = page_rx.recv_async().await {
+                let ok = this
+                    .update(cx, |view, cx| {
+                        if view.generation.load(Ordering::SeqCst) != gen_id {
+                            if let PageLoadOutcome::Loaded(img, _, _) = res {
+                                view.gc.push(img);
+                            }
+                            return;
+                        }
+                        view.loading_pages.remove(&page_idx);
+                        match res {
+                            PageLoadOutcome::Loaded(img, dim_opt, target_box) => {
+                                view.page_errors.remove(&page_idx);
+                                view.page_cache.insert(page_idx, img);
+                                view.page_cache_phys_size.insert(page_idx, target_box);
+                                if let Some(dim) = dim_opt {
+                                    view.record_fallback_dimension(dim);
+                                    if let Some(slot) = view.dimensions.get_mut(page_idx) {
+                                        if slot.is_none() {
+                                            *slot = Some(dim);
+                                            view.recompute_spreads();
+                                        }
+                                    }
+                                }
+                                let anchor = view.current_anchor_page();
+                                view.page_cache
+                                    .retain_by_distance(PAGE_CACHE_LIMIT, |&p| p.abs_diff(anchor));
+                                view.page_cache_phys_size
+                                    .retain(|&p, _| view.page_cache.contains_key(&p));
+                            }
+                            PageLoadOutcome::Failed(e) => {
+                                view.page_errors
+                                    .insert(page_idx, format!("ページ読込エラー: {}", e));
+                            }
+                            PageLoadOutcome::Skipped => {
+                                let in_current = view
+                                    .spreads
+                                    .get(view.current_spread_idx)
+                                    .is_some_and(|s| s.page_indices().contains(&page_idx));
+                                if in_current && !view.page_cache.contains_key(&page_idx) {
+                                    view.sync_media_or_prefetch();
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // うごイラフレーム逐次受信タスク（バッチ取り込み＋ストリーミング再生起動/自動復帰）
+        cx.spawn(async move |this, cx| {
+            while let Ok(first_ev) = ugoira_rx.recv_async().await {
+                let mut batch = Vec::with_capacity(16);
+                batch.push(first_ev);
+                while batch.len() < 32 {
+                    match ugoira_rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
+                    }
+                }
+
+                let ok = this
+                    .update(cx, |view, cx| {
+                        let mut needs_notify = false;
+
+                        for ev in batch {
+                            match ev {
+                                UgoiraEvent::FrameReady {
+                                    generation,
+                                    index,
+                                    image,
+                                } => {
+                                    if let Some(state) = &mut view.ugoira_state {
+                                        if state.generation == generation {
+                                            if state.insert_frame(index, image, &view.gc) {
+                                                needs_notify = true;
+                                            }
+                                        } else {
+                                            view.gc.push(image);
+                                        }
+                                    } else {
+                                        view.gc.push(image);
+                                    }
+                                }
+                                UgoiraEvent::Completed { generation } => {
+                                    if let Some(state) = &mut view.ugoira_state {
+                                        if state.generation == generation {
+                                            state.mark_completed();
+                                            needs_notify = true;
+                                        }
+                                    }
+                                }
+                                UgoiraEvent::Error {
+                                    generation,
+                                    message,
+                                } => {
+                                    if let Some(state) = &mut view.ugoira_state {
+                                        if state.generation == generation {
+                                            state.error = Some(message.clone());
+                                            view.emit_event(
+                                                ReaderEvent::ShowToast {
+                                                    message,
+                                                    is_error: true,
+                                                },
+                                                cx,
+                                            );
+                                            needs_notify = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut loop_delay_to_start: Option<Duration> = None;
+                        if let Some(state) = &mut view.ugoira_state {
+                            if state.should_start_initial_loop() {
+                                if let Some(delay) = state.current_delay() {
+                                    state.loop_running = true;
+                                    loop_delay_to_start = Some(delay);
+                                }
+                            } else if state.can_resume_from_buffering()
+                                || (state.is_buffering && state.is_complete)
+                            {
+                                if let AdvanceOutcome::Advanced(next_delay) =
+                                    state.advance_if_ready()
+                                {
+                                    state.loop_running = true;
+                                    needs_notify = true;
+                                    loop_delay_to_start = Some(next_delay);
+                                } else if !state.is_buffering {
+                                    needs_notify = true;
+                                }
+                            }
+                        }
+
+                        if let Some(delay) = loop_delay_to_start {
+                            view.start_ugoira_animation_loop(delay, cx);
+                        }
+                        if needs_notify {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // WMF 動画フレーム受信タスク
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = video_rx.recv_async().await {
+                let ok = this
+                    .update(cx, |view, cx| {
+                        match ev {
+                            VideoFrameEvent::Frame { generation, image } => {
+                                if view.video_player.is_none() || generation != view.video_gen {
+                                    view.gc.push(image);
+                                    return;
+                                }
+                                let sz = image.size(0);
+                                if sz.width.0 > 0 && sz.height.0 > 0 {
+                                    let dim =
+                                        ImageDimension::new(sz.width.0 as u32, sz.height.0 as u32);
+                                    view.record_fallback_dimension(dim);
+                                    if let Some(vp) = view.video_page_idx {
+                                        if let Some(slot) = view.dimensions.get_mut(vp) {
+                                            if slot.is_none() {
+                                                *slot = Some(dim);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(prev) = view.video_frame.replace(image) {
+                                    view.gc.push(prev);
+                                }
+                                view.video_error = None;
+                            }
+                            VideoFrameEvent::Error {
+                                generation,
+                                message,
+                            } => {
+                                if view.video_player.is_none() || generation != view.video_gen {
+                                    return;
+                                }
+                                view.video_error = Some(message);
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            focus_handle: cx.focus_handle(),
+            config_manager,
+            is_reader_active,
+            gc: gc.clone(),
+            theme,
+            book_path: None,
+            archive: None,
+            total_pages: 0,
+            dimensions: Vec::new(),
+            last_known_portrait_dim: None,
+            video_pages: Vec::new(),
+            view_mode: ViewMode::Spread,
+            front_matter: None,
+            is_manual_offset_adjusted: false,
+            anchor_page: None,
+            spreads: Vec::new(),
+            current_spread_idx: 0,
+            page_cache: ManagedImageCache::new(PAGE_CACHE_LIMIT, gc),
+            page_cache_phys_size: HashMap::new(),
+            stage_phys_size: (0, 0),
+            resize_debounce_gen,
+            loading_pages: HashSet::new(),
+            page_errors: HashMap::new(),
+            status_message: None,
+            generation,
+            open_req_gen,
+            is_opening_book: false,
+            prefetch_gen,
+            front_matter_cancel: None,
+            dimension_scan_cancel: None,
+            prefetch_tx,
+            ugoira_state: None,
+            ugoira_tx,
+            ugoira_anim_gen,
+            video_player: None,
+            video_gen: 0,
+            video_frame: None,
+            video_page_idx: None,
+            video_error: None,
+            video_target_box,
+            video_tx,
+            show_top_hud: false,
+            show_bottom_hud: false,
+            is_settings_open: false,
+            hovered_hud_btn: None,
+            scrubber_hovered: false,
+            is_scrubbing: false,
+            scrubber_bounds: None,
+            last_key_nav_at: Instant::now() - Duration::from_secs(1),
+            last_wheel_at: Instant::now() - Duration::from_secs(1),
+            last_scrub_sync_at: Instant::now() - Duration::from_secs(1),
+            cursor_hide_gen,
+        }
+    }
+
+    fn emit_event(&self, event: ReaderEvent, cx: &mut Context<Self>) {
+        cx.emit(event);
+    }
+
+    pub fn set_theme(&mut self, theme: ThemeTokens, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    fn record_fallback_dimension(&mut self, dim: ImageDimension) {
+        if dim.width == 0 || dim.height == 0 {
+            return;
+        }
+        let is_portrait = dim.height >= dim.width;
+        match self.last_known_portrait_dim {
+            None => self.last_known_portrait_dim = Some(dim),
+            Some(prev) if is_portrait && prev.width > prev.height => {
+                self.last_known_portrait_dim = Some(dim);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn open_book(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let has_prev_content = self.archive.is_some()
+            || self.ugoira_state.is_some()
+            || self.video_frame.is_some();
+
+        self.is_reader_active.store(true, Ordering::SeqCst);
+        self.is_opening_book = true;
+        self.is_scrubbing = false;
+        self.scrubber_hovered = false;
+
+        let req_id = self.open_req_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if !has_prev_content {
+            self.release_active_resources(false);
+            self.book_path = Some(path.clone());
+            self.status_message = Some("書籍を開いています...".to_string());
+        }
+        self.show_top_hud = false;
+        self.show_bottom_hud = false;
+        self.is_settings_open = false;
+        self.hovered_hud_btn = None;
+        cx.notify();
+
+        let (cache_dir, default_view_mode, auto_left_second) = {
+            let mgr = self.config_manager.lock();
+            let vm = path
+                .parent()
+                .and_then(|p| mgr.config().find_folder_view_mode(p))
+                .unwrap_or(mgr.config().spread_mode);
+            (
+                mgr.effective_cache_dir(),
+                vm,
+                mgr.config().auto_left_second_page,
+            )
+        };
+
+        let open_req_ref = Arc::clone(&self.open_req_gen);
+        let open_target_box = self.current_stage_target_box();
+        let path_bg = path.clone();
+        cx.spawn(async move |this, cx| {
+            let open_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let archive = Arc::new(MangaArchive::open(&path_bg)?);
+                    let saved_settings = load_book_settings_from_store(&cache_dir, &path_bg);
+                    let first_page_opt = if archive.ugoira_metadata().is_none()
+                        && archive.page_count() > 0
+                        && !archive
+                            .entries()
+                            .first()
+                            .is_some_and(|e| is_video_entry(&e.name))
+                    {
+                        archive.decode_page(0).ok().map(|dyn_img| {
+                            let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
+                            (
+                                dynamic_image_to_render_image_fitted(dyn_img, open_target_box),
+                                dim,
+                                open_target_box,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    Ok::<_, manga_core::CoreError>((archive, saved_settings, first_page_opt))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if open_req_ref.load(Ordering::SeqCst) != req_id {
+                    if let Ok((_, _, Some((img, _, _)))) = open_res {
+                        view.gc.push(img);
+                    }
+                    return;
+                }
+                view.is_opening_book = false;
+                match open_res {
+                    Ok((archive, saved_opt, first_page_opt)) => {
+                        view.release_active_resources(false);
+                        let gen_id = view.generation.load(Ordering::SeqCst);
+                        view.book_path = Some(path);
+                        let total = archive.page_count();
+                        view.total_pages = total;
+                        view.dimensions = vec![None; total];
+                        view.video_pages = archive
+                            .entries()
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, e)| if is_video_entry(&e.name) { Some(i) } else { None })
+                            .collect();
+                        view.view_mode = saved_opt
+                            .as_ref()
+                            .and_then(|s| s.view_mode)
+                            .unwrap_or(default_view_mode);
+                        view.front_matter = saved_opt.as_ref().and_then(|s| s.front_matter).or(
+                            if !auto_left_second {
+                                Some(FrontMatterSpec {
+                                    body_start: 2,
+                                    pair_prev_with_body: true,
+                                })
+                            } else {
+                                None
+                            },
+                        );
+                        view.is_manual_offset_adjusted = false;
+                        view.anchor_page = None;
+                        view.archive = Some(Arc::clone(&archive));
+                        view.status_message = None;
+
+                        if let Some((img0, dim0, box0)) = first_page_opt {
+                            view.record_fallback_dimension(dim0);
+                            if let Some(slot) = view.dimensions.get_mut(0) {
+                                *slot = Some(dim0);
+                            }
+                            view.page_cache.insert(0, img0);
+                            view.page_cache_phys_size.insert(0, box0);
+                        }
+
+                        if archive.ugoira_metadata().is_some() {
+                            if let Some(meta) = archive.ugoira_metadata().cloned() {
+                                let ugoira_box = view.current_stage_target_box();
+                                view.ugoira_state = Some(UgoiraPlayerState::new_loading(
+                                    gen_id,
+                                    Arc::clone(&archive),
+                                    meta,
+                                    ugoira_box,
+                                    view.ugoira_tx.clone(),
+                                ));
+                            }
+                            cx.notify();
+                            return;
+                        }
+
+                        view.recompute_spreads();
+                        view.sync_media_or_prefetch();
+                        view.spawn_dimension_scan(gen_id, Arc::clone(&archive), cx);
+
+                        if auto_left_second && view.front_matter.is_none() && total >= 2 {
+                            view.spawn_front_matter_detection(gen_id, archive, cx);
+                        }
+                    }
+                    Err(e) => {
+                        view.emit_event(
+                            ReaderEvent::OpenFailed(format!("書籍を開けませんでした: {}", e)),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn close_book(&mut self) {
+        self.is_reader_active.store(false, Ordering::SeqCst);
+        self.open_req_gen.fetch_add(1, Ordering::SeqCst);
+        self.is_opening_book = false;
+        self.release_active_resources(false);
+        self.book_path = None;
+    }
+
+    pub fn close_book_sync(&mut self) {
+        self.is_reader_active.store(false, Ordering::SeqCst);
+        self.open_req_gen.fetch_add(1, Ordering::SeqCst);
+        self.is_opening_book = false;
+        self.release_active_resources(true);
+        self.book_path = None;
+    }
+
+    fn release_active_resources(&mut self, wait_archive: bool) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(tok) = self.front_matter_cancel.take() {
+            tok.store(true, Ordering::Relaxed);
+        }
+        if let Some(tok) = self.dimension_scan_cancel.take() {
+            tok.store(true, Ordering::Relaxed);
+        }
+        self.stop_ugoira();
+        self.stop_video();
+        if let Some(prev) = self.archive.take() {
+            if wait_archive {
+                prev.cancel_and_wait_background_work(Duration::from_millis(500));
+            } else {
+                std::thread::spawn(move || {
+                    prev.cancel_and_wait_background_work(Duration::from_millis(500));
+                });
+            }
+        }
+        self.page_cache.clear();
+        self.page_cache_phys_size.clear();
+        self.loading_pages.clear();
+        self.page_errors.clear();
+        self.dimensions.clear();
+        self.last_known_portrait_dim = None;
+        self.video_pages.clear();
+        self.spreads.clear();
+        self.current_spread_idx = 0;
+        self.front_matter = None;
+        self.is_manual_offset_adjusted = false;
+        self.anchor_page = None;
+        self.status_message = None;
+        self.is_settings_open = false;
+        self.hovered_hud_btn = None;
+        self.scrubber_hovered = false;
+        self.is_scrubbing = false;
+        self.scrubber_bounds = None;
+    }
+
+    fn stop_ugoira(&mut self) {
+        self.ugoira_anim_gen.fetch_add(1, Ordering::SeqCst);
+        if let Some(mut st) = self.ugoira_state.take() {
+            st.stop(&self.gc);
+        }
+    }
+
+    fn stop_video(&mut self) {
+        self.video_gen = self.video_gen.wrapping_add(1);
+        if let Some(p) = self.video_player.take() {
+            p.stop();
+        }
+        if let Some(prev) = self.video_frame.take() {
+            self.gc.push(prev);
+        }
+        self.video_page_idx = None;
+        self.video_error = None;
+    }
+
+    fn start_ugoira_animation_loop(&self, initial_delay: Duration, cx: &mut Context<Self>) {
+        let anim_gen = self.ugoira_anim_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let anim_gen_ref = Arc::clone(&self.ugoira_anim_gen);
+
+        cx.spawn(async move |this, cx| {
+            let mut wait_delay = initial_delay;
+            loop {
+                cx.background_executor().timer(wait_delay).await;
+                let minimized = crate::platform::windows::is_own_window_minimized();
+                let next_delay_opt = this
+                    .update(cx, |view, cx| {
+                        if anim_gen_ref.load(Ordering::SeqCst) != anim_gen {
+                            return None;
+                        }
+                        if minimized {
+                            return Some(Duration::from_millis(250));
+                        }
+                        let st = view.ugoira_state.as_mut()?;
+                        match st.advance_if_ready() {
+                            AdvanceOutcome::Advanced(delay) => {
+                                cx.notify();
+                                Some(delay)
+                            }
+                            AdvanceOutcome::Buffering | AdvanceOutcome::Stopped => {
+                                cx.notify();
+                                None
+                            }
+                        }
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some(next_delay) = next_delay_opt else {
+                    break;
+                };
+                wait_delay = next_delay;
+            }
+        })
+        .detach();
+    }
+
+    fn current_anchor_page(&self) -> usize {
+        self.spreads
+            .get(self.current_spread_idx)
+            .and_then(|s| s.page_indices().into_iter().min())
+            .unwrap_or(0)
+    }
+
+    fn current_first_page(&self) -> usize {
+        match self.spreads.get(self.current_spread_idx) {
+            Some(PageSpread::Single { page_index }) => *page_index,
+            Some(PageSpread::Spread {
+                right_page,
+                left_page,
+            }) => right_page.or(*left_page).unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    fn recompute_spreads(&mut self) {
+        if self.ugoira_state.is_some() {
+            return;
+        }
+        if self.total_pages == 0 {
+            self.spreads.clear();
+            self.current_spread_idx = 0;
+            return;
+        }
+        let current_page = self.current_first_page();
+        let auto_left = self.config_manager.lock().config().auto_left_second_page;
+        let effective_fm = if !auto_left && !self.is_manual_offset_adjusted {
+            Some(FrontMatterSpec {
+                body_start: 2,
+                pair_prev_with_body: true,
+            })
+        } else {
+            self.front_matter
+        };
+        let engine = LayoutEngine::with_options(auto_left);
+        self.spreads = engine.calculate_spreads_full(
+            self.total_pages,
+            &self.dimensions,
+            self.view_mode,
+            true,
+            manga_core::layout::SpreadLayoutOptions {
+                anchor_page: self.anchor_page,
+                front_matter: effective_fm,
+                video_pages: &self.video_pages,
+            },
+        );
+        self.current_spread_idx =
+            LayoutEngine::find_spread_index(&self.spreads, current_page).unwrap_or(0);
+    }
+
+    fn current_stage_target_box(&self) -> Option<(u32, u32)> {
+        let (w, h) = self.stage_phys_size;
+        if w > 0 && h > 0 {
+            Some((w, h))
+        } else {
+            None
+        }
+    }
+
+    fn target_box_for_page(&self, page_idx: usize) -> Option<(u32, u32)> {
+        let (w, h) = self.current_stage_target_box()?;
+        if self.view_mode == ViewMode::Spread {
+            if let Some(dim) = self.dimensions.get(page_idx).copied().flatten() {
+                if dim.width > 0 && dim.height > 0 && dim.width <= dim.height {
+                    return Some((w.div_ceil(2), h));
+                }
+            }
+        }
+        Some((w, h))
+    }
+
+    fn update_stage_phys_size(&mut self, new_phys: (u32, u32), cx: &mut Context<Self>) {
+        if new_phys.0 == 0 || new_phys.1 == 0 {
+            return;
+        }
+        self.video_target_box
+            .store(pack_target_box(new_phys.0, new_phys.1), Ordering::Relaxed);
+        if self.stage_phys_size == new_phys {
+            return;
+        }
+        let was_zero = self.stage_phys_size == (0, 0);
+        self.stage_phys_size = new_phys;
+        if self.archive.is_none() || self.ugoira_state.is_some() {
+            return;
+        }
+        if was_zero {
+            self.sync_media_or_prefetch();
+            return;
+        }
+        let req_gen = self.resize_debounce_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_ref = Arc::clone(&self.resize_debounce_gen);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(RESIZE_REDECODE_DEBOUNCE_MS))
+                .await;
+            if gen_ref.load(Ordering::SeqCst) != req_gen {
+                return;
+            }
+            let _ = this.update(cx, |view, cx| {
+                if view.archive.is_some() && view.ugoira_state.is_none() {
+                    view.sync_media_or_prefetch();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn execute_action(&mut self, action: ReaderAction, window: &mut Window, cx: &mut Context<Self>) {
+        let is_nav_or_mode = matches!(
+            action,
+            ReaderAction::NextPage
+                | ReaderAction::PrevPage
+                | ReaderAction::StepNextPage
+                | ReaderAction::FirstSpread
+                | ReaderAction::LastSpread
+                | ReaderAction::CycleViewMode
+                | ReaderAction::SetCoverPage
+        );
+        if self.is_opening_book && is_nav_or_mode {
+            return;
+        }
+        if self.ugoira_state.is_some()
+            && matches!(
+                action,
+                ReaderAction::NextPage
+                    | ReaderAction::PrevPage
+                    | ReaderAction::StepNextPage
+                    | ReaderAction::FirstSpread
+                    | ReaderAction::LastSpread
+                    | ReaderAction::CycleViewMode
+            )
+        {
+            return;
+        }
+        match action {
+            ReaderAction::NextPage => {
+                self.is_settings_open = false;
+                if self.current_spread_idx + 1 < self.spreads.len() {
+                    self.current_spread_idx += 1;
+                    self.sync_media_or_prefetch();
+                    cx.notify();
+                } else {
+                    self.emit_event(
+                        ReaderEvent::ShowToast {
+                            message: "最終ページです".to_string(),
+                            is_error: false,
+                        },
+                        cx,
+                    );
+                }
+            }
+            ReaderAction::PrevPage => {
+                self.is_settings_open = false;
+                if self.current_spread_idx > 0 {
+                    self.current_spread_idx -= 1;
+                    self.sync_media_or_prefetch();
+                    cx.notify();
+                } else {
+                    self.emit_event(
+                        ReaderEvent::ShowToast {
+                            message: "先頭ページです".to_string(),
+                            is_error: false,
+                        },
+                        cx,
+                    );
+                }
+            }
+            ReaderAction::StepNextPage => {
+                self.is_settings_open = false;
+                if let Some(tok) = self.front_matter_cancel.take() {
+                    tok.store(true, Ordering::Relaxed);
+                }
+                let current_spread = self.spreads.get(self.current_spread_idx);
+                let Some((next_page_idx, next_fm, changed)) = resolve_step_next_page_state(
+                    current_spread,
+                    self.total_pages,
+                    self.view_mode,
+                    self.front_matter,
+                ) else {
+                    self.emit_event(
+                        ReaderEvent::ShowToast {
+                            message: "最終ページです".to_string(),
+                            is_error: false,
+                        },
+                        cx,
+                    );
+                    return;
+                };
+
+                self.anchor_page = None;
+                self.is_manual_offset_adjusted = true;
+                self.front_matter = Some(next_fm);
+                if changed {
+                    self.persist_front_matter(next_fm);
+                }
+                self.recompute_spreads();
+                self.current_spread_idx =
+                    LayoutEngine::find_spread_index(&self.spreads, next_page_idx)
+                        .unwrap_or(self.current_spread_idx);
+                self.sync_media_or_prefetch();
+                cx.notify();
+            }
+            ReaderAction::FirstSpread => {
+                self.is_settings_open = false;
+                if !self.spreads.is_empty() {
+                    self.current_spread_idx = 0;
+                    self.sync_media_or_prefetch();
+                    cx.notify();
+                }
+            }
+            ReaderAction::LastSpread => {
+                self.is_settings_open = false;
+                if !self.spreads.is_empty() {
+                    self.current_spread_idx = self.spreads.len() - 1;
+                    self.sync_media_or_prefetch();
+                    cx.notify();
+                }
+            }
+            ReaderAction::CycleViewMode => {
+                self.view_mode = match self.view_mode {
+                    ViewMode::Spread => ViewMode::Single,
+                    ViewMode::Single => ViewMode::Spread,
+                };
+                self.persist_view_mode();
+                self.recompute_spreads();
+                self.sync_media_or_prefetch();
+                let label = match self.view_mode {
+                    ViewMode::Spread => "表示モード: 見開き",
+                    ViewMode::Single => "表示モード: 単ページ",
+                };
+                self.emit_event(
+                    ReaderEvent::ShowToast {
+                        message: label.to_string(),
+                        is_error: false,
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            ReaderAction::SetCoverPage => {
+                let page_idx = self.current_first_page();
+                self.set_page_as_cover(page_idx, cx);
+            }
+            ReaderAction::ToggleFullscreen => {
+                window.toggle_fullscreen();
+            }
+            ReaderAction::BackToShelf => {
+                if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                }
+                self.close_book();
+                self.emit_event(ReaderEvent::BackToShelf, cx);
+            }
+            ReaderAction::NextBook => {
+                self.is_settings_open = false;
+                self.emit_event(ReaderEvent::OpenAdjacentBook(1), cx);
+            }
+            ReaderAction::PrevBook => {
+                self.is_settings_open = false;
+                self.emit_event(ReaderEvent::OpenAdjacentBook(-1), cx);
+            }
+        }
+    }
+
+    fn handle_hud_action(&mut self, action: HudAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            HudAction::StepNextPage => {
+                self.execute_action(ReaderAction::StepNextPage, window, cx);
+            }
+            HudAction::ToggleSettingsMenu => {
+                self.is_settings_open = !self.is_settings_open;
+                cx.notify();
+            }
+            HudAction::CycleViewMode => {
+                self.execute_action(ReaderAction::CycleViewMode, window, cx);
+            }
+            HudAction::SetCoverPage(page_idx) => {
+                if self.is_opening_book {
+                    return;
+                }
+                self.is_settings_open = false;
+                self.set_page_as_cover(page_idx, cx);
+                cx.notify();
+            }
+            HudAction::ToggleFullscreen => {
+                self.execute_action(ReaderAction::ToggleFullscreen, window, cx);
+            }
+            HudAction::HoverButton(btn) => {
+                if self.hovered_hud_btn != btn {
+                    self.hovered_hud_btn = btn;
+                    cx.notify();
+                }
+            }
+            HudAction::HoverScrubber(hovered) => {
+                if self.scrubber_hovered != hovered {
+                    self.scrubber_hovered = hovered;
+                    cx.notify();
+                }
+            }
+            HudAction::ScrubStart(x) => {
+                if self.is_opening_book || self.ugoira_state.is_some() {
+                    return;
+                }
+                self.is_settings_open = false;
+                self.is_scrubbing = true;
+                self.seek_from_scrubber_x(x, cx);
+            }
+            HudAction::UpdateScrubberBounds(bounds) => {
+                self.scrubber_bounds = Some(bounds);
+            }
+        }
+    }
+
+    fn should_pin_hud(&self) -> bool {
+        self.is_settings_open || self.is_scrubbing
+    }
+
+    fn schedule_cursor_hide(&self, cx: &mut Context<Self>) {
+        if self.show_top_hud || self.show_bottom_hud || self.should_pin_hud() {
+            return;
+        }
+        let gen = self.cursor_hide_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_ref = Arc::clone(&self.cursor_hide_gen);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(CURSOR_HIDE_DELAY_MS))
+                .await;
+            let _ = this.update(cx, |view, _| {
+                if gen_ref.load(Ordering::SeqCst) == gen
+                    && !view.show_top_hud
+                    && !view.show_bottom_hud
+                    && !view.should_pin_hud()
+                    && view.archive.is_some()
+                {
+                    crate::platform::windows::hide_cursor_now();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn seek_from_scrubber_x(&mut self, pointer_x: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self.scrubber_bounds else {
+            return;
+        };
+        if self.total_pages == 0 || self.spreads.is_empty() {
+            return;
+        }
+        let w = f32::from(bounds.size.width).max(1.0);
+        let rel = (f32::from(pointer_x - bounds.left()) / w).clamp(0.0, 1.0);
+        let target_page = rtl_scrubber_target_page(rel, self.total_pages);
+        let next_idx = resolve_target_spread_from_scrubber(target_page, &self.spreads);
+        if next_idx != self.current_spread_idx {
+            self.current_spread_idx = next_idx;
+            if self.last_scrub_sync_at.elapsed()
+                >= Duration::from_millis(SCRUB_PREFETCH_THROTTLE_MS)
+            {
+                self.last_scrub_sync_at = Instant::now();
+                self.sync_media_or_prefetch();
+            }
+            cx.notify();
+        }
+    }
+
+    fn is_current_spread_ready(&self) -> bool {
+        if self.ugoira_state.is_some() {
+            return true;
+        }
+        if self.video_page_idx.is_some() {
+            return self.video_frame.is_some() || self.video_error.is_some();
+        }
+        let Some(spread) = self.spreads.get(self.current_spread_idx) else {
+            return true;
+        };
+        spread.page_indices().into_iter().any(|p| {
+            self.page_cache.peek(&p).is_some() || self.page_errors.contains_key(&p)
+        })
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_settings_open && event.keystroke.key.as_str() == "escape" {
+            cx.stop_propagation();
+            self.is_settings_open = false;
+            cx.notify();
+            return;
+        }
+
+        let kb = self.config_manager.lock().config().key_bindings.clone();
+        let Some(action) = resolve_reader_key_action(&event.keystroke, &kb) else {
+            return;
+        };
+        cx.stop_propagation();
+
+        let is_page_move = matches!(
+            action,
+            ReaderAction::NextPage | ReaderAction::PrevPage | ReaderAction::StepNextPage
+        );
+        let is_nav = is_page_move
+            || matches!(action, ReaderAction::NextBook | ReaderAction::PrevBook);
+        if is_nav && event.is_held {
+            let now = Instant::now();
+            if now.duration_since(self.last_key_nav_at)
+                < Duration::from_millis(KEY_REPEAT_THROTTLE_MS)
+            {
+                return;
+            }
+            if is_page_move && !self.is_current_spread_ready() {
+                return;
+            }
+            self.last_key_nav_at = now;
+        } else if is_nav {
+            self.last_key_nav_at = Instant::now();
+        }
+
+        if !self.show_top_hud && !self.show_bottom_hud && !self.should_pin_hud() {
+            crate::platform::windows::hide_cursor_now();
+        }
+        self.execute_action(action, window, cx);
+    }
+}
+
+impl Focusable for ReaderView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for ReaderView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let viewport = window.viewport_size();
+        let win_w = viewport.width;
+        let win_h = viewport.height;
+        let stage_w = f32::from(win_w);
+        let stage_h = f32::from(win_h);
+        let scale_factor = window.scale_factor();
+        let phys_w = (stage_w * scale_factor).round().max(0.0) as u32;
+        let phys_h = (stage_h * scale_factor).round().max(0.0) as u32;
+        self.update_stage_phys_size((phys_w, phys_h), cx);
+
+        let book_title = self
+            .book_path
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .map(|fname| {
+                let parsed = BookNameParser::parse_fast(fname);
+                if parsed.title.is_empty() {
+                    fname.to_string()
+                } else {
+                    parsed.title
+                }
+            })
+            .unwrap_or_default();
+
+        let is_ugoira = self.ugoira_state.is_some();
+        let current_spread = self.spreads.get(self.current_spread_idx).cloned();
+
+        let (current_page_text, hud_total_pages, scrubber_page, ugoira_status_text) =
+            if let Some(st) = &self.ugoira_state {
+                let status_text = if st.is_complete {
+                    "うごイラ自動ループ再生中".to_string()
+                } else if st.is_buffering {
+                    format!(
+                        "うごイラ読込中 ({}/{}F)...",
+                        st.decoded_count(),
+                        st.total_frames()
+                    )
+                } else {
+                    format!(
+                        "うごイラ再生中（読込 {}/{}F）",
+                        st.decoded_count(),
+                        st.total_frames()
+                    )
+                };
+                (
+                    format!("{}", st.current_idx + 1),
+                    st.total_frames().max(1),
+                    0usize,
+                    Some(status_text),
+                )
+            } else if let Some(ref spread) = current_spread {
+                (
+                    format_spread_current_page_text(Some(spread)),
+                    self.total_pages,
+                    get_scrubber_page_index(spread),
+                    None,
+                )
+            } else {
+                ("0".to_string(), self.total_pages, 0, None)
+            };
+
+        let stage = if let Some(msg) = &self.status_message {
+            div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme.text_muted)
+                .child(msg.clone())
+                .into_any_element()
+        } else if let Some(ugoira) = &self.ugoira_state {
+            if let Some(img_frame) = ugoira.current_image() {
+                let sz = img_frame.size(0);
+                let fitted = fit_size_in_stage(
+                    sz.width.0.max(0) as f32,
+                    sz.height.0.max(0) as f32,
+                    stage_w,
+                    stage_h,
+                );
+                let img_el = match fitted {
+                    Some((w, h)) => img(img_frame)
+                        .w(px(w))
+                        .h(px(h))
+                        .object_fit(ObjectFit::Fill)
+                        .flex_shrink_0(),
+                    None => img(img_frame).size_full().object_fit(ObjectFit::Contain),
+                };
+                div()
+                    .relative()
+                    .flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .child(img_el)
+                    .when_some(ugoira.error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(84.))
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(6.))
+                                .bg(theme.danger_subtle)
+                                .border_1()
+                                .border_color(theme.danger)
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(err),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(theme.text_muted)
+                    .child(
+                        ugoira
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "うごイラフレームを展開中...".to_string()),
+                    )
+                    .into_any_element()
+            }
+        } else if let Some(spread) = current_spread.clone() {
+            match spread {
+                PageSpread::Single { page_index } => div()
+                    .flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .child(self.render_single_page_slot(page_index, stage_w, stage_h))
+                    .into_any_element(),
+                PageSpread::Spread {
+                    right_page,
+                    left_page,
+                } => {
+                    let left_dim = left_page.and_then(|lp| self.dimensions.get(lp).copied().flatten());
+                    let right_dim =
+                        right_page.and_then(|rp| self.dimensions.get(rp).copied().flatten());
+                    let narrow_right_frame = compute_narrow_right_page_frame(
+                        &spread,
+                        left_dim,
+                        right_dim,
+                        stage_w,
+                        stage_h,
+                    );
+
+                    let active_dim = left_page
+                        .or(right_page)
+                        .and_then(|p| self.dimensions.get(p).copied().flatten());
+                    let dummy_blank_size = compute_dummy_blank_size(
+                        &spread,
+                        active_dim.map(|d| d.width as f32).unwrap_or(0.0),
+                        active_dim.map(|d| d.height as f32).unwrap_or(0.0),
+                        stage_w,
+                        stage_h,
+                        self.last_known_portrait_dim,
+                    );
+
+                    div()
+                        .flex()
+                        .flex_row()
+                        .size_full()
+                        .overflow_hidden()
+                        // 左半面（進む側: 右寄せで中央綴じ目にピッタリ密着）
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .child(if let Some(lp) = left_page {
+                                    self.render_spread_half_media(lp, stage_w, stage_h, None)
+                                } else if let Some((bw, bh)) = dummy_blank_size {
+                                    div()
+                                        .w(px(bw))
+                                        .h(px(bh))
+                                        .bg(rgb(0xffffff))
+                                        .flex_shrink_0()
+                                        .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                }),
+                        )
+                        // 右半面（前側: 左寄せで中央綴じ目にピッタリ密着）
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_start()
+                                .child(if let Some(rp) = right_page {
+                                    self.render_spread_half_media(
+                                        rp,
+                                        stage_w,
+                                        stage_h,
+                                        narrow_right_frame,
+                                    )
+                                } else if let Some((bw, bh)) = dummy_blank_size {
+                                    div()
+                                        .w(px(bw))
+                                        .h(px(bh))
+                                        .bg(rgb(0xffffff))
+                                        .flex_shrink_0()
+                                        .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                }),
+                        )
+                        .into_any_element()
+                }
+            }
+        } else {
+            div().size_full().into_any_element()
+        };
+
+        let cfg = self.config_manager.lock().config().clone();
+        let mb = cfg.mouse_bindings;
+        let kb = cfg.key_bindings;
+        let back_key_hint = kb
+            .viewer_back_to_shelf
+            .first()
+            .map(|k| format_key_display(k));
+        let step_next_key = kb
+            .viewer_step_next_page
+            .first()
+            .map(|k| format_key_display(k));
+        let view_mode_key = kb
+            .viewer_cycle_view_mode
+            .first()
+            .map(|k| format_key_display(k));
+        let fullscreen_key = kb
+            .viewer_toggle_fullscreen
+            .first()
+            .map(|k| format_key_display(k));
+        let cover_key_hint = kb
+            .viewer_set_cover_page
+            .first()
+            .map(|k| format_key_display(k));
+
+        let cover_options =
+            resolve_cover_menu_options(current_spread.as_ref(), self.current_first_page(), cover_key_hint);
+
+        let progress_ratio = if self.total_pages > 1 {
+            (scrubber_page as f32 / (self.total_pages - 1) as f32).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let show_top = self.show_top_hud && self.book_path.is_some();
+        let show_bottom = (self.show_bottom_hud || self.should_pin_hud()) && self.total_pages > 0;
+        let is_fullscreen = window.is_fullscreen();
+
+        let ent = cx.entity().clone();
+        let ent_move = ent.clone();
+        let ent_scrub_up = ent.clone();
+        let ent_scrub_up_out = ent.clone();
+        let ent_back = ent.clone();
+        let ent_hud = ent.clone();
+
+        if let Some(player) = &self.video_player {
+            player.set_paused(crate::platform::windows::is_own_window_minimized());
+        }
+
+        div()
+            .id("reader-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_hover(cx.listener(|this, &hovered: &bool, _, cx| {
+                if !hovered
+                    && !this.is_scrubbing
+                    && !this.should_pin_hud()
+                    && (this.show_top_hud || this.show_bottom_hud)
+                {
+                    this.show_top_hud = false;
+                    this.show_bottom_hud = false;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_move(move |ev, _window, cx| {
+                ent_move.update(cx, |this, cx| {
+                    if this.is_scrubbing {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.is_scrubbing = false;
+                            this.last_scrub_sync_at = Instant::now();
+                            this.sync_media_or_prefetch();
+                            cx.notify();
+                            return;
+                        }
+                        this.seek_from_scrubber_x(ev.position.x, cx);
+                        return;
+                    }
+                    let y = f32::from(ev.position.y);
+                    let h = f32::from(win_h);
+                    let next_top = y <= HUD_EDGE_ZONE_PX;
+                    let next_bot = y >= (h - HUD_EDGE_ZONE_PX);
+                    if this.show_top_hud != next_top || this.show_bottom_hud != next_bot {
+                        this.show_top_hud = next_top;
+                        this.show_bottom_hud = next_bot;
+                        cx.notify();
+                    }
+                    this.schedule_cursor_hide(cx);
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                ent_scrub_up.update(cx, |this, cx| {
+                    if this.is_scrubbing {
+                        this.is_scrubbing = false;
+                        this.last_scrub_sync_at = Instant::now();
+                        this.sync_media_or_prefetch();
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                ent_scrub_up_out.update(cx, |this, cx| {
+                    if this.is_scrubbing {
+                        this.is_scrubbing = false;
+                        this.last_scrub_sync_at = Instant::now();
+                        this.sync_media_or_prefetch();
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    if this.is_settings_open {
+                        this.is_settings_open = false;
+                        cx.notify();
+                        return;
+                    }
+                    if ev.position.y <= px(HUD_EDGE_ZONE_PX) && this.show_top_hud {
+                        return;
+                    }
+                    if ev.position.y >= win_h - px(HUD_EDGE_ZONE_PX)
+                        && (this.show_bottom_hud || this.should_pin_hud())
+                    {
+                        return;
+                    }
+                    let ratio = f32::from(ev.position.x) / f32::from(win_w).max(1.0);
+                    if ratio < 0.40 {
+                        this.execute_action(ReaderAction::NextPage, window, cx);
+                    } else if ratio > 0.60 {
+                        this.execute_action(ReaderAction::PrevPage, window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, window, cx| {
+                    if this.is_settings_open {
+                        this.is_settings_open = false;
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(act) = resolve_mouse_button_action(MouseButton::Right, &mb) {
+                        this.execute_action(act, window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _, window, cx| {
+                    let mb = this.config_manager.lock().config().mouse_bindings.clone();
+                    if let Some(act) = resolve_mouse_button_action(MouseButton::Middle, &mb) {
+                        this.execute_action(act, window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| {
+                    let mb = this.config_manager.lock().config().mouse_bindings.clone();
+                    if let Some(act) = resolve_mouse_button_action(
+                        MouseButton::Navigate(NavigationDirection::Back),
+                        &mb,
+                    ) {
+                        this.execute_action(act, window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| {
+                    let mb = this.config_manager.lock().config().mouse_bindings.clone();
+                    if let Some(act) = resolve_mouse_button_action(
+                        MouseButton::Navigate(NavigationDirection::Forward),
+                        &mb,
+                    ) {
+                        this.execute_action(act, window, cx);
+                    }
+                }),
+            )
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                if this.is_settings_open {
+                    this.is_settings_open = false;
+                    cx.notify();
+                    return;
+                }
+                if this.last_wheel_at.elapsed() < Duration::from_millis(WHEEL_COOLDOWN_MS) {
+                    return;
+                }
+                let mb = this.config_manager.lock().config().mouse_bindings.clone();
+                let dy = f32::from(ev.delta.pixel_delta(px(20.)).y);
+                if let Some(act) = resolve_wheel_action(dy, &mb) {
+                    this.last_wheel_at = Instant::now();
+                    this.execute_action(act, window, cx);
+                }
+            }))
+            .relative()
+            .size_full()
+            .bg(rgb(0x000000))
+            .text_color(theme.text)
+            .child(div().size_full().overflow_hidden().child(stage))
+            // 上部フローティングバー
+            .when(show_top, |el| {
+                el.child(render_top_bar(
+                    book_title.into(),
+                    back_key_hint,
+                    win_w,
+                    theme,
+                    move |window, cx| {
+                        ent_back.update(cx, |this, cx| {
+                            this.execute_action(ReaderAction::BackToShelf, window, cx);
+                        });
+                    },
+                ))
+            })
+            // 下部アイランド型フローティングピル HUD
+            .when(show_bottom, |el| {
+                el.child(render_bottom_island_hud(
+                    BottomHudProps {
+                        current_page_text,
+                        total_pages: hud_total_pages,
+                        is_ugoira,
+                        ugoira_status_text,
+                        progress_ratio,
+                        view_mode: self.view_mode,
+                        is_fullscreen,
+                        is_settings_open: self.is_settings_open,
+                        hovered_btn: self.hovered_hud_btn,
+                        scrubber_hovered: self.scrubber_hovered,
+                        step_next_key,
+                        view_mode_key,
+                        fullscreen_key,
+                        cover_options,
+                    },
+                    win_w,
+                    theme,
+                    move |action, window, cx| {
+                        ent_hud.update(cx, |this, cx| {
+                            this.handle_hud_action(action, window, cx);
+                        });
+                    },
+                ))
+            })
+    }
+}

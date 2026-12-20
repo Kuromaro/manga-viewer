@@ -1,0 +1,356 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::*;
+use manga_core::{detect_duplicate_books, MangaBookItem};
+
+use super::ShelfView;
+use crate::shelf::thumbnail_worker::{
+    spawn_cached_thumbnails_loader, spawn_uncached_thumbnail_generator, ThumbnailReadyEvent,
+    UncachedThumbnailJob,
+};
+
+#[inline]
+pub(super) fn non_empty_thumbnail_token(book: &MangaBookItem) -> Option<&str> {
+    book.thumbnail_path
+        .as_ref()
+        .and_then(|p| p.to_str())
+        .filter(|s| !s.is_empty())
+}
+
+/// 選択中の書籍がリスト内に含まれていれば先頭へ移動する
+pub(super) fn prioritize_selected_path(targets: &mut [PathBuf], selected: Option<&Path>) {
+    let Some(sel) = selected else {
+        return;
+    };
+    if let Some(pos) = targets.iter().position(|p| p.as_path() == sel) {
+        if pos > 0 {
+            targets[..=pos].rotate_right(1);
+        }
+    }
+}
+
+impl ShelfView {
+    pub(super) fn is_book_near_visible(&self, book_path: &Path) -> bool {
+        let range = self.visible_pos_range.clone();
+        let end = range.end.min(self.filtered_indices.len());
+        let start = range.start.min(end);
+        self.filtered_indices[start..end].iter().any(|&idx| {
+            self.all_books
+                .get(idx)
+                .is_some_and(|b| b.path == book_path)
+        })
+    }
+
+    /// 現在の可視範囲（＋上下バッファ）に含まれるキャッシュ済みサムネイルを即座にオンデマンド読込する
+    pub(super) fn load_visible_range_thumbnails(
+        &mut self,
+        buf_start_pos: usize,
+        buf_end_pos: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.filtered_indices.len();
+        if len == 0 {
+            return;
+        }
+        let start = buf_start_pos.min(len);
+        let end = buf_end_pos.min(len);
+        self.visible_pos_range = start..end;
+
+        let f_gen = self.folder_gen.load(Ordering::SeqCst);
+        let cache_dir = self.effective_cache_dir();
+        let selected_path = self.selected_book().map(|b| b.path.clone());
+        let mut cached_targets = Vec::new();
+        let mut uncached_visible = Vec::new();
+        let mut has_new_priority_uncached = false;
+
+        // 可視範囲の未サムネイル化本を優先投入する上限
+        const MAX_VISIBLE_UNCACHED_BATCH: usize = 64;
+
+        for &idx in &self.filtered_indices[start..end] {
+            let Some(book) = self.all_books.get(idx) else {
+                continue;
+            };
+            if self.thumbnails.contains_key(&book.path) {
+                continue;
+            }
+            if let Some(tok) = non_empty_thumbnail_token(book) {
+                if self.queued_thumbs.insert(book.path.clone()) {
+                    cached_targets.push((book.path.clone(), tok.to_string()));
+                }
+            } else if !self.failed_thumbs.contains(&book.path)
+                && uncached_visible.len() < MAX_VISIBLE_UNCACHED_BATCH
+            {
+                if !self.active_priority_uncached.contains(&book.path) {
+                    has_new_priority_uncached = true;
+                }
+                uncached_visible.push(book.path.clone());
+            }
+        }
+
+        if !cached_targets.is_empty() {
+            spawn_cached_thumbnails_loader(
+                f_gen,
+                Arc::clone(&self.folder_gen),
+                cache_dir.clone(),
+                cached_targets,
+                self.thumb_tx.clone(),
+            );
+        }
+
+        if has_new_priority_uncached && self.pregen_modal.is_none() {
+            // 選択中の書籍があれば先頭へ配置して最優先生成する
+            prioritize_selected_path(&mut uncached_visible, selected_path.as_deref());
+
+            // 高速スクロール・連続リサイズ中のスレッド乱立を防ぐため 120ms デバウンス後に投入
+            let vis_gen = self.visible_uncached_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let vis_gen_ref = Arc::clone(&self.visible_uncached_gen);
+            let folder_gen_ref = Arc::clone(&self.folder_gen);
+            let batch_gen_ref = Arc::clone(&self.batch_gen);
+            let reader_active = Arc::clone(&self.is_reader_active);
+            let thumb_tx = self.thumb_tx.clone();
+
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                if vis_gen_ref.load(Ordering::SeqCst) != vis_gen
+                    || folder_gen_ref.load(Ordering::SeqCst) != f_gen
+                    || reader_active.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                let _ = this.update(cx, |view, _| {
+                    if view.pregen_modal.is_some() {
+                        return;
+                    }
+                    let priority_targets: Vec<PathBuf> = uncached_visible
+                        .into_iter()
+                        .filter(|p| {
+                            !view.thumbnails.contains_key(p) && !view.failed_thumbs.contains(p)
+                        })
+                        .collect();
+                    let needs_restart = priority_targets
+                        .iter()
+                        .any(|p| !view.active_priority_uncached.contains(p));
+                    if !needs_restart {
+                        return;
+                    }
+
+                    let b_gen = batch_gen_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    view.queued_uncached.clear();
+                    view.active_priority_uncached.clear();
+                    let mut targets = Vec::with_capacity(priority_targets.len());
+                    for p in priority_targets {
+                        if view.queued_uncached.insert(p.clone()) {
+                            view.active_priority_uncached.insert(p.clone());
+                            targets.push(p);
+                        }
+                    }
+                    // 表示優先ターゲットに続けて残りの未生成本もバックグラウンド継続させる
+                    for &idx in &view.filtered_indices {
+                        let Some(book) = view.all_books.get(idx) else {
+                            continue;
+                        };
+                        let has_tok = non_empty_thumbnail_token(book).is_some();
+                        if !has_tok
+                            && !view.thumbnails.contains_key(&book.path)
+                            && !view.failed_thumbs.contains(&book.path)
+                            && view.queued_uncached.insert(book.path.clone())
+                        {
+                            targets.push(book.path.clone());
+                        }
+                    }
+                    if !targets.is_empty() {
+                        spawn_uncached_thumbnail_generator(UncachedThumbnailJob {
+                            folder_gen: f_gen,
+                            batch_gen: b_gen,
+                            folder_gen_ref,
+                            batch_gen_ref,
+                            is_reader_active: reader_active,
+                            cache_dir,
+                            uncached_paths: targets,
+                            tx: thumb_tx,
+                        });
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn resume_thumbnail_batch_if_needed(&mut self) {
+        self.queued_uncached.clear();
+        self.active_priority_uncached.clear();
+        let f_gen = self.folder_gen.load(Ordering::SeqCst);
+        let b_gen = self.batch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let folder_gen_ref = Arc::clone(&self.folder_gen);
+        let batch_gen_ref = Arc::clone(&self.batch_gen);
+        let reader_active = Arc::clone(&self.is_reader_active);
+        let thumb_tx = self.thumb_tx.clone();
+        self.start_batch_thumbnails(
+            f_gen,
+            b_gen,
+            folder_gen_ref,
+            batch_gen_ref,
+            reader_active,
+            thumb_tx,
+        );
+    }
+
+    pub fn cancel_thumbnail_work(&mut self) {
+        self.folder_gen.fetch_add(1, Ordering::SeqCst);
+        self.batch_gen.fetch_add(1, Ordering::SeqCst);
+        self.visible_uncached_gen.fetch_add(1, Ordering::SeqCst);
+        if let Some(flag) = self.pregen_cancel_flag.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.queued_thumbs.clear();
+        self.queued_uncached.clear();
+        self.active_priority_uncached.clear();
+        manga_core::store::clear_all_pending_thumbnails();
+    }
+
+    pub fn shutdown_background_work(&mut self) {
+        self.cancel_thumbnail_work();
+        if let Some(stop) = self.watcher_stop.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn mark_internal_fs_action(&mut self) {
+        self.last_internal_fs_action_at = Some(Instant::now());
+    }
+
+    pub(super) fn refresh_duplicates_if_active(&mut self) {
+        if self.duplicate_mode {
+            self.duplicate_result = Some(detect_duplicate_books(&self.all_books, 5));
+        }
+    }
+
+    pub(super) fn start_batch_thumbnails(
+        &mut self,
+        f_gen: u64,
+        b_gen: u64,
+        folder_gen_ref: Arc<AtomicU64>,
+        batch_gen_ref: Arc<AtomicU64>,
+        reader_active: Arc<AtomicBool>,
+        thumb_tx: flume::Sender<ThumbnailReadyEvent>,
+    ) {
+        let cache_dir = self.effective_cache_dir();
+        let mut initial_cached = Vec::new();
+        let mut uncached_paths = Vec::new();
+
+        // 初期表示の高速化のため、先頭64冊のみキャッシュ済みサムネイルを即ロードし、
+        // それ以降のキャッシュ済み本はスクロール時のオンデマンドロードに委ねる
+        const INITIAL_CACHED_PRELOAD: usize = 64;
+
+        for (pos, &idx) in self.filtered_indices.iter().enumerate() {
+            let Some(book) = self.all_books.get(idx) else {
+                continue;
+            };
+            if self.thumbnails.contains_key(&book.path) {
+                continue;
+            }
+            if let Some(tok) = non_empty_thumbnail_token(book) {
+                if pos < INITIAL_CACHED_PRELOAD && self.queued_thumbs.insert(book.path.clone()) {
+                    initial_cached.push((book.path.clone(), tok.to_string()));
+                }
+            } else if !self.failed_thumbs.contains(&book.path)
+                && self.queued_uncached.insert(book.path.clone())
+            {
+                uncached_paths.push(book.path.clone());
+            }
+        }
+
+        if !initial_cached.is_empty() {
+            spawn_cached_thumbnails_loader(
+                f_gen,
+                Arc::clone(&folder_gen_ref),
+                cache_dir.clone(),
+                initial_cached,
+                thumb_tx.clone(),
+            );
+        }
+
+        if !uncached_paths.is_empty() {
+            self.active_priority_uncached.clear();
+            for p in uncached_paths.iter().take(INITIAL_CACHED_PRELOAD) {
+                self.active_priority_uncached.insert(p.clone());
+            }
+            spawn_uncached_thumbnail_generator(UncachedThumbnailJob {
+                folder_gen: f_gen,
+                batch_gen: b_gen,
+                folder_gen_ref,
+                batch_gen_ref,
+                is_reader_active: reader_active,
+                cache_dir,
+                uncached_paths,
+                tx: thumb_tx,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{non_empty_thumbnail_token, prioritize_selected_path};
+    use manga_core::{MangaBookItem, ParsedBookName};
+
+    fn dummy_book(token: Option<&str>) -> MangaBookItem {
+        MangaBookItem {
+            path: PathBuf::from("book.zip"),
+            file_name: "book.zip".to_string(),
+            metadata: ParsedBookName {
+                title: "book".to_string(),
+                keywords: Vec::new(),
+            },
+            file_size: 100,
+            modified_time: 0,
+            page_count: Some(10),
+            media_type: 0,
+            thumbnail_path: token.map(PathBuf::from),
+            cover_dhash: None,
+        }
+    }
+
+    #[test]
+    fn non_empty_thumbnail_token_filters_empty_and_none() {
+        assert_eq!(non_empty_thumbnail_token(&dummy_book(None)), None);
+        assert_eq!(non_empty_thumbnail_token(&dummy_book(Some(""))), None);
+        assert_eq!(
+            non_empty_thumbnail_token(&dummy_book(Some("abc123"))),
+            Some("abc123")
+        );
+    }
+
+    #[test]
+    fn prioritize_selected_path_moves_target_to_front_preserving_order() {
+        let mut list = vec![
+            PathBuf::from("a.zip"),
+            PathBuf::from("b.zip"),
+            PathBuf::from("c.zip"),
+            PathBuf::from("d.zip"),
+        ];
+        prioritize_selected_path(&mut list, Some(Path::new("c.zip")));
+        assert_eq!(
+            list,
+            vec![
+                PathBuf::from("c.zip"),
+                PathBuf::from("a.zip"),
+                PathBuf::from("b.zip"),
+                PathBuf::from("d.zip"),
+            ]
+        );
+
+        // 先頭指定・未存在・None は変化なし
+        prioritize_selected_path(&mut list, Some(Path::new("c.zip")));
+        prioritize_selected_path(&mut list, Some(Path::new("missing.zip")));
+        prioritize_selected_path(&mut list, None);
+        assert_eq!(list[0], PathBuf::from("c.zip"));
+    }
+}

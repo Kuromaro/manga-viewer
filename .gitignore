@@ -1,0 +1,19 @@
+# Rust ビルド成果物
+/target/
+**/target/
+
+# IDE / エディタ設定
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS 生成ファイル
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# 環境変数・一時ファイル
+.env
+.env.*
+*.log

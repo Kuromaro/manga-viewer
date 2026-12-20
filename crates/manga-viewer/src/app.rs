@@ -1,0 +1,542 @@
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+use manga_core::{ConfigManager, SupportedFormat, ThemeMode, WindowState};
+use parking_lot::Mutex;
+
+use crate::platform::windows::{
+    apply_missing_recent_folders_cleanup, detect_system_dark_mode, find_missing_recent_folders,
+    install_second_instance_listener, is_own_window_minimized, logical_to_physical_window_state,
+};
+use crate::reader::{ReaderEvent, ReaderView};
+use crate::settings::{SettingsModal, SettingsModalEvent};
+use crate::shelf::{ShelfEvent, ShelfView};
+use crate::ui::image_cache::TextureGcQueue;
+use crate::ui::theme::ThemeTokens;
+use crate::ui::toast::{render_toast, ToastState};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveView {
+    Shelf,
+    Reader,
+}
+
+pub struct MangaApp {
+    focus_handle: FocusHandle,
+    config_manager: Arc<Mutex<ConfigManager>>,
+    gc: TextureGcQueue,
+    theme: ThemeTokens,
+    active_view: ActiveView,
+    current_book_path: Option<PathBuf>,
+
+    shelf: Entity<ShelfView>,
+    reader: Entity<ReaderView>,
+    settings_modal: Option<Entity<SettingsModal>>,
+    settings_sub: Option<Subscription>,
+    toast: Option<ToastState>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl MangaApp {
+    pub fn new(
+        config_manager: Arc<Mutex<ConfigManager>>,
+        initial_arg: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let theme = ThemeTokens::resolve(config_manager.lock().config().theme);
+        let gc = TextureGcQueue::new();
+        let is_reader_active = Arc::new(AtomicBool::new(false));
+
+        let (initial_folder, initial_book) = match initial_arg {
+            Some(ref p) if p.is_dir() => (Some(p.clone()), None),
+            Some(ref p) if p.is_file() && SupportedFormat::from_path(p).is_some() => {
+                (p.parent().map(PathBuf::from), Some(p.clone()))
+            }
+            _ => (config_manager.lock().config().last_opened_folder.clone(), None),
+        };
+
+        let self_entity = cx.entity().clone();
+        let reader = cx.new(|cx| {
+            ReaderView::new(
+                Arc::clone(&config_manager),
+                Arc::clone(&is_reader_active),
+                gc.clone(),
+                theme,
+                cx,
+            )
+        });
+
+        let shelf = cx.new(|cx| {
+            let parent = self_entity.clone();
+            ShelfView::new(
+                Arc::clone(&config_manager),
+                Arc::clone(&is_reader_active),
+                gc.clone(),
+                theme,
+                initial_folder,
+                cx,
+            )
+            .on_event(move |ev, window, cx| {
+                parent.update(cx, |app, cx| match ev {
+                    ShelfEvent::OpenBook(path) => app.open_book(path, window, cx),
+                    ShelfEvent::OpenSettings => app.open_settings(window, cx),
+                    ShelfEvent::ShowToast { message, is_error } => {
+                        app.show_toast(message, is_error, cx);
+                    }
+                });
+            })
+        });
+
+        let reader_sub = cx.subscribe_in(&reader, window, |app, _, ev: &ReaderEvent, window, cx| {
+            match ev {
+                ReaderEvent::BackToShelf => {
+                    app.active_view = ActiveView::Shelf;
+                    let last_book = app.current_book_path.take();
+                    cx.set_cursor_hide_mode(CursorHideMode::OnTyping);
+                    app.shelf.update(cx, |s, cx| {
+                        s.on_return_from_reader(last_book.as_deref(), cx);
+                    });
+                    let h = app.shelf.read(cx).focus_handle(cx);
+                    window.focus(&h, cx);
+                    cx.notify();
+                }
+                ReaderEvent::OpenFailed(msg) => {
+                    if window.is_fullscreen() {
+                        window.toggle_fullscreen();
+                    }
+                    app.reader.update(cx, |r, _| r.close_book());
+                    app.active_view = ActiveView::Shelf;
+                    app.current_book_path = None;
+                    cx.set_cursor_hide_mode(CursorHideMode::OnTyping);
+                    app.shelf.update(cx, |s, cx| s.on_return_from_reader(None, cx));
+                    let h = app.shelf.read(cx).focus_handle(cx);
+                    window.focus(&h, cx);
+                    app.show_toast(msg.clone(), true, cx);
+                    cx.notify();
+                }
+                ReaderEvent::OpenAdjacentBook(delta) => {
+                    app.open_adjacent_book(*delta, window, cx);
+                }
+                ReaderEvent::CoverUpdated {
+                    book_path,
+                    jpeg_bytes,
+                    token_path,
+                } => {
+                    app.shelf.update(cx, |s, cx| {
+                        s.update_thumbnail_from_bytes(
+                            book_path,
+                            jpeg_bytes,
+                            Some(token_path.clone()),
+                            cx,
+                        );
+                    });
+                }
+                ReaderEvent::ShowToast { message, is_error } => {
+                    app.show_toast(message.clone(), *is_error, cx);
+                }
+            }
+        });
+
+        // ウィンドウ終了時にウィンドウ座標とサイズを永続化し、開いているアーカイブ・ワーカーを安全解放する
+        let cfg_close = Arc::clone(&config_manager);
+        let reader_close = reader.clone();
+        let shelf_close = shelf.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            let is_full = window.is_fullscreen();
+            let wb = window.window_bounds();
+            let b = wb.get_bounds();
+            let is_min = is_own_window_minimized()
+                || b.origin.x <= px(-16000.)
+                || b.origin.y <= px(-16000.);
+
+            if !is_full && !is_min {
+                let scale = window.scale_factor().max(0.5);
+                let is_max = window.is_maximized();
+                let mut mgr = cfg_close.lock();
+                let next_state = if is_max {
+                    match mgr.config().window_state.as_ref() {
+                        Some(prev) => WindowState {
+                            x: prev.x,
+                            y: prev.y,
+                            width: prev.width.max(640),
+                            height: prev.height.max(480),
+                            is_maximized: true,
+                        },
+                        None => logical_to_physical_window_state(
+                            f32::from(b.origin.x),
+                            f32::from(b.origin.y),
+                            f32::from(b.size.width),
+                            f32::from(b.size.height),
+                            scale,
+                            true,
+                        ),
+                    }
+                } else {
+                    logical_to_physical_window_state(
+                        f32::from(b.origin.x),
+                        f32::from(b.origin.y),
+                        f32::from(b.size.width),
+                        f32::from(b.size.height),
+                        scale,
+                        false,
+                    )
+                };
+                mgr.config_mut().window_state = Some(next_state);
+                let _ = mgr.save();
+            }
+            shelf_close.update(cx, |s, _| s.shutdown_background_work());
+            reader_close.update(cx, |r, _| r.close_book_sync());
+            true
+        });
+
+        // 2重起動インスタンスからの WM_COPYDATA 引数転送を受信するフックを登録（有界チャネル）
+        let (ipc_tx, ipc_rx) = flume::bounded::<PathBuf>(32);
+        let ipc_tx_reg = ipc_tx.clone();
+        if !install_second_instance_listener(ipc_tx_reg.clone()) {
+            cx.spawn(async move |_, cx| {
+                for _ in 0..10 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    if install_second_instance_listener(ipc_tx_reg.clone()) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(path) = ipc_rx.recv_async().await {
+                let ok = this
+                    .update_in(cx, |app, window, cx| {
+                        app.handle_second_instance_path(path, window, cx);
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // 起動時：存在しない履歴フォルダとキャッシュDBのバックグラウンド自動掃除
+        let recent_paths_to_check: Vec<PathBuf> = config_manager
+            .lock()
+            .config()
+            .recent_folders
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        if !recent_paths_to_check.is_empty() {
+            cx.spawn(async move |this, cx| {
+                let missing = cx
+                    .background_executor()
+                    .spawn(async move { find_missing_recent_folders(&recent_paths_to_check) })
+                    .await;
+                if !missing.is_empty() {
+                    let _ = this.update(cx, |app, cx| {
+                        let changed = {
+                            let mut mgr = app.config_manager.lock();
+                            apply_missing_recent_folders_cleanup(&mut mgr, &missing)
+                        };
+                        if changed {
+                            app.shelf.update(cx, |_, cx| cx.notify());
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+
+        // Windows システムテーマ変更の動的追従（ThemeMode::System 時）
+        let mut last_sys_dark = detect_system_dark_mode();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(2))
+                    .await;
+                let now_dark = detect_system_dark_mode();
+                if now_dark == last_sys_dark {
+                    continue;
+                }
+                last_sys_dark = now_dark;
+                let ok = this
+                    .update(cx, |app, cx| {
+                        let mode = app.config_manager.lock().config().theme;
+                        if mode == ThemeMode::System {
+                            let next_theme = ThemeTokens::resolve(ThemeMode::System);
+                            app.theme = next_theme;
+                            app.shelf.update(cx, |s, cx| s.set_theme(next_theme, cx));
+                            app.reader.update(cx, |r, cx| r.set_theme(next_theme, cx));
+                            if let Some(modal) = &app.settings_modal {
+                                modal.update(cx, |m, cx| m.set_system_theme(next_theme, cx));
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut app = Self {
+            focus_handle: cx.focus_handle(),
+            config_manager,
+            gc,
+            theme,
+            active_view: ActiveView::Shelf,
+            current_book_path: None,
+            shelf,
+            reader,
+            settings_modal: None,
+            settings_sub: None,
+            toast: None,
+            _subscriptions: vec![reader_sub],
+        };
+
+        if let Some(book_path) = initial_book {
+            app.open_book(book_path, window, cx);
+        } else {
+            let h = app.shelf.read(cx).focus_handle(cx);
+            window.focus(&h, cx);
+        }
+
+        app
+    }
+
+    fn open_book(&mut self, book_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_view = ActiveView::Reader;
+        self.current_book_path = Some(book_path.clone());
+        cx.set_cursor_hide_mode(CursorHideMode::OnTypingAndAction);
+        self.reader.update(cx, |r, cx| {
+            r.open_book(book_path, cx);
+            r.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn open_adjacent_book(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let books = self.shelf.read(cx).books_in_display_order();
+        if books.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .current_book_path
+            .as_ref()
+            .and_then(|cur| books.iter().position(|p| p == cur))
+            .unwrap_or(0);
+        let next_idx = (cur_idx as isize) + delta;
+        if next_idx < 0 || next_idx >= books.len() as isize {
+            let msg = if delta > 0 {
+                "最後の本です"
+            } else {
+                "最初の本です"
+            };
+            self.show_toast(msg.to_string(), false, cx);
+            return;
+        }
+        let target = books[next_idx as usize].clone();
+        self.open_book(target, window, cx);
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_modal.is_some() {
+            return;
+        }
+        let modal = cx.new(|cx| SettingsModal::new(Arc::clone(&self.config_manager), self.theme, cx));
+        let sub = cx.subscribe_in(&modal, window, |app, _, ev: &SettingsModalEvent, window, cx| {
+            match ev {
+                SettingsModalEvent::BeforeCacheOp => {
+                    app.shelf.update(cx, |s, _| s.cancel_thumbnail_work());
+                }
+                SettingsModalEvent::Closed => {
+                    app.settings_modal = None;
+                    app.settings_sub = None;
+                    app.restore_active_focus(window, cx);
+                    cx.notify();
+                }
+                SettingsModalEvent::CacheCleared => {
+                    app.shelf.update(cx, |s, cx| s.reload_current_folder(cx));
+                }
+                SettingsModalEvent::ShowToast { message, is_error } => {
+                    app.show_toast(message.clone(), *is_error, cx);
+                }
+                SettingsModalEvent::Saved {
+                    theme_changed,
+                    ng_changed,
+                    cache_dir_changed,
+                } => {
+                    if *theme_changed {
+                        let mode = app.config_manager.lock().config().theme;
+                        let next_theme = ThemeTokens::resolve(mode);
+                        app.theme = next_theme;
+                        app.shelf.update(cx, |s, cx| s.set_theme(next_theme, cx));
+                        app.reader.update(cx, |r, cx| r.set_theme(next_theme, cx));
+                    }
+                    if *ng_changed || *cache_dir_changed {
+                        app.shelf.update(cx, |s, cx| s.reload_current_folder(cx));
+                    }
+                    app.settings_modal = None;
+                    app.settings_sub = None;
+                    app.restore_active_focus(window, cx);
+                    app.show_toast("設定を保存しました".to_string(), false, cx);
+                    cx.notify();
+                }
+            }
+        });
+        self.settings_sub = Some(sub);
+        let focus_h = modal.read(cx).focus_handle(cx);
+        window.focus(&focus_h, cx);
+        self.settings_modal = Some(modal);
+        cx.notify();
+    }
+
+    fn restore_active_focus(&self, window: &mut Window, cx: &mut App) {
+        let h = match self.active_view {
+            ActiveView::Shelf => self.shelf.read(cx).focus_handle(cx),
+            ActiveView::Reader => self.reader.read(cx).focus_handle(cx),
+        };
+        window.focus(&h, cx);
+    }
+
+    fn show_toast(&mut self, message: String, is_error: bool, cx: &mut Context<Self>) {
+        let toast = if is_error {
+            ToastState::error(message)
+        } else {
+            ToastState::info(message)
+        };
+        let dur = if is_error {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_secs(2)
+        };
+        let toast_id = toast.id;
+        self.toast = Some(toast);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(dur + Duration::from_millis(30))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.toast.as_ref().is_some_and(|t| t.id == toast_id) {
+                    app.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn on_external_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_modal.is_some() {
+            return;
+        }
+        let dropped = paths.paths();
+        if dropped.is_empty() {
+            return;
+        }
+        match self.active_view {
+            ActiveView::Shelf => {
+                self.shelf.update(cx, |s, cx| {
+                    s.handle_external_paths(dropped, window, cx);
+                });
+            }
+            ActiveView::Reader => {
+                if let Some(dir) = dropped.iter().find(|p| p.is_dir()) {
+                    let dir = dir.clone();
+                    if window.is_fullscreen() {
+                        window.toggle_fullscreen();
+                    }
+                    self.reader.update(cx, |r, _| r.close_book());
+                    self.active_view = ActiveView::Shelf;
+                    self.current_book_path = None;
+                    cx.set_cursor_hide_mode(CursorHideMode::OnTyping);
+                    self.shelf.update(cx, |s, cx| {
+                        s.load_folder(dir, cx);
+                        s.focus(window, cx);
+                    });
+                    cx.notify();
+                } else if let Some(book) = dropped
+                    .iter()
+                    .find(|p| p.is_file() && SupportedFormat::from_path(p).is_some())
+                {
+                    self.open_book(book.clone(), window, cx);
+                }
+            }
+        }
+    }
+
+    fn handle_second_instance_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_modal.is_some() {
+            self.settings_modal = None;
+            self.settings_sub = None;
+        }
+        if path.is_dir() {
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+            self.reader.update(cx, |r, _| r.close_book());
+            self.active_view = ActiveView::Shelf;
+            self.current_book_path = None;
+            cx.set_cursor_hide_mode(CursorHideMode::OnTyping);
+            self.shelf.update(cx, |s, cx| s.load_folder(path, cx));
+            let h = self.shelf.read(cx).focus_handle(cx);
+            window.focus(&h, cx);
+            cx.notify();
+        } else if path.is_file() && SupportedFormat::from_path(&path).is_some() {
+            if let Some(parent) = path.parent() {
+                let parent_dir = parent.to_path_buf();
+                self.shelf.update(cx, |s, cx| s.load_folder(parent_dir, cx));
+            }
+            self.open_book(path, window, cx);
+        }
+    }
+}
+
+impl Focusable for MangaApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for MangaApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 退避済み画像を DirectX 11 アトラスから確実に解放する
+        self.gc.drain(window);
+
+        let theme = self.theme;
+        let toast_opt = self.toast.as_ref().filter(|t| t.is_active()).cloned();
+
+        div()
+            .id("manga-app-root")
+            .track_focus(&self.focus_handle)
+            .on_drop::<ExternalPaths>(cx.listener(Self::on_external_drop))
+            .relative()
+            .size_full()
+            .child(match self.active_view {
+                ActiveView::Shelf => self.shelf.clone().into_any_element(),
+                ActiveView::Reader => self.reader.clone().into_any_element(),
+            })
+            .when_some(self.settings_modal.clone(), |el, modal| el.child(modal))
+            .when_some(toast_opt, |el, t| el.child(render_toast(&t, theme)))
+    }
+}

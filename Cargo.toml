@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "crates/manga-core",
+    "crates/manga-viewer",
+]
+default-members = ["crates/manga-viewer"]
+resolver = "2"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

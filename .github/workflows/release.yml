@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p manga-viewer --locked
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag -or $tag -eq "main") {
+            $tag = "dev"
+          }
+          $stageDir = "dist/manga-viewer-$tag-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          Copy-Item "target/release/manga-viewer.exe" "$stageDir/"
+          Copy-Item "README.md" "$stageDir/"
+          Copy-Item "README.en.md" "$stageDir/"
+          Copy-Item "CHANGELOG.md" "$stageDir/"
+          Copy-Item "LICENSE-MIT" "$stageDir/"
+          Copy-Item "LICENSE-APACHE" "$stageDir/"
+
+          $zipPath = "dist/manga-viewer-$tag-windows-x64.zip"
+          Compress-Archive -Path "$stageDir/*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  manga-viewer-$tag-windows-x64.zip" | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Upload release artifacts
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifact (manual run)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: manga-viewer-windows-x64
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt

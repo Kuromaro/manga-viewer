@@ -1,0 +1,317 @@
+use std::sync::Arc;
+
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+use manga_core::{
+    extract_categorized_keywords, DuplicateBadgeInfo, DuplicateMatchReason, MangaBookItem,
+};
+
+use super::{ShelfEvent, ShelfView, CARD_INFO_HEIGHT_PX};
+use crate::shelf::dialogs::BookContextMenuState;
+use crate::ui::icon::{icon, IconName};
+use crate::ui::theme::ThemeTokens;
+
+pub(super) struct BookCardProps<'a> {
+    pub(super) pos: usize,
+    pub(super) book: MangaBookItem,
+    pub(super) thumb: Option<Arc<RenderImage>>,
+    pub(super) is_selected: bool,
+    pub(super) dup_badge: Option<&'a DuplicateBadgeInfo>,
+    pub(super) card_width: f32,
+    pub(super) card_height: f32,
+    pub(super) thumb_height: f32,
+    pub(super) theme: ThemeTokens,
+}
+
+pub(super) fn render_book_card(
+    props: BookCardProps<'_>,
+    view_entity: &Entity<ShelfView>,
+) -> AnyElement {
+    let BookCardProps {
+        pos,
+        book,
+        thumb,
+        is_selected,
+        dup_badge,
+        card_width,
+        card_height,
+        thumb_height,
+        theme,
+    } = props;
+    let title = if book.metadata.title.is_empty() {
+        book.file_name.clone()
+    } else {
+        book.metadata.title.clone()
+    };
+
+    let e_click = view_entity.clone();
+    let e_rclick = view_entity.clone();
+    let book_for_rclick = book.clone();
+    let book_path_open = book.path.clone();
+
+    let media_badge = match book.media_type {
+        1 => Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .child(icon(IconName::PlayFilled, px(10.), rgb(0xf4f4f7)))
+                .into_any_element(),
+        ),
+        2 => Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .child(icon(IconName::PlayFilled, px(10.), rgb(0xf4f4f7)))
+                .child("うごイラ")
+                .into_any_element(),
+        ),
+        _ => book
+            .page_count
+            .map(|c| div().child(format!("{}P", c)).into_any_element()),
+    };
+
+    let dup_overlay = dup_badge.map(|db| render_duplicate_badges(db, theme));
+
+    div()
+        .id(("book-card", pos))
+        .flex()
+        .flex_col()
+        .w(px(card_width))
+        .flex_shrink_0()
+        .h(px(card_height))
+        .rounded(px(10.))
+        .overflow_hidden()
+        .bg(if is_selected {
+            theme.selected_bg
+        } else {
+            theme.card_bg
+        })
+        .when(is_selected, |el| {
+            let hover_shadow = vec![
+                BoxShadow {
+                    color: theme.accent_subtle,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(3.),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: hsla(0., 0., 0., if theme.is_dark { 0.4 } else { 0.16 }),
+                    offset: point(px(0.), px(6.)),
+                    blur_radius: px(16.),
+                    spread_radius: px(0.),
+                    inset: false,
+                },
+            ];
+            el.border_2()
+                .border_color(theme.accent)
+                .shadow(vec![BoxShadow {
+                    color: theme.accent_subtle,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(3.),
+                    inset: false,
+                }])
+                .hover(move |s| {
+                    s.bg(theme.card_hover)
+                        .border_color(theme.accent_hover)
+                        .shadow(hover_shadow)
+                })
+        })
+        .when(!is_selected, |el| {
+            let hover_shadow = vec![BoxShadow {
+                color: hsla(0., 0., 0., if theme.is_dark { 0.4 } else { 0.16 }),
+                offset: point(px(0.), px(6.)),
+                blur_radius: px(16.),
+                spread_radius: px(0.),
+                inset: false,
+            }];
+            el.border_1()
+                .border_color(theme.border)
+                .shadow_sm()
+                .hover(move |s| {
+                    s.bg(theme.card_hover)
+                        .border_color(theme.border_hover)
+                        .shadow(hover_shadow)
+                })
+        })
+        .cursor_pointer()
+        .on_click(move |event, window, cx| {
+            e_click.update(cx, |this, cx| {
+                this.recent_dropdown_open = false;
+                this.sort_dropdown_open = false;
+                this.search_dropdown_open = false;
+                this.selected_index = Some(pos);
+                this.focus(window, cx);
+                if event.click_count() >= 2 {
+                    let p = book_path_open.clone();
+                    this.emit_event(ShelfEvent::OpenBook(p), window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            e_rclick.update(cx, |this, cx| {
+                this.recent_dropdown_open = false;
+                this.sort_dropdown_open = false;
+                this.search_dropdown_open = false;
+                this.selected_index = Some(pos);
+                this.focus(window, cx);
+                let ng = this.config_snapshot().ng_keywords;
+                let keywords = extract_categorized_keywords(&book_for_rclick.file_name, &ng);
+                this.context_menu = Some(BookContextMenuState {
+                    book: book_for_rclick.clone(),
+                    position: event.position,
+                    keywords,
+                    submenu_open: false,
+                });
+                cx.notify();
+            });
+        })
+        // 表紙サムネイル枠 (1:1.42)
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(thumb_height))
+                .bg(theme.bg_tertiary)
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(if let Some(t) = thumb {
+                    img(t)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element()
+                } else {
+                    icon(
+                        IconName::BookOpen,
+                        px(34.),
+                        Hsla::from(theme.text_muted).opacity(0.4),
+                    )
+                    .into_any_element()
+                })
+                .when_some(media_badge, |el, badge_content| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .right(px(6.))
+                            .bottom(px(6.))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded_full()
+                            .bg(theme.card_thumb_overlay_bg)
+                            .border_1()
+                            .border_color(theme.card_thumb_overlay_border)
+                            .shadow_sm()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf4f4f7))
+                            .child(badge_content),
+                    )
+                })
+                .when_some(dup_overlay, |el, dup_el| el.child(dup_el)),
+        )
+        // カード下部タイトル
+        .child(
+            div()
+                .w_full()
+                .h(px(CARD_INFO_HEIGHT_PX))
+                .px(px(10.))
+                .py(px(7.))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_normal()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .line_height(px(17.))
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .text_color(theme.text)
+                        .child(title),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_duplicate_badges(db: &DuplicateBadgeInfo, theme: ThemeTokens) -> AnyElement {
+    div()
+        .absolute()
+        .left(px(6.))
+        .top(px(6.))
+        .right(px(6.))
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(4.))
+        .child(
+            div()
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(5.))
+                .bg(theme.dup_group_bg)
+                .border_1()
+                .border_color(theme.dup_group_border)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.dup_group_text)
+                .child(format!("#{} ({})", db.group_id, db.formatted_size)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(db.reasons.iter().map(|reason| {
+                    let (ic, bg, border, fg) = match reason {
+                        DuplicateMatchReason::Size => (
+                            IconName::HardDrive,
+                            theme.dup_size_bg,
+                            theme.dup_size_border,
+                            theme.dup_size_text,
+                        ),
+                        DuplicateMatchReason::Title => (
+                            IconName::File,
+                            theme.dup_title_bg,
+                            theme.dup_title_border,
+                            theme.dup_title_text,
+                        ),
+                        DuplicateMatchReason::Visual => (
+                            IconName::BookOpen,
+                            theme.dup_visual_bg,
+                            theme.dup_visual_border,
+                            theme.dup_visual_text,
+                        ),
+                    };
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(icon(ic, px(10.), fg))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child(reason.full_label()),
+                        )
+                })),
+        )
+        .into_any_element()
+}

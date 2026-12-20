@@ -1,0 +1,1833 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+use manga_core::{
+    format_clean_book_base_name, validate_file_name, CategorizedKeyword, KeywordCategory,
+    MangaBookItem,
+};
+
+use crate::ui::components::{format_thousands, ui_button, ButtonVariant};
+use crate::ui::icon::{icon, IconName};
+use crate::ui::modal::{modal_shell, ModalShellProps};
+use crate::ui::scrollbar::{
+    render_vertical_scrollbar, ScrollbarMetrics, ScrollbarProps, COMPACT_TRACK_PAD_Y_PX,
+};
+use crate::ui::text_input::TextInput;
+use crate::ui::theme::ThemeTokens;
+
+/// 長いファイルパスを読みやすく中略する（`bookUtils.ts` `formatSmartPath` 準拠）
+pub fn format_smart_path(path_str: &str, max_len: usize) -> String {
+    if path_str.is_empty() || path_str.chars().count() <= max_len {
+        return path_str.to_string();
+    }
+
+    let is_windows = path_str.contains('\\');
+    let sep = if is_windows { '\\' } else { '/' };
+    let parts: Vec<&str> = path_str
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if parts.len() <= 2 {
+        return path_str.to_string();
+    }
+
+    let root = if is_windows && path_str.starts_with(r"\\") {
+        format!(r"\\{}\", parts[0])
+    } else if is_windows && path_str.contains(':') {
+        if parts[0].contains(':') {
+            format!("{}\\", parts[0])
+        } else {
+            format!("{}:\\", parts[0])
+        }
+    } else if path_str.starts_with('/') {
+        "/".to_string()
+    } else {
+        format!("{}{}", parts[0], sep)
+    };
+
+    let mut tail_parts: Vec<&str> = Vec::new();
+    let mut current_len = root.chars().count() + 4;
+
+    for i in (1..parts.len()).rev() {
+        let part = parts[i];
+        let part_len = part.chars().count() + 1;
+        if tail_parts.is_empty() || current_len + part_len <= max_len {
+            tail_parts.insert(0, part);
+            current_len += part_len;
+        } else {
+            break;
+        }
+    }
+
+    format!("{}...{}{}", root, sep, tail_parts.join(&sep.to_string()))
+}
+
+/// 括弧補完種別
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RenameBracketType {
+    Square,
+    Round,
+}
+
+/// リネーム入力中のカーソル位置括弧コンテキスト（バイトインデックス基準）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveBracketContext {
+    pub bracket_type: RenameBracketType,
+    pub open_byte_index: usize,
+    pub replace_end_byte_index: usize,
+    pub query: String,
+}
+
+/// リネーム欄の文字列とカーソルバイト位置から編集中括弧コンテキストを検出する
+pub fn detect_active_bracket_context(text: &str, cursor_byte: usize) -> Option<ActiveBracketContext> {
+    if text.is_empty() || cursor_byte == 0 || cursor_byte > text.len() || !text.is_char_boundary(cursor_byte) {
+        return None;
+    }
+
+    let mut active_type: Option<RenameBracketType> = None;
+    let mut active_open_byte = 0usize;
+    let mut depth = 0usize;
+
+    for (byte_idx, ch) in text[..cursor_byte].char_indices() {
+        match active_type {
+            None => {
+                if matches!(ch, '[' | '［') {
+                    active_type = Some(RenameBracketType::Square);
+                    active_open_byte = byte_idx;
+                    depth = 1;
+                } else if matches!(ch, '(' | '（') {
+                    active_type = Some(RenameBracketType::Round);
+                    active_open_byte = byte_idx;
+                    depth = 1;
+                }
+            }
+            Some(RenameBracketType::Square) => {
+                if matches!(ch, '[' | '［') {
+                    depth += 1;
+                } else if matches!(ch, ']' | '］') {
+                    depth -= 1;
+                    if depth == 0 {
+                        active_type = None;
+                    }
+                }
+            }
+            Some(RenameBracketType::Round) => {
+                if matches!(ch, '(' | '（') {
+                    depth += 1;
+                } else if matches!(ch, ')' | '）') {
+                    depth -= 1;
+                    if depth == 0 {
+                        active_type = None;
+                    }
+                } else if matches!(ch, '[' | '［') {
+                    active_type = Some(RenameBracketType::Square);
+                    active_open_byte = byte_idx;
+                    depth = 1;
+                }
+            }
+        }
+    }
+
+    let bracket_type = active_type?;
+    let open_ch_len = text[active_open_byte..].chars().next()?.len_utf8();
+    let query = text[(active_open_byte + open_ch_len)..cursor_byte].to_string();
+
+    let mut replace_end = cursor_byte;
+    let mut scan_depth = depth;
+    for (rel_idx, ch) in text[cursor_byte..].char_indices() {
+        let abs_idx = cursor_byte + rel_idx;
+        match bracket_type {
+            RenameBracketType::Square => {
+                if matches!(ch, '[' | '［') {
+                    break;
+                } else if matches!(ch, ']' | '］') {
+                    scan_depth -= 1;
+                    if scan_depth == 0 {
+                        replace_end = abs_idx + ch.len_utf8();
+                        break;
+                    }
+                }
+            }
+            RenameBracketType::Round => {
+                if matches!(ch, '(' | '（' | '[' | '［') {
+                    break;
+                } else if matches!(ch, ')' | '）') {
+                    scan_depth -= 1;
+                    if scan_depth == 0 {
+                        replace_end = abs_idx + ch.len_utf8();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(ActiveBracketContext {
+        bracket_type,
+        open_byte_index: active_open_byte,
+        replace_end_byte_index: replace_end,
+        query,
+    })
+}
+
+/// リネーム括弧補完候補アイテム（`BookRenameModal.svelte` 準拠）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameSuggestionItem {
+    pub value: String,
+    pub formatted: String,
+    pub bracket_type: RenameBracketType,
+    pub category: KeywordCategory,
+    pub count: usize,
+}
+
+/// 本棚内の既存書籍からリネーム括弧補完候補（カテゴリ・出現冊数付き）を収集する
+pub fn collect_rename_suggestion_items(
+    books: &[MangaBookItem],
+    exclude_file_name: &str,
+) -> Vec<RenameSuggestionItem> {
+    let mut map: HashMap<(RenameBracketType, String), (String, KeywordCategory, usize)> =
+        HashMap::new();
+
+    for book in books {
+        if !exclude_file_name.is_empty() && book.file_name.eq_ignore_ascii_case(exclude_file_name)
+        {
+            continue;
+        }
+        let base = match book.file_name.rfind('.') {
+            Some(dot) if dot > 0 => &book.file_name[..dot],
+            _ => book.file_name.as_str(),
+        };
+        let normalized: String = base
+            .chars()
+            .map(|c| match c {
+                '［' | '【' => '[',
+                '］' | '】' => ']',
+                '（' => '(',
+                '）' => ')',
+                other => other,
+            })
+            .collect();
+
+        let chars: Vec<char> = normalized.chars().collect();
+        let mut i = 0usize;
+        let mut seen_non_ws = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            if c == '[' || c == '(' {
+                let close = if c == '[' { ']' } else { ')' };
+                let is_leading = !seen_non_ws;
+                let mut depth = 1usize;
+                let mut j = i + 1;
+                while j < chars.len() {
+                    if chars[j] == c {
+                        depth += 1;
+                    } else if chars[j] == close {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if j < chars.len() && depth == 0 {
+                    let raw_inner: String = chars[(i + 1)..j].iter().collect();
+                    let cleaned = raw_inner
+                        .replace(['\u{3000}', '\t'], " ")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !cleaned.is_empty() {
+                        let (btype, cat) = if c == '[' {
+                            let cat = if cleaned.contains('(') && cleaned.contains(')') {
+                                KeywordCategory::Circle
+                            } else {
+                                KeywordCategory::Author
+                            };
+                            (RenameBracketType::Square, cat)
+                        } else {
+                            let cat = if is_leading {
+                                KeywordCategory::Classification
+                            } else {
+                                KeywordCategory::Tag
+                            };
+                            (RenameBracketType::Round, cat)
+                        };
+                        let key = (btype, cleaned.to_lowercase());
+                        map.entry(key)
+                            .and_modify(|(_, existing_cat, cnt)| {
+                                *cnt += 1;
+                                if cat == KeywordCategory::Classification {
+                                    *existing_cat = KeywordCategory::Classification;
+                                }
+                            })
+                            .or_insert((cleaned, cat, 1));
+                    }
+                    seen_non_ws = true;
+                    i = j + 1;
+                    continue;
+                }
+            }
+            seen_non_ws = true;
+            i += 1;
+        }
+    }
+
+    let mut items: Vec<RenameSuggestionItem> = map
+        .into_iter()
+        .map(|((btype, _), (value, category, count))| {
+            let formatted = match btype {
+                RenameBracketType::Square => format!("[{}]", value),
+                RenameBracketType::Round => format!("({})", value),
+            };
+            RenameSuggestionItem {
+                value,
+                formatted,
+                bracket_type: btype,
+                category,
+                count,
+            }
+        })
+        .collect();
+
+    items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
+    items
+}
+
+/// 編集中括弧コンテキストに応じてサジェスト候補（`[...]` / `(...)`）を絞り込む
+pub fn filter_bracket_suggestions(
+    suggestions: &[RenameSuggestionItem],
+    ctx: &ActiveBracketContext,
+    limit: usize,
+) -> Vec<RenameSuggestionItem> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let query_norm = ctx
+        .query
+        .replace(['\u{3000}', '\t'], " ")
+        .trim()
+        .to_lowercase();
+
+    let mut prefix_matches = Vec::new();
+    let mut partial_matches = Vec::new();
+
+    for item in suggestions {
+        if item.bracket_type != ctx.bracket_type {
+            continue;
+        }
+        if query_norm.is_empty() {
+            prefix_matches.push(item.clone());
+        } else {
+            let lower = item.value.to_lowercase();
+            if lower.starts_with(&query_norm) {
+                prefix_matches.push(item.clone());
+            } else if lower.contains(&query_norm) {
+                partial_matches.push(item.clone());
+            }
+        }
+    }
+
+    prefix_matches.extend(partial_matches);
+    prefix_matches.truncate(limit);
+    prefix_matches
+}
+
+/// サジェストトークンを括弧コンテキストへ適用した `(更新後テキスト, 次カーソルバイト位置)` を返す
+pub fn apply_bracket_suggestion(
+    text: &str,
+    ctx: &ActiveBracketContext,
+    suggestion_token: &str,
+) -> (String, usize) {
+    if ctx.open_byte_index > ctx.replace_end_byte_index
+        || ctx.replace_end_byte_index > text.len()
+        || !text.is_char_boundary(ctx.open_byte_index)
+        || !text.is_char_boundary(ctx.replace_end_byte_index)
+    {
+        return (text.to_string(), text.len());
+    }
+    let before = &text[..ctx.open_byte_index];
+    let after = &text[ctx.replace_end_byte_index..];
+    let needs_space_after = !after.is_empty() && !after.starts_with(char::is_whitespace);
+    let inserted = if needs_space_after {
+        format!("{} ", suggestion_token)
+    } else {
+        suggestion_token.to_string()
+    };
+    let next_cursor = before.len() + inserted.len();
+    let next_text = format!("{}{}{}", before, inserted, after);
+    (next_text, next_cursor)
+}
+
+/// カスタムリネームモーダルの状態
+pub struct RenameModalState {
+    pub book_path: PathBuf,
+    pub original_base: String,
+    pub extension: String,
+    pub input: Entity<TextInput>,
+    pub suggestions: Vec<RenameSuggestionItem>,
+    pub existing_lower_names: HashSet<String>,
+    pub error_message: Option<String>,
+    pub suggestions_dismissed: bool,
+    pub selected_suggestion_idx: usize,
+}
+
+impl RenameModalState {
+    /// 現在のカーソル位置で表示すべきインライン括弧補完候補を返す
+    pub fn active_suggestions(
+        &self,
+        cx: &App,
+    ) -> Option<(ActiveBracketContext, Vec<RenameSuggestionItem>)> {
+        if self.suggestions_dismissed {
+            return None;
+        }
+        let ti = self.input.read(cx);
+        if ti.has_selection() {
+            return None;
+        }
+        let ctx = detect_active_bracket_context(ti.text(), ti.cursor_offset())?;
+        let list = filter_bracket_suggestions(&self.suggestions, &ctx, 8);
+        if list.is_empty() {
+            None
+        } else {
+            Some((ctx, list))
+        }
+    }
+}
+
+/// 外部 D&D 追加モーダルの状態
+#[derive(Clone)]
+pub struct DropImportModalState {
+    pub dropped_files: Vec<PathBuf>,
+    pub target_folder: Option<PathBuf>,
+    pub conflicts: Vec<String>,
+    pub overwrite: bool,
+}
+
+/// 重複チェック前サムネイル生成プログレスモーダルの状態
+#[derive(Clone)]
+pub struct DuplicatePreGenModalState {
+    pub total_books: usize,
+    pub pending_count: usize,
+    pub processed_count: usize,
+    pub failed_count: usize,
+    pub is_generating: bool,
+    pub is_cancelling: bool,
+}
+
+/// 右クリックコンテキストメニューの状態
+#[derive(Clone)]
+pub struct BookContextMenuState {
+    pub book: MangaBookItem,
+    pub position: Point<Pixels>,
+    pub keywords: Vec<CategorizedKeyword>,
+    pub submenu_open: bool,
+}
+
+pub enum RenameAction {
+    Confirm,
+    Cancel,
+    CleanFormat,
+    HoverSuggestion(usize),
+    ApplyBracketSuggestion(ActiveBracketContext, String),
+}
+
+pub enum DropImportAction {
+    ToggleOverwrite(bool),
+    MoveToFolder,
+    CopyToFolder,
+    OpenFirstDirectly,
+    Cancel,
+}
+
+pub enum DuplicatePreGenAction {
+    StartGeneration,
+    CancelGeneration,
+    Close,
+}
+
+pub enum ContextMenuAction {
+    OpenBook(PathBuf),
+    RenameBook(MangaBookItem),
+    RevealInExplorer(PathBuf),
+    DeleteBook(MangaBookItem),
+    SearchKeyword { keyword: String, append_and: bool },
+    HoverMainItem(bool),
+    Dismiss,
+}
+
+type ScrollbarHoverCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+type ScrollbarMouseDownCallback =
+    Rc<dyn Fn(&MouseDownEvent, f32, ScrollbarMetrics, &mut Window, &mut App)>;
+
+/// ダイアログ・メニュー内リストのオーバーレイスクロールバー描画情報
+pub struct PopupScrollbarArg {
+    pub handle: ScrollHandle,
+    pub metrics: Option<ScrollbarMetrics>,
+    pub track_origin_y: f32,
+    pub is_hovered: bool,
+    pub is_dragging: bool,
+    pub on_hover: ScrollbarHoverCallback,
+    pub on_mouse_down: ScrollbarMouseDownCallback,
+}
+
+fn attach_popup_scrollbar(
+    el: Div,
+    id: &'static str,
+    sb: &PopupScrollbarArg,
+    theme: ThemeTokens,
+) -> Div {
+    let origin_y = sb.track_origin_y;
+    let is_hovered = sb.is_hovered;
+    let is_dragging = sb.is_dragging;
+    let on_hover = sb.on_hover.clone();
+    let on_mouse_down = sb.on_mouse_down.clone();
+    el.when_some(sb.metrics, move |el, metrics| {
+        el.child(render_vertical_scrollbar(
+            id,
+            ScrollbarProps {
+                metrics,
+                track_pad_y: COMPACT_TRACK_PAD_Y_PX,
+                is_hovered,
+                is_dragging,
+                theme,
+            },
+            move |hovered, window, cx| on_hover(hovered, window, cx),
+            move |ev, window, cx| on_mouse_down(ev, origin_y, metrics, window, cx),
+        ))
+    })
+}
+
+pub fn render_rename_modal(
+    state: &RenameModalState,
+    is_context_menu_open: bool,
+    scrollbar: PopupScrollbarArg,
+    theme: ThemeTokens,
+    cx: &App,
+    on_action: impl Fn(RenameAction, &mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
+    let current_base = state.input.read(cx).text().to_string();
+
+    let cleaned_preview = format_clean_book_base_name(&current_base);
+    let can_clean = !cleaned_preview.is_empty() && cleaned_preview != current_base;
+
+    let live_err = if let Err(err) = validate_and_build_new_filename(&current_base, &state.extension) {
+        Some(err)
+    } else {
+        let candidate_full = format!("{}{}", current_base.trim(), state.extension).to_lowercase();
+        if state.existing_lower_names.contains(&candidate_full) {
+            Some("同名のファイルが既に存在します".to_string())
+        } else {
+            None
+        }
+    };
+    let effective_error = live_err.or_else(|| state.error_message.clone());
+    let can_submit = effective_error.is_none() && !current_base.trim().is_empty();
+
+    let active_sug = if is_context_menu_open {
+        None
+    } else {
+        state.active_suggestions(cx)
+    };
+    let selected_idx = state.selected_suggestion_idx;
+
+    let cb_clean = on_action.clone();
+    let cb_cancel = on_action.clone();
+    let cb_close = on_action.clone();
+    let cb_confirm = on_action.clone();
+
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        // 入力行（テキスト入力 + フローティング補完リスト + 拡張子）
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .child(state.input.clone())
+                        .when_some(active_sug, |el, (ctx, list)| {
+                            let clamped_sel = selected_idx.min(list.len().saturating_sub(1));
+                            el.child(
+                                deferred(
+                                    div()
+                                        .absolute()
+                                        .top(px(38.))
+                                        .left_0()
+                                        .right_0()
+                                        .p(px(4.))
+                                        .rounded(px(8.))
+                                        .bg(theme.surface_elevated)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .shadow_lg()
+                                        .occlude()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_scroll(|_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            attach_popup_scrollbar(
+                                                div().relative().w_full().child(
+                                                    div()
+                                                        .id("rename-suggestions-scroll")
+                                                        .track_scroll(&scrollbar.handle)
+                                                        .max_h(px(232.))
+                                                        .overflow_y_scroll()
+                                                        .when(scrollbar.metrics.is_some(), |el| {
+                                                            el.pr(px(14.))
+                                                        })
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.))
+                                                        .children(list.into_iter().enumerate().map(
+                                                    |(i, item)| {
+                                                        let cb_pick = on_action.clone();
+                                                        let cb_hover = on_action.clone();
+                                                        let ctx_clone = ctx.clone();
+                                                        let formatted_clone =
+                                                            item.formatted.clone();
+                                                        let is_sel = i == clamped_sel;
+                                                        let (cat_icon, cat_color) =
+                                                            match item.category {
+                                                                KeywordCategory::Classification => (
+                                                                    IconName::Folder,
+                                                                    Hsla::from(
+                                                                        theme.text_secondary,
+                                                                    ),
+                                                                ),
+                                                                KeywordCategory::Circle => (
+                                                                    IconName::Flag,
+                                                                    Hsla::from(theme.accent),
+                                                                ),
+                                                                KeywordCategory::Author => (
+                                                                    IconName::User,
+                                                                    Hsla::from(theme.accent),
+                                                                ),
+                                                                _ => (
+                                                                    IconName::Tag,
+                                                                    Hsla::from(
+                                                                        theme.text_secondary,
+                                                                    ),
+                                                                ),
+                                                            };
+
+                                                        div()
+                                                            .id(("rename-inline-sug", i))
+                                                            .px(px(8.))
+                                                            .py(px(6.))
+                                                            .rounded(px(5.))
+                                                            .when(is_sel, |s| {
+                                                                s.bg(theme.accent_subtle)
+                                                            })
+                                                            .hover(|s| s.bg(theme.surface_hover))
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(8.))
+                                                            .on_hover(move |&hovered, w, cx| {
+                                                                if hovered {
+                                                                    cb_hover(
+                                                                        RenameAction::HoverSuggestion(i),
+                                                                        w,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, w, cx| {
+                                                                    cx.stop_propagation();
+                                                                    cb_pick(
+                                                                        RenameAction::ApplyBracketSuggestion(
+                                                                            ctx_clone.clone(),
+                                                                            formatted_clone.clone(),
+                                                                        ),
+                                                                        w,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )
+                                                            .child(icon(
+                                                                cat_icon,
+                                                                px(13.),
+                                                                cat_color,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .truncate()
+                                                                    .text_xs()
+                                                                    .text_color(theme.text)
+                                                                    .child(item.formatted),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(theme.text_muted)
+                                                                    .child(format!(
+                                                                        "{}冊",
+                                                                        format_thousands(
+                                                                            item.count
+                                                                        )
+                                                                    )),
+                                                            )
+                                                    },
+                                                )),
+                                                ),
+                                                "rename-suggestions-scrollbar",
+                                                &scrollbar,
+                                                theme,
+                                            ),
+                                        ),
+                                )
+                                .with_priority(1),
+                            )
+                        }),
+                )
+                .when(!state.extension.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .px(px(9.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .bg(theme.bg_tertiary)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .child(state.extension.clone()),
+                    )
+                }),
+        )
+        // バリデーションエラー
+        .when_some(effective_error, |el, err| {
+            el.child(
+                div()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(6.))
+                    .bg(theme.danger_subtle)
+                    .border_1()
+                    .border_color(theme.danger)
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(icon(IconName::AlertTriangle, px(13.), theme.danger))
+                    .child(div().text_xs().text_color(theme.danger).child(err)),
+            )
+        })
+        // 下部アシストバー（Tauri 版 BookRenameModal.svelte 準拠）
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .pt(px(2.))
+                .child(ui_button(
+                    "rename-clean-btn",
+                    "表記を整形",
+                    Some(IconName::Check),
+                    ButtonVariant::Secondary,
+                    !can_clean,
+                    theme,
+                    move |_, w, cx| cb_clean(RenameAction::CleanFormat, w, cx),
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child("[ や ( の入力で本棚内の既存候補を補完"),
+                ),
+        )
+        .into_any_element();
+
+    let footer = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(ui_button(
+            "rename-cancel-btn",
+            "キャンセル",
+            None,
+            ButtonVariant::Secondary,
+            false,
+            theme,
+            move |_, w, cx| cb_cancel(RenameAction::Cancel, w, cx),
+        ))
+        .child(ui_button(
+            "rename-ok-btn",
+            "変更する",
+            None,
+            ButtonVariant::Primary,
+            !can_submit,
+            theme,
+            move |_, w, cx| cb_confirm(RenameAction::Confirm, w, cx),
+        ))
+        .into_any_element();
+
+    modal_shell(
+        ModalShellProps {
+            id: "rename-modal".into(),
+            width: px(520.),
+            title: "ファイル名の変更".into(),
+            title_icon: IconName::Edit,
+            spin_icon: false,
+            icon_color: Hsla::from(theme.accent),
+            close_enabled: true,
+            theme,
+        },
+        move |w, cx| cb_close(RenameAction::Cancel, w, cx),
+        body,
+        Some(footer),
+    )
+}
+
+pub fn render_drop_import_modal(
+    state: &DropImportModalState,
+    scrollbar: PopupScrollbarArg,
+    theme: ThemeTokens,
+    on_action: impl Fn(DropImportAction, &mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
+    let cb_move = on_action.clone();
+    let cb_copy = on_action.clone();
+    let cb_open = on_action.clone();
+    let cb_cancel = on_action.clone();
+    let cb_close = on_action.clone();
+    let cb_ov_true = on_action.clone();
+    let cb_ov_false = on_action;
+
+    let count = state.dropped_files.len();
+    let has_folder = state.target_folder.is_some();
+    let conflict_set: HashSet<String> = state.conflicts.iter().map(|s| s.to_lowercase()).collect();
+    let all_skipped = has_folder
+        && !state.conflicts.is_empty()
+        && !state.overwrite
+        && state.dropped_files.iter().all(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| conflict_set.contains(&n.to_lowercase()))
+        });
+
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.text_secondary)
+                .child(if has_folder {
+                    format!(
+                        "現在開いている本棚フォルダへ、ドロップされた {} 件の書籍ファイルを移動またはコピーしますか？",
+                        count
+                    )
+                } else {
+                    format!(
+                        "現在開いている本棚フォルダがありません。ドロップされた {} 件の最初のファイルを直接開きますか？",
+                        count
+                    )
+                }),
+        )
+        .child(
+            div()
+                .p(px(10.))
+                .rounded(px(8.))
+                .bg(theme.bg_tertiary)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .when_some(state.target_folder.clone(), |el, folder| {
+                    el.child(
+                        div()
+                            .pb(px(6.))
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_secondary)
+                                    .child("追加先:"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child(folder.display().to_string()),
+                            ),
+                    )
+                })
+                .child(
+                    attach_popup_scrollbar(
+                        div().relative().w_full().child(
+                            div()
+                                .id("drop-file-list")
+                                .track_scroll(&scrollbar.handle)
+                                .max_h(px(170.))
+                                .overflow_y_scroll()
+                                .when(scrollbar.metrics.is_some(), |el| el.pr(px(14.)))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .children(state.dropped_files.iter().map(|p| {
+                            let name = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| p.display().to_string());
+                            let is_conflict = conflict_set.contains(&name.to_lowercase());
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .px(px(6.))
+                                .py(px(4.))
+                                .rounded(px(4.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.))
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .child(icon(IconName::Book, px(13.), theme.text_secondary))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(theme.text)
+                                                .child(name),
+                                        ),
+                                )
+                                .when(is_conflict, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .bg(theme.danger_subtle)
+                                            .border_1()
+                                            .border_color(theme.danger)
+                                            .text_xs()
+                                            .text_color(theme.danger)
+                                            .child("同名ファイル存在"),
+                                    )
+                                })
+                        })),
+                        ),
+                        "drop-file-list-scrollbar",
+                        &scrollbar,
+                        theme,
+                    ),
+                ),
+        )
+        .when(has_folder && !state.conflicts.is_empty(), |el| {
+            el.child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(theme.danger_subtle)
+                    .border_1()
+                    .border_color(theme.danger)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon(IconName::AlertTriangle, px(14.), theme.warning_amber))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(format!(
+                                        "追加先フォルダに同名のファイルが {} 件あります",
+                                        state.conflicts.len()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(radio_choice(
+                                "drop-opt-overwrite",
+                                "既存ファイルを上書きする",
+                                state.overwrite,
+                                theme,
+                                move |w, cx| cb_ov_true(DropImportAction::ToggleOverwrite(true), w, cx),
+                            ))
+                            .child(radio_choice(
+                                "drop-opt-skip",
+                                "同名ファイルをスキップする",
+                                !state.overwrite,
+                                theme,
+                                move |w, cx| {
+                                    cb_ov_false(DropImportAction::ToggleOverwrite(false), w, cx)
+                                },
+                            )),
+                    ),
+            )
+        })
+        .into_any_element();
+
+    let footer = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .when(has_folder, |el| {
+            el.child(ui_button(
+                "drop-move-btn",
+                "移動する",
+                None,
+                ButtonVariant::Primary,
+                all_skipped,
+                theme,
+                move |_, w, cx| cb_move(DropImportAction::MoveToFolder, w, cx),
+            ))
+            .child(ui_button(
+                "drop-copy-btn",
+                "コピーする",
+                None,
+                ButtonVariant::Secondary,
+                all_skipped,
+                theme,
+                move |_, w, cx| cb_copy(DropImportAction::CopyToFolder, w, cx),
+            ))
+        })
+        .when(!has_folder, |el| {
+            el.child(ui_button(
+                "drop-open-btn",
+                "そのまま開く",
+                Some(IconName::BookOpen),
+                ButtonVariant::Primary,
+                false,
+                theme,
+                move |_, w, cx| cb_open(DropImportAction::OpenFirstDirectly, w, cx),
+            ))
+        })
+        .child(ui_button(
+            "drop-cancel-btn",
+            "キャンセル",
+            None,
+            ButtonVariant::Secondary,
+            false,
+            theme,
+            move |_, w, cx| cb_cancel(DropImportAction::Cancel, w, cx),
+        ))
+        .into_any_element();
+
+    modal_shell(
+        ModalShellProps {
+            id: "drop-import-modal".into(),
+            width: px(540.),
+            title: "本棚フォルダへの追加".into(),
+            title_icon: IconName::Folder,
+            spin_icon: false,
+            icon_color: Hsla::from(theme.accent),
+            close_enabled: true,
+            theme,
+        },
+        move |w, cx| cb_close(DropImportAction::Cancel, w, cx),
+        body,
+        Some(footer),
+    )
+}
+
+pub fn render_duplicate_pregen_modal(
+    state: &DuplicatePreGenModalState,
+    theme: ThemeTokens,
+    on_action: impl Fn(DuplicatePreGenAction, &mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
+    let cb_start = on_action.clone();
+    let cb_cancel_gen = on_action.clone();
+    let cb_close = on_action.clone();
+    let cb_cancel = on_action;
+
+    let pending = state.pending_count;
+    let clamped = state.processed_count.min(pending);
+    let percent = if pending == 0 {
+        0
+    } else if clamped >= pending {
+        100
+    } else {
+        ((clamped as f32 / pending as f32) * 100.0)
+            .floor()
+            .min(99.0) as usize
+    };
+
+    let body = if !state.is_generating {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_sm()
+                    .line_height(px(20.))
+                    .text_color(theme.text_secondary)
+                    .child("表紙の類似判定を含めた高精度な重複チェックを行うには、未生成書籍のサムネイルを事前作成します。"),
+            )
+            .child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .bg(theme.bg_tertiary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_secondary)
+                                    .child("未生成の書籍"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.text)
+                                    .child(format!(
+                                        "{} 冊 / 全 {} 冊",
+                                        format_thousands(pending),
+                                        format_thousands(state.total_books)
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(IconName::HardDrive, px(13.), theme.text_muted))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child("生成したサムネイルはキャッシュされるため、次回以降はすぐに重複モードを開けます。"),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        let ratio = if pending == 0 {
+            0.0
+        } else {
+            (clamped as f32 / pending as f32).clamp(0.0, 1.0)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text_secondary)
+                    .child(if state.is_cancelling {
+                        "処理を中断しています...（生成済みのキャッシュは保持されます）"
+                    } else {
+                        "フォルダ全体のサムネイルを生成しています。完了すると自動的に重複モードへ切り替わります。"
+                    }),
+            )
+            .child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .bg(theme.bg_tertiary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(format!(
+                                        "{} / {} 冊",
+                                        format_thousands(clamped),
+                                        format_thousands(pending)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.accent)
+                                    .child(format!("{}%", percent)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(8.))
+                            .rounded_full()
+                            .bg(theme.surface)
+                            .border_1()
+                            .border_color(theme.border)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(ratio))
+                                    .rounded_full()
+                                    .bg(theme.accent),
+                            ),
+                    )
+                    .when(state.failed_count > 0, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.warning_amber)
+                                .child(format!(
+                                    "生成スキップ・読込不可: {} 件",
+                                    format_thousands(state.failed_count)
+                                )),
+                        )
+                    }),
+            )
+            .into_any_element()
+    };
+
+    let footer = if !state.is_generating {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(ui_button(
+                "pregen-cancel",
+                "キャンセル",
+                None,
+                ButtonVariant::Secondary,
+                false,
+                theme,
+                move |_, w, cx| cb_cancel(DuplicatePreGenAction::Close, w, cx),
+            ))
+            .child(ui_button(
+                "pregen-start",
+                "生成して重複チェック",
+                None,
+                ButtonVariant::Primary,
+                false,
+                theme,
+                move |_, w, cx| cb_start(DuplicatePreGenAction::StartGeneration, w, cx),
+            ))
+            .into_any_element()
+    } else {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(ui_button(
+                "pregen-abort",
+                if state.is_cancelling {
+                    "中断中..."
+                } else {
+                    "中断"
+                },
+                None,
+                ButtonVariant::Secondary,
+                state.is_cancelling,
+                theme,
+                move |_, w, cx| cb_cancel_gen(DuplicatePreGenAction::CancelGeneration, w, cx),
+            ))
+            .into_any_element()
+    };
+
+    modal_shell(
+        ModalShellProps {
+            id: "duplicate-pregen-modal".into(),
+            width: px(480.),
+            title: if state.is_generating {
+                "サムネイルを生成中"
+            } else {
+                "重複チェック前のサムネイル生成"
+            }
+            .into(),
+            title_icon: if state.is_generating {
+                IconName::RefreshCw
+            } else {
+                IconName::Copy
+            },
+            spin_icon: state.is_generating,
+            icon_color: Hsla::from(theme.accent),
+            close_enabled: !state.is_generating,
+            theme,
+        },
+        move |w, cx| cb_close(DuplicatePreGenAction::Close, w, cx),
+        body,
+        Some(footer),
+    )
+}
+
+pub fn render_context_menu(
+    state: &BookContextMenuState,
+    viewport: Size<Pixels>,
+    submenu_scrollbar: PopupScrollbarArg,
+    theme: ThemeTokens,
+    on_action: impl Fn(ContextMenuAction, &mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
+    let menu_w = px(230.);
+    let est_h = px(180.);
+    let x = state
+        .position
+        .x
+        .min((viewport.width - menu_w - px(12.)).max(px(8.)))
+        .max(px(8.));
+    let y = state
+        .position
+        .y
+        .min((viewport.height - est_h - px(12.)).max(px(8.)))
+        .max(px(8.));
+
+    let submenu_w = px(268.);
+    let flip_left = f32::from(x + menu_w + submenu_w) > f32::from(viewport.width) - 12.0;
+    let submenu_x = if flip_left {
+        (x - submenu_w + px(4.)).max(px(8.))
+    } else {
+        x + menu_w - px(4.)
+    };
+    let submenu_est_h = px(((state.keywords.len().min(10) as f32) * 30.0 + 44.0).min(360.0));
+    let flip_up = f32::from(y + px(40.) + submenu_est_h) > f32::from(viewport.height) - 12.0;
+    let submenu_y = if flip_up {
+        (viewport.height - submenu_est_h - px(12.)).max(px(8.))
+    } else {
+        y + px(34.)
+    };
+
+    let cb_bg_l = on_action.clone();
+    let cb_bg_r = on_action.clone();
+    let cb_bg_m = on_action.clone();
+    let cb_bg_s = on_action.clone();
+    let cb_open = on_action.clone();
+    let cb_rename = on_action.clone();
+    let cb_reveal = on_action.clone();
+    let cb_delete = on_action.clone();
+    let cb_hover_close = on_action.clone();
+    let cb_hover_open = on_action.clone();
+
+    let path_open = state.book.path.clone();
+    let book_rename = state.book.clone();
+    let path_reveal = state.book.path.clone();
+    let book_delete = state.book.clone();
+    let has_keywords = !state.keywords.is_empty();
+
+    div()
+        .id("ctx-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cb_bg_l(ContextMenuAction::Dismiss, w, cx);
+        })
+        .on_mouse_down(MouseButton::Right, move |_, w, cx| {
+            cb_bg_r(ContextMenuAction::Dismiss, w, cx);
+        })
+        .on_mouse_down(MouseButton::Middle, move |_, w, cx| {
+            cb_bg_m(ContextMenuAction::Dismiss, w, cx);
+        })
+        .on_scroll(move |_, w, cx| {
+            cb_bg_s(ContextMenuAction::Dismiss, w, cx);
+        })
+        .child(
+            div()
+                .absolute()
+                .left(x)
+                .top(y)
+                .w(menu_w)
+                .p(px(5.))
+                .rounded(px(8.))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(ctx_menu_row(
+                    CtxMenuRowProps {
+                        id: "ctx-open".into(),
+                        ic: IconName::BookOpen,
+                        label: "開く",
+                        shortcut: None,
+                        is_danger: false,
+                        disabled: false,
+                        theme,
+                    },
+                    Some({
+                        let cb = cb_hover_close.clone();
+                        Box::new(move |hovered, w, cx| {
+                            if hovered {
+                                cb(ContextMenuAction::HoverMainItem(false), w, cx);
+                            }
+                        })
+                    }),
+                    move |w, cx| {
+                        cb_open(ContextMenuAction::OpenBook(path_open.clone()), w, cx);
+                    },
+                ))
+                .child(
+                    div()
+                        .id("ctx-filter-sub")
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .when(!has_keywords, |el| el.opacity(0.45))
+                        .when(has_keywords, |el| {
+                            el.cursor_pointer()
+                                .when(state.submenu_open, |s| s.bg(theme.surface_hover))
+                                .hover(|s| s.bg(theme.surface_hover))
+                                .on_hover(move |&hovered, w, cx| {
+                                    if hovered {
+                                        cb_hover_open(ContextMenuAction::HoverMainItem(true), w, cx);
+                                    }
+                                })
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(icon(IconName::Search, px(14.), theme.text_secondary))
+                                .child(div().text_xs().text_color(theme.text).child("絞り込み")),
+                        )
+                        .child(icon(IconName::ChevronRight, px(12.), theme.text_muted)),
+                )
+                .child(ctx_menu_row(
+                    CtxMenuRowProps {
+                        id: "ctx-rename".into(),
+                        ic: IconName::Edit,
+                        label: "名前変更",
+                        shortcut: Some("F2"),
+                        is_danger: false,
+                        disabled: false,
+                        theme,
+                    },
+                    Some({
+                        let cb = cb_hover_close.clone();
+                        Box::new(move |hovered, w, cx| {
+                            if hovered {
+                                cb(ContextMenuAction::HoverMainItem(false), w, cx);
+                            }
+                        })
+                    }),
+                    move |w, cx| {
+                        cb_rename(ContextMenuAction::RenameBook(book_rename.clone()), w, cx);
+                    },
+                ))
+                .child(ctx_menu_row(
+                    CtxMenuRowProps {
+                        id: "ctx-reveal".into(),
+                        ic: IconName::FolderOpen,
+                        label: "エクスプローラーで表示",
+                        shortcut: Some("Ctrl+E"),
+                        is_danger: false,
+                        disabled: false,
+                        theme,
+                    },
+                    Some({
+                        let cb = cb_hover_close.clone();
+                        Box::new(move |hovered, w, cx| {
+                            if hovered {
+                                cb(ContextMenuAction::HoverMainItem(false), w, cx);
+                            }
+                        })
+                    }),
+                    move |w, cx| {
+                        cb_reveal(ContextMenuAction::RevealInExplorer(path_reveal.clone()), w, cx);
+                    },
+                ))
+                .child(div().h(px(1.)).my(px(2.)).bg(theme.border_subtle))
+                .child(ctx_menu_row(
+                    CtxMenuRowProps {
+                        id: "ctx-delete".into(),
+                        ic: IconName::Trash,
+                        label: "削除",
+                        shortcut: Some("Del"),
+                        is_danger: true,
+                        disabled: false,
+                        theme,
+                    },
+                    Some({
+                        let cb = cb_hover_close;
+                        Box::new(move |hovered, w, cx| {
+                            if hovered {
+                                cb(ContextMenuAction::HoverMainItem(false), w, cx);
+                            }
+                        })
+                    }),
+                    move |w, cx| {
+                        cb_delete(ContextMenuAction::DeleteBook(book_delete.clone()), w, cx);
+                    },
+                )),
+        )
+        .when(state.submenu_open && has_keywords, |el| {
+            let kw_rows = state.keywords.iter().take(16).enumerate().map(|(idx, kw)| {
+                let cb = on_action.clone();
+                let kw_text = kw.text.clone();
+                let (cat_icon, cat_color) = match kw.category {
+                    KeywordCategory::Classification => (IconName::Folder, Hsla::from(theme.text_secondary)),
+                    KeywordCategory::Circle => (IconName::Flag, Hsla::from(theme.accent)),
+                    KeywordCategory::Author => (IconName::User, Hsla::from(theme.accent)),
+                    KeywordCategory::Title => (IconName::BookOpen, Hsla::from(theme.warning_amber)),
+                    KeywordCategory::Tag => (IconName::Tag, Hsla::from(theme.text_secondary)),
+                };
+                div()
+                    .id(("ctx-kw", idx))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(5.))
+                    .hover(|s| s.bg(theme.surface_hover))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                        cx.stop_propagation();
+                        let append_and = ev.modifiers.control || ev.modifiers.platform;
+                        cb(
+                            ContextMenuAction::SearchKeyword {
+                                keyword: kw_text.clone(),
+                                append_and,
+                            },
+                            w,
+                            cx,
+                        );
+                    })
+                    .child(icon(cat_icon, px(13.), cat_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.text)
+                            .child(format_keyword_label(&kw.text)),
+                    )
+            });
+
+            el.child(
+                div()
+                    .id("ctx-submenu-panel")
+                    .absolute()
+                    .left(submenu_x)
+                    .top(submenu_y)
+                    .w(submenu_w)
+                    .max_h(px(360.))
+                    .p(px(5.))
+                    .rounded(px(8.))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        attach_popup_scrollbar(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .id("ctx-submenu-scroll")
+                                        .track_scroll(&submenu_scrollbar.handle)
+                                        .size_full()
+                                        .overflow_y_scroll()
+                                        .when(submenu_scrollbar.metrics.is_some(), |el| {
+                                            el.pr(px(14.))
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.))
+                                        .children(kw_rows),
+                                ),
+                            "ctx-submenu-scrollbar",
+                            &submenu_scrollbar,
+                            theme,
+                        ),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+type HoverCallback = Box<dyn Fn(bool, &mut Window, &mut App) + 'static>;
+
+struct CtxMenuRowProps {
+    id: ElementId,
+    ic: IconName,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    is_danger: bool,
+    disabled: bool,
+    theme: ThemeTokens,
+}
+
+fn ctx_menu_row(
+    props: CtxMenuRowProps,
+    on_hover: Option<HoverCallback>,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let CtxMenuRowProps {
+        id,
+        ic,
+        label,
+        shortcut,
+        is_danger,
+        disabled,
+        theme,
+    } = props;
+    let fg = if is_danger {
+        theme.danger
+    } else {
+        theme.text
+    };
+    let ic_col = if is_danger {
+        theme.danger
+    } else {
+        theme.text_secondary
+    };
+
+    div()
+        .id(id)
+        .px(px(10.))
+        .py(px(7.))
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .when(disabled, |el| el.opacity(0.45))
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(theme.surface_hover))
+                .when_some(on_hover, |el, h_cb| {
+                    el.on_hover(move |&hovered, w, cx| h_cb(hovered, w, cx))
+                })
+                .on_click(move |_, w, cx| on_click(w, cx))
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(icon(ic, px(14.), ic_col))
+                .child(div().text_xs().text_color(fg).child(label)),
+        )
+        .when_some(shortcut, |el, sc| {
+            el.child(div().text_xs().text_color(theme.text_muted).child(sc))
+        })
+        .into_any_element()
+}
+
+fn radio_choice(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    selected: bool,
+    theme: ThemeTokens,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .cursor_pointer()
+        .on_click(move |_, w, cx| on_click(w, cx))
+        .child(
+            div()
+                .w(px(14.))
+                .h(px(14.))
+                .rounded_full()
+                .border_2()
+                .border_color(if selected {
+                    theme.accent
+                } else {
+                    theme.border_hover
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |el| {
+                    el.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(theme.accent))
+                }),
+        )
+        .child(div().text_xs().text_color(theme.text).child(label))
+        .into_any_element()
+}
+
+fn format_keyword_label(kw: &str) -> String {
+    let char_count = kw.chars().count();
+    if char_count > 30 {
+        let truncated: String = kw.chars().take(30).collect();
+        format!("{}…", truncated)
+    } else {
+        kw.to_string()
+    }
+}
+
+/// リネーム入力のバリデーションと整形を共通化
+pub fn validate_and_build_new_filename(base_name: &str, ext: &str) -> Result<String, String> {
+    let trimmed = base_name.trim();
+    if trimmed.is_empty() {
+        return Err("ファイル名を入力してください。".to_string());
+    }
+    let full = format!("{}{}", trimmed, ext);
+    validate_file_name(&full)?;
+    Ok(full)
+}
+
+pub fn clean_rename_base(base_name: &str) -> String {
+    format_clean_book_base_name(base_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        apply_bracket_suggestion, collect_rename_suggestion_items, detect_active_bracket_context,
+        filter_bracket_suggestions, format_smart_path, RenameBracketType, RenameSuggestionItem,
+    };
+    use manga_core::{KeywordCategory, MangaBookItem, ParsedBookName};
+    use std::path::PathBuf;
+
+    #[test]
+    fn smart_path_keeps_short_and_truncates_middle_for_long_paths() {
+        assert_eq!(format_smart_path(r"D:\Manga", 48), r"D:\Manga");
+        let long = r"E:\Archive\Doujin\2025\Winter\FavoriteCircle\Shelf";
+        let shortened = format_smart_path(long, 32);
+        assert!(shortened.starts_with(r"E:\...\"));
+        assert!(shortened.ends_with("Shelf"));
+        assert!(shortened.len() <= 35);
+    }
+
+    #[test]
+    fn bracket_context_detects_filters_and_applies_suggestion() {
+        let text = "(同人誌) [サーク テスト作品";
+        let cursor_byte = "(同人誌) [サーク".len();
+        let ctx = detect_active_bracket_context(text, cursor_byte).unwrap();
+        assert_eq!(ctx.bracket_type, RenameBracketType::Square);
+        assert_eq!(ctx.query, "サーク");
+
+        let pool = vec![
+            RenameSuggestionItem {
+                value: "サークルA".to_string(),
+                formatted: "[サークルA]".to_string(),
+                bracket_type: RenameBracketType::Square,
+                category: KeywordCategory::Author,
+                count: 5,
+            },
+            RenameSuggestionItem {
+                value: "別名サークル".to_string(),
+                formatted: "[別名サークル]".to_string(),
+                bracket_type: RenameBracketType::Square,
+                category: KeywordCategory::Author,
+                count: 2,
+            },
+            RenameSuggestionItem {
+                value: "同人誌".to_string(),
+                formatted: "(同人誌)".to_string(),
+                bracket_type: RenameBracketType::Round,
+                category: KeywordCategory::Classification,
+                count: 10,
+            },
+        ];
+        let filtered = filter_bracket_suggestions(&pool, &ctx, 8);
+        let labels: Vec<&str> = filtered.iter().map(|i| i.formatted.as_str()).collect();
+        assert_eq!(labels, vec!["[サークルA]", "[別名サークル]"]);
+
+        let (updated, next_cur) = apply_bracket_suggestion(text, &ctx, "[サークルA]");
+        assert_eq!(updated, "(同人誌) [サークルA] テスト作品");
+        assert_eq!(next_cur, "(同人誌) [サークルA]".len());
+    }
+
+    #[test]
+    fn collects_sumitsuki_brackets_as_square_suggestions() {
+        let books = vec![
+            MangaBookItem {
+                path: PathBuf::from(r"C:\Manga\【サークル名】作品1.zip"),
+                file_name: "【サークル名】作品1.zip".to_string(),
+                metadata: ParsedBookName {
+                    title: "作品1".to_string(),
+                    keywords: Vec::new(),
+                },
+                file_size: 100,
+                modified_time: 0,
+                page_count: None,
+                media_type: 0,
+                thumbnail_path: None,
+                cover_dhash: None,
+            },
+            MangaBookItem {
+                path: PathBuf::from(r"C:\Manga\現在選択.zip"),
+                file_name: "現在選択.zip".to_string(),
+                metadata: ParsedBookName {
+                    title: "現在選択".to_string(),
+                    keywords: Vec::new(),
+                },
+                file_size: 100,
+                modified_time: 0,
+                page_count: None,
+                media_type: 0,
+                thumbnail_path: None,
+                cover_dhash: None,
+            },
+        ];
+        let items = collect_rename_suggestion_items(&books, "現在選択.zip");
+        assert!(items.iter().any(|i| i.formatted == "[サークル名]"));
+    }
+}
