@@ -67,10 +67,10 @@ pub fn extract_single_video_range(
                 file.seek(SeekFrom::Start(start))?;
                 let mut buffer = Vec::with_capacity(len as usize);
                 std::io::Read::take(file, len).read_to_end(&mut buffer)?;
-                let actual_end = start + buffer.len() as u64 - 1;
                 if buffer.is_empty() {
                     return Ok(MediaRangeResult::unsatisfiable(actual_size));
                 }
+                let actual_end = start + buffer.len() as u64 - 1;
                 Ok(MediaRangeResult::partial(buffer, actual_size, start, actual_end))
             }
             None => Ok(MediaRangeResult::unsatisfiable(actual_size)),
@@ -80,7 +80,10 @@ pub fn extract_single_video_range(
                 let len = actual_size.min(MAX_SINGLE_VIDEO_RANGE_CHUNK);
                 let mut buffer = Vec::with_capacity(len as usize);
                 std::io::Read::take(file, len).read_to_end(&mut buffer)?;
-                let actual_end = buffer.len().saturating_sub(1) as u64;
+                if buffer.is_empty() {
+                    return Ok(MediaRangeResult::unsatisfiable(actual_size));
+                }
+                let actual_end = buffer.len() as u64 - 1;
                 return Ok(MediaRangeResult::partial(buffer, actual_size, 0, actual_end));
             }
             let mut buffer = Vec::with_capacity(actual_size as usize);

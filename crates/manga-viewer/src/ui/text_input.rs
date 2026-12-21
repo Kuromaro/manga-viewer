@@ -376,7 +376,7 @@ impl TextInput {
         let shift = mods.shift;
         let key = event.keystroke.key.as_str();
 
-        if ctrl {
+        if ctrl && !mods.alt {
             match key {
                 "a" => {
                     self.select_all(cx);
@@ -561,6 +561,7 @@ impl TextInput {
             return;
         }
         let idx = self.index_for_mouse_x(event.position.x);
+        self.marked_range = None;
         self.is_selecting = true;
         self.selection_anchor = idx;
         self.selected_range = idx..idx;
@@ -574,6 +575,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.marked_range = None;
         self.is_selecting = false;
         cx.stop_propagation();
         window.focus(&self.focus_handle, cx);
@@ -654,8 +656,9 @@ impl EntityInputHandler for TextInput {
         self.marked_range.as_ref().map(|r| self.range_to_utf16(r))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        cx.notify();
     }
 
     fn replace_text_in_range(
@@ -794,6 +797,7 @@ impl Render for TextInput {
         let placeholder = self.placeholder.clone();
         let selected_range = self.selected_range.clone();
         let selected_layout = selected_range.clone();
+        let selection_anchor_layout = self.selection_anchor;
         let marked_range = self.marked_range.clone();
         let marked_layout = marked_range.clone();
         let prev_scroll_x = self.scroll_offset_x;
@@ -857,10 +861,17 @@ impl Render for TextInput {
 
                             let visible_w = f32::from(bounds.size.width).max(1.0);
                             let total_w = f32::from(shaped.width);
+                            let active_caret = if selected_layout.start < selection_anchor_layout
+                                && selected_layout.end == selection_anchor_layout
+                            {
+                                selected_layout.start
+                            } else {
+                                selected_layout.end
+                            };
                             let cursor_idx = marked_layout
                                 .as_ref()
                                 .map(|m| m.end)
-                                .unwrap_or(selected_layout.end);
+                                .unwrap_or(active_caret);
                             let cursor_x = if content_layout.is_empty() {
                                 0.0
                             } else {

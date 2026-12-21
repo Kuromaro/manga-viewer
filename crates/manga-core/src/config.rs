@@ -221,10 +221,19 @@ pub struct AppConfig {
 /// assert_eq!(normalize_folder_path(Path::new(r"C:\Manga\Shelf\")), "c:/manga/shelf");
 /// ```
 pub fn normalize_folder_path(p: &Path) -> String {
-    p.to_string_lossy()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_lowercase()
+    let s = p.to_string_lossy().replace('\\', "/").to_lowercase();
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() && s.starts_with('/') {
+        "/".to_string()
+    } else if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && s.len() > 2
+    {
+        format!("{trimmed}/")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 impl AppConfig {

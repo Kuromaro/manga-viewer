@@ -413,9 +413,10 @@ fn has_volume_token_mismatch(vol_a: &[String], vol_b: &[String]) -> bool {
     }
     if vol_a.len() != vol_b.len() {
         let non_empty = if !vol_a.is_empty() { vol_a } else { vol_b };
-        return non_empty
-            .iter()
-            .any(|t| DISTINCT_PART_TOKENS.contains(&t.as_str()));
+        return non_empty.iter().any(|t| {
+            DISTINCT_PART_TOKENS.contains(&t.as_str())
+                || (t != "1" && !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))
+        });
     }
     false
 }

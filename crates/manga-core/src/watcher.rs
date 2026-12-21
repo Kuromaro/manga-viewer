@@ -53,10 +53,19 @@ impl ShelfWatcher {
                         let path = event.path;
                         // サポート対象の書籍アーカイブファイル（.zip, .cbz, .epub）を監視対象とする
                         if SupportedFormat::is_supported_path(&path) {
-                            if path.is_file() {
-                                shelf_events.push(ShelfChangeEvent::Upserted(path));
-                            } else if !path.exists() {
-                                shelf_events.push(ShelfChangeEvent::Removed(path));
+                            match path.symlink_metadata() {
+                                Ok(meta) if meta.file_type().is_file() => {
+                                    shelf_events.push(ShelfChangeEvent::Upserted(path));
+                                }
+                                Ok(meta) if meta.file_type().is_symlink() => {
+                                    if path.is_file() {
+                                        shelf_events.push(ShelfChangeEvent::Upserted(path));
+                                    }
+                                }
+                                Err(_) => {
+                                    shelf_events.push(ShelfChangeEvent::Removed(path));
+                                }
+                                _ => {}
                             }
                         }
                     }

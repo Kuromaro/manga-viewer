@@ -435,6 +435,7 @@ pub struct RenameModalState {
     pub existing_lower_names: HashSet<String>,
     pub error_message: Option<String>,
     pub suggestions_dismissed: bool,
+    pub suppress_next_changed: bool,
     pub selected_suggestion_idx: usize,
     pub focused: RenameFocus,
 }

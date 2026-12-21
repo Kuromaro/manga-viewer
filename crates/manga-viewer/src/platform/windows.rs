@@ -19,7 +19,7 @@ use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_R
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EnumWindows, GetPropW, GetSystemMetrics, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, RemovePropW, SendMessageTimeoutW, SetCursor,
+    GetWindowThreadProcessId, IsIconic, IsWindow, RemovePropW, SendMessageTimeoutW, SetCursor,
     SetForegroundWindow, SetPropW, SetWindowLongPtrW, ShowWindow, GWLP_WNDPROC,
     SMTO_ABORTIFHUNG, SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_RESTORE, WM_COPYDATA, WM_NCDESTROY, WNDPROC,
@@ -227,8 +227,32 @@ pub fn install_second_instance_listener(tx: flume::Sender<PathBuf>) -> bool {
 }
 
 pub fn is_own_window_minimized() -> bool {
-    let Some(hwnd) = find_own_main_window() else {
-        return false;
+    static CACHED_OWN_HWND: std::sync::atomic::AtomicIsize =
+        std::sync::atomic::AtomicIsize::new(0);
+    let cached = CACHED_OWN_HWND.load(Ordering::Relaxed);
+    let hwnd = if cached != 0 {
+        let candidate = HWND(cached as *mut _);
+        // SAFETY: キャッシュ済み HWND がまだ有効なウィンドウかを IsWindow で確認する。
+        if unsafe { IsWindow(Some(candidate)).as_bool() } {
+            candidate
+        } else {
+            CACHED_OWN_HWND.store(0, Ordering::Relaxed);
+            match find_own_main_window() {
+                Some(h) => {
+                    CACHED_OWN_HWND.store(h.0 as isize, Ordering::Relaxed);
+                    h
+                }
+                None => return false,
+            }
+        }
+    } else {
+        match find_own_main_window() {
+            Some(h) => {
+                CACHED_OWN_HWND.store(h.0 as isize, Ordering::Relaxed);
+                h
+            }
+            None => return false,
+        }
     };
     // SAFETY: 自プロセス所有の有効 HWND に対して最小化状態を参照する。
     unsafe { IsIconic(hwnd).as_bool() }
@@ -303,6 +327,25 @@ pub fn primary_display_scale_factor() -> f32 {
             (dpi as f32 / 96.0).clamp(0.5, 4.0)
         }
     }
+}
+
+/// 指定した物理座標が属するモニタの DPI スケール倍率（例: 100%=1.0, 150%=1.5）を取得する
+pub fn display_scale_factor_for_point(x: i32, y: i32) -> f32 {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    // SAFETY: 物理座標から最寄りモニタハンドルを取得し、有効モニタの DPI を照会する。
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x > 0
+        {
+            return (dpi_x as f32 / 96.0).clamp(0.5, 4.0);
+        }
+    }
+    primary_display_scale_factor()
 }
 
 /// 物理ピクセルの `WindowState` を GPUI 論理ピクセルへ変換する
@@ -540,13 +583,13 @@ pub fn find_missing_recent_folders(paths: &[PathBuf]) -> Vec<PathBuf> {
     missing
 }
 
-/// 検出された欠落フォルダを履歴から除外し、紐づくキャッシュ DB を削除して設定を保存する
-pub fn apply_missing_recent_folders_cleanup(
+/// 検出された欠落フォルダを履歴から除外し、削除すべきキャッシュ DB パス一覧を返す（ディスク I/O なし）
+pub fn apply_missing_recent_folders_cleanup_memory(
     config_manager: &mut ConfigManager,
     missing: &[PathBuf],
-) -> bool {
+) -> Option<Vec<PathBuf>> {
     if missing.is_empty() {
-        return false;
+        return None;
     }
     let cache_dir = config_manager.effective_cache_dir();
     let missing_keys: Vec<String> = missing.iter().map(|p| normalize_folder_path(p)).collect();
@@ -557,14 +600,8 @@ pub fn apply_missing_recent_folders_cleanup(
         let key = normalize_folder_path(&entry.path);
         !missing_keys.contains(&key)
     });
-    let changed = cfg.recent_folders.len() != before;
-    if !changed {
-        return false;
-    }
-
-    for path in missing {
-        let db_path = LibraryManager::get_folder_cache_file(&cache_dir, path);
-        manga_core::store::remove_redb_file(&db_path);
+    if cfg.recent_folders.len() == before {
+        return None;
     }
 
     if let Some(ref last) = cfg.last_opened_folder {
@@ -572,6 +609,27 @@ pub fn apply_missing_recent_folders_cleanup(
         if missing_keys.contains(&last_key) {
             cfg.last_opened_folder = cfg.recent_folders.first().map(|e| e.path.clone());
         }
+    }
+
+    let db_paths = missing
+        .iter()
+        .map(|path| LibraryManager::get_folder_cache_file(&cache_dir, path))
+        .collect();
+    Some(db_paths)
+}
+
+/// 検出された欠落フォルダを履歴から除外し、紐づくキャッシュ DB を削除して設定を保存する
+#[cfg(test)]
+pub fn apply_missing_recent_folders_cleanup(
+    config_manager: &mut ConfigManager,
+    missing: &[PathBuf],
+) -> bool {
+    let Some(db_paths) = apply_missing_recent_folders_cleanup_memory(config_manager, missing)
+    else {
+        return false;
+    };
+    for db_path in db_paths {
+        manga_core::store::remove_redb_file(&db_path);
     }
     let _ = config_manager.save();
     true

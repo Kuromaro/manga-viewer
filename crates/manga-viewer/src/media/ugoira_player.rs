@@ -122,17 +122,25 @@ impl UgoiraLoader {
                 }
                 seen.len() as u64
             };
-            let est_bytes = (first_sz.width.0.max(1) as u64)
-                .saturating_mul(first_sz.height.0.max(1) as u64)
+            let first_w = first_sz.width.0.max(1) as u64;
+            let first_h = first_sz.height.0.max(1) as u64;
+            let est_bytes = first_w
+                .saturating_mul(first_h)
                 .saturating_mul(4)
                 .saturating_mul(unique_pages.max(1));
             let effective_box = if est_bytes > MAX_UGOIRA_TOTAL_BYTES {
+                let scale = (MAX_UGOIRA_TOTAL_BYTES as f64 / est_bytes as f64).sqrt();
+                let budget_w = ((first_w as f64) * scale)
+                    .floor()
+                    .max(1.0)
+                    .min(UGOIRA_DOWNSCALE_SIDE as f64) as u32;
+                let budget_h = ((first_h as f64) * scale)
+                    .floor()
+                    .max(1.0)
+                    .min(UGOIRA_DOWNSCALE_SIDE as f64) as u32;
                 Some(match target_box {
-                    Some((tw, th)) => (
-                        tw.min(UGOIRA_DOWNSCALE_SIDE),
-                        th.min(UGOIRA_DOWNSCALE_SIDE),
-                    ),
-                    None => (UGOIRA_DOWNSCALE_SIDE, UGOIRA_DOWNSCALE_SIDE),
+                    Some((tw, th)) => (tw.min(budget_w), th.min(budget_h)),
+                    None => (budget_w, budget_h),
                 })
             } else {
                 target_box

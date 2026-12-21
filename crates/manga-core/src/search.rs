@@ -159,8 +159,16 @@ fn parse_brackets_recursive(text: &str, depth: usize) -> (Vec<String>, String) {
     (final_contents, outside)
 }
 
-/// 文字列が `/pattern/flags` 形式の正規表現リテラルなら `(pattern, case_insensitive)` を返す
-fn parse_regex_literal(raw: &str) -> Option<(&str, bool)> {
+#[derive(Clone, Copy, Default)]
+struct RegexFlags {
+    case_insensitive: bool,
+    multi_line: bool,
+    dot_matches_new_line: bool,
+    unicode: bool,
+}
+
+/// 文字列が `/pattern/flags` 形式の正規表現リテラルなら `(pattern, RegexFlags)` を返す
+fn parse_regex_literal(raw: &str) -> Option<(&str, RegexFlags)> {
     if !raw.starts_with('/') {
         return None;
     }
@@ -170,11 +178,22 @@ fn parse_regex_literal(raw: &str) -> Option<(&str, bool)> {
         return None;
     }
     let pattern = &rest[..last_slash];
-    let flags = &rest[last_slash + 1..];
-    if !flags.chars().all(|c| c.is_ascii_lowercase()) {
+    let flags_str = &rest[last_slash + 1..];
+    if !flags_str
+        .chars()
+        .all(|c| matches!(c, 'i' | 'm' | 's' | 'u' | 'g'))
+    {
         return None;
     }
-    Some((pattern, flags.contains('i')))
+    Some((
+        pattern,
+        RegexFlags {
+            case_insensitive: flags_str.contains('i'),
+            multi_line: flags_str.contains('m'),
+            dot_matches_new_line: flags_str.contains('s'),
+            unicode: true, // Rust regex はデフォルト Unicode 有効
+        },
+    ))
 }
 
 /// 単語を NG キーワード一覧でサニタイズ（正規表現マッチ部分を除去）し、完全除外なら `None` を返す
@@ -192,7 +211,7 @@ pub fn sanitize_or_exclude_word(word: &str, ng_keywords: &[String]) -> Option<St
         if trimmed_ng.is_empty() {
             continue;
         }
-        if let Some((pattern, case_insensitive)) = parse_regex_literal(trimmed_ng) {
+        if let Some((pattern, flags)) = parse_regex_literal(trimmed_ng) {
             if validate_safe_regex_pattern(pattern).is_err() {
                 if current.eq_ignore_ascii_case(pattern) || current.eq_ignore_ascii_case(trimmed_ng) {
                     return None;
@@ -200,7 +219,10 @@ pub fn sanitize_or_exclude_word(word: &str, ng_keywords: &[String]) -> Option<St
                 continue;
             }
             if let Ok(re) = RegexBuilder::new(pattern)
-                .case_insensitive(case_insensitive)
+                .case_insensitive(flags.case_insensitive)
+                .multi_line(flags.multi_line)
+                .dot_matches_new_line(flags.dot_matches_new_line)
+                .unicode(flags.unicode)
                 .size_limit(256 * 1024)
                 .dfa_size_limit(256 * 1024)
                 .build()

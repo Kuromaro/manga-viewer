@@ -102,8 +102,17 @@ impl ShelfView {
             return;
         }
 
+        let prev_selected_path = self
+            .selected_index
+            .and_then(|sel| self.filtered_indices.get(sel).copied())
+            .and_then(|idx| self.all_books.get(idx))
+            .map(|b| b.path.clone());
+
         for p in upserted_paths {
             if let Ok(meta) = std::fs::metadata(&p) {
+                if !meta.is_file() {
+                    continue;
+                }
                 let file_name = p
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -124,14 +133,20 @@ impl ShelfView {
                 self.failed_thumbs.remove(&p);
                 self.queued_thumbs.remove(&p);
                 self.queued_uncached.remove(&p);
+                let is_video = manga_core::SupportedFormat::from_path(&p)
+                    .is_some_and(manga_core::SupportedFormat::is_single_video);
                 let item = MangaBookItem {
                     path: p.clone(),
                     file_name: file_name.clone(),
                     metadata: BookNameParser::parse_fast(&file_name),
                     file_size: meta.len(),
                     modified_time,
-                    page_count: None,
-                    media_type: 0,
+                    page_count: if is_video { Some(1) } else { None },
+                    media_type: if is_video {
+                        manga_core::MediaType::Video as u8
+                    } else {
+                        0
+                    },
                     thumbnail_path: None,
                     cover_dhash: None,
                 };
@@ -149,6 +164,13 @@ impl ShelfView {
             LibraryManager::sort_books(&mut self.all_books, sort_order);
             self.refresh_duplicates_if_active();
             self.rebuild_filtered_indices(cx);
+            if let Some(sel_path) = prev_selected_path {
+                self.selected_index = self.filtered_indices.iter().position(|&idx| {
+                    self.all_books
+                        .get(idx)
+                        .is_some_and(|b| b.path == sel_path)
+                });
+            }
             if self.pregen_modal.is_none() {
                 self.resume_thumbnail_batch_if_needed();
             }

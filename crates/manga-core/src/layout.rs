@@ -574,8 +574,9 @@ fn classify_vertical_page_fast(image_bytes: &[u8]) -> (FastPageClass, Option<Ima
         return (FastPageClass::Body, None);
     }
 
-    let dim = Some(ImageDimension::new(width, height));
-    if width > height {
+    let dim_val = ImageDimension::new(width, height);
+    let dim = Some(dim_val);
+    if dim_val.is_landscape() {
         return (FastPageClass::Landscape, dim);
     }
 

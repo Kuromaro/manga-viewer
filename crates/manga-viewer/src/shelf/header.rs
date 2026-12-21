@@ -435,6 +435,12 @@ impl ShelfView {
             .id("recent-backdrop")
             .absolute()
             .inset_0()
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 ent.update(cx, |this, cx| {
                     this.recent_dropdown_open = false;
@@ -923,6 +929,12 @@ impl ShelfView {
             .id("sort-backdrop")
             .absolute()
             .inset_0()
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 ent.update(cx, |this, cx| {
                     this.sort_dropdown_open = false;

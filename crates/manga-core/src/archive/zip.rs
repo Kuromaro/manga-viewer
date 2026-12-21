@@ -358,7 +358,9 @@ pub fn extract_zip_page_bytes(
 ) -> CoreResult<Vec<u8>> {
     let cursor = Cursor::new(&mmap[..]);
     let mut zip = ZipArchive::new(cursor)?;
-    let mut zip_file = zip.by_name(&entry.name)?;
+    let mut zip_file = zip
+        .by_name(&entry.name)
+        .map_err(|e| map_zip_error(e, Path::new(&entry.name)))?;
     let size = zip_file.size();
 
     read_entry_limited(
@@ -394,7 +396,7 @@ pub fn extract_first_zip_image_fast(path: &Path, is_epub: bool) -> CoreResult<Ve
     };
 
     if let Some(name) = target_name {
-        let mut file_entry = zip.by_name(&name)?;
+        let mut file_entry = zip.by_name(&name).map_err(|e| map_zip_error(e, path))?;
         let size = file_entry.size();
         if size > MAX_ENTRY_UNCOMPRESSED_SIZE {
             return Err(CoreError::ZipBombDetected {
@@ -428,7 +430,7 @@ pub fn extract_first_zip_video_fast(path: &Path) -> CoreResult<Option<Vec<u8>>> 
         .map(|s| s.into_owned());
 
     if let Some(name) = target_name {
-        let mut file_entry = zip.by_name(&name)?;
+        let mut file_entry = zip.by_name(&name).map_err(|e| map_zip_error(e, path))?;
         let size = file_entry.size();
         if size > MAX_VIDEO_UNCOMPRESSED_SIZE {
             return Err(CoreError::ZipBombDetected {
@@ -453,11 +455,12 @@ pub fn extract_first_zip_video_range(
     path: &Path,
     range: Option<ByteRangeSpec>,
 ) -> CoreResult<Option<VideoPreviewRangeResult>> {
-    let file = File::open(path)?;
+    let file = super::open_file_for_shared_read(path)?;
     if file.metadata()?.len() == 0 {
         return Ok(None);
     }
-    // SAFETY: 読み取り専用ファイルからメモリマップを作成しており、アプリ内から同時変更・トランケートは行わない。
+    // SAFETY: `open_file_for_shared_read` により Windows 上では `FILE_SHARE_READ` のみで開き、
+    // 外部プロセスからの同時変更・トランケートを防止している。
     let mmap = unsafe { Mmap::map(&file)? };
     let mut zip = ZipArchive::new(Cursor::new(&mmap[..]))?;
 
@@ -474,7 +477,7 @@ pub fn extract_first_zip_video_range(
 
     // Stored エントリであれば全量展開せず Mmap から要求範囲のみ直接切り出す
     let stored_info = {
-        let raw_entry = zip.by_name(&name)?;
+        let raw_entry = zip.by_name(&name).map_err(|e| map_zip_error(e, path))?;
         let size = raw_entry.size();
         if size > MAX_VIDEO_UNCOMPRESSED_SIZE {
             return Err(CoreError::ZipBombDetected {
@@ -520,7 +523,7 @@ pub fn extract_first_zip_video_range(
     }
 
     // Deflate 等の圧縮エントリは展開上限付きで展開後に範囲切り出し
-    let mut file_entry = zip.by_name(&name)?;
+    let mut file_entry = zip.by_name(&name).map_err(|e| map_zip_error(e, path))?;
     let size = file_entry.size();
     let buffer = read_entry_limited(
         &mut file_entry,
@@ -636,7 +639,7 @@ pub(crate) fn prefetch_zip_cover_bytes(path: &Path) -> CoreResult<ZipPrefetchedC
     };
 
     if let Some(target_name) = min_static_image {
-        let mut file_entry = zip.by_name(&target_name)?;
+        let mut file_entry = zip.by_name(&target_name).map_err(|e| map_zip_error(e, path))?;
         let size = file_entry.size();
         if size > MAX_ENTRY_UNCOMPRESSED_SIZE {
             return Err(CoreError::ZipBombDetected {
@@ -658,7 +661,7 @@ pub(crate) fn prefetch_zip_cover_bytes(path: &Path) -> CoreResult<ZipPrefetchedC
     }
 
     if let Some(target_video) = min_video_entry {
-        let mut file_entry = zip.by_name(&target_video)?;
+        let mut file_entry = zip.by_name(&target_video).map_err(|e| map_zip_error(e, path))?;
         let size = file_entry.size();
         if size <= MAX_VIDEO_UNCOMPRESSED_SIZE {
             let buffer = read_entry_limited(

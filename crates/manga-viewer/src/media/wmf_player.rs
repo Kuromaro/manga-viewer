@@ -441,11 +441,10 @@ mod win_impl {
             .map_err(|e| format!("ReadSample 失敗: {}", e))?;
 
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
-                if let Ok(geom) = read_video_geometry(&reader) {
-                    width = geom.0;
-                    height = geom.1;
-                    stride = geom.2;
-                }
+                let geom = read_video_geometry(&reader)?;
+                width = geom.0;
+                height = geom.1;
+                stride = geom.2;
             }
 
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
@@ -481,24 +480,34 @@ mod win_impl {
             }
             decoded_in_cycle = true;
 
-            // タイムスタンプに基づくフレームペーシング（低 FPS 動画でも正確に待機し、PTS 異常ジャンプはリセット）
+            // タイムスタンプに基づくフレームペーシング（低 FPS 動画でも正確に待機し、PTS 逆行/異常ジャンプはリセット）
+            let mut broke_for_pause = false;
             if let (Some(bw), Some(bp)) = (base_wall, base_pts_100ns) {
-                let delta_100ns = timestamp_100ns.saturating_sub(bp).max(0) as u64;
-                if delta_100ns > 10 * 10_000_000 {
+                if timestamp_100ns < bp {
                     base_wall = Some(Instant::now());
                     base_pts_100ns = Some(timestamp_100ns);
                 } else {
-                    let target_elapsed = Duration::from_micros(delta_100ns / 10);
-                    loop {
-                        if cancelled.load(Ordering::Relaxed) || paused.load(Ordering::Relaxed) {
-                            break;
+                    let delta_100ns = timestamp_100ns.saturating_sub(bp).max(0) as u64;
+                    if delta_100ns > 10 * 10_000_000 {
+                        base_wall = Some(Instant::now());
+                        base_pts_100ns = Some(timestamp_100ns);
+                    } else {
+                        let target_elapsed = Duration::from_micros(delta_100ns / 10);
+                        loop {
+                            if cancelled.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if paused.load(Ordering::Relaxed) {
+                                broke_for_pause = true;
+                                break;
+                            }
+                            let elapsed = bw.elapsed();
+                            if target_elapsed <= elapsed {
+                                break;
+                            }
+                            let wait = (target_elapsed - elapsed).min(Duration::from_millis(50));
+                            std::thread::sleep(wait);
                         }
-                        let elapsed = bw.elapsed();
-                        if target_elapsed <= elapsed {
-                            break;
-                        }
-                        let wait = (target_elapsed - elapsed).min(Duration::from_millis(50));
-                        std::thread::sleep(wait);
                     }
                 }
             } else {
@@ -508,6 +517,11 @@ mod win_impl {
 
             if cancelled.load(Ordering::Relaxed) {
                 break;
+            }
+            if broke_for_pause {
+                base_wall = None;
+                base_pts_100ns = None;
+                continue;
             }
 
             let render_img = bgra_buffer_to_render_image(dw, dh, scaled_bgra)?;
@@ -553,11 +567,10 @@ mod win_impl {
             .map_err(|e| format!("ReadSample 失敗: {}", e))?;
 
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
-                if let Ok(geom) = read_video_geometry(&reader) {
-                    width = geom.0;
-                    height = geom.1;
-                    stride = geom.2;
-                }
+                let geom = read_video_geometry(&reader)?;
+                width = geom.0;
+                height = geom.1;
+                stride = geom.2;
             }
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
                 break;
@@ -567,10 +580,15 @@ mod win_impl {
             };
 
             let bgra = extract_bgra_pixels(&sample, width, height, stride)?;
-            let max_side = max_width.max(max_height).max(64);
             let mut resizer = Resizer::new();
-            let (dw, dh, scaled) =
-                downscale_bgra_if_needed(width, height, bgra, max_side, max_side, &mut resizer);
+            let (dw, dh, scaled) = downscale_bgra_if_needed(
+                width,
+                height,
+                bgra,
+                max_width.max(64),
+                max_height.max(64),
+                &mut resizer,
+            );
             if scaled.is_empty() {
                 return Err("サムネイル縮小に失敗".to_string());
             }

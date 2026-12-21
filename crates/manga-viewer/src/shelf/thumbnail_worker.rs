@@ -21,6 +21,7 @@ pub fn lock_thumbnail_io() -> parking_lot::MutexGuard<'static, ()> {
 /// UI へ返すサムネイル準備完了通知（`failed == true` は生成/読込失敗）
 pub struct ThumbnailReadyEvent {
     pub folder_gen: u64,
+    pub batch_gen: Option<u64>,
     pub book_path: PathBuf,
     pub item: Option<BatchThumbnailItem>,
     pub render_image: Option<Arc<RenderImage>>,
@@ -68,6 +69,7 @@ pub fn spawn_cached_thumbnails_loader(
             let failed = decoded.is_none();
             let _ = tx.send(ThumbnailReadyEvent {
                 folder_gen,
+                batch_gen: None,
                 book_path,
                 item: None,
                 render_image: decoded,
@@ -147,6 +149,7 @@ pub fn spawn_uncached_thumbnail_generator(job: UncachedThumbnailJob) {
                 .and_then(|bytes| decode_bytes_to_render_image(&bytes).ok());
                 let _ = tx.send(ThumbnailReadyEvent {
                     folder_gen,
+                    batch_gen: Some(batch_gen),
                     book_path: bp,
                     item: Some(batch_item.clone()),
                     render_image,
@@ -169,6 +172,7 @@ pub fn spawn_uncached_thumbnail_generator(job: UncachedThumbnailJob) {
                 succeeded.insert(path.clone());
                 let _ = tx.send(ThumbnailReadyEvent {
                     folder_gen,
+                    batch_gen: Some(batch_gen),
                     book_path: path,
                     item: Some(item),
                     render_image,
@@ -177,6 +181,7 @@ pub fn spawn_uncached_thumbnail_generator(job: UncachedThumbnailJob) {
             } else {
                 let _ = tx.send(ThumbnailReadyEvent {
                     folder_gen,
+                    batch_gen: Some(batch_gen),
                     book_path: path,
                     item: None,
                     render_image: None,
@@ -191,6 +196,7 @@ pub fn spawn_uncached_thumbnail_generator(job: UncachedThumbnailJob) {
                 if !succeeded.contains(&p) && !video_fallback_set.contains(&p) {
                     let _ = tx.send(ThumbnailReadyEvent {
                         folder_gen,
+                        batch_gen: Some(batch_gen),
                         book_path: p,
                         item: None,
                         render_image: None,
@@ -242,6 +248,7 @@ pub fn spawn_duplicate_pregen_worker(
             }
 
             let mut succeeded_in_chunk = HashSet::<PathBuf>::new();
+            let mut notified_ready_in_chunk = HashSet::<PathBuf>::new();
             let (generated, video_fallbacks) =
                 LibraryManager::generate_thumbnails_batch_progressive_cancellable(
                     chunk,
@@ -252,6 +259,7 @@ pub fn spawn_duplicate_pregen_worker(
                             return;
                         }
                         let p = PathBuf::from(path_str);
+                        notified_ready_in_chunk.insert(p.clone());
                         let _ = tx.send(PreGenProgressEvent::ItemReady {
                             folder_gen,
                             book_path: p,
@@ -276,7 +284,10 @@ pub fn spawn_duplicate_pregen_worker(
             }
 
             for p in chunk {
-                if !succeeded_in_chunk.contains(p) && !video_set.contains(p) {
+                if !succeeded_in_chunk.contains(p)
+                    && !notified_ready_in_chunk.contains(p)
+                    && !video_set.contains(p)
+                {
                     let _ = tx.send(PreGenProgressEvent::ItemFailed {
                         folder_gen,
                         book_path: p.clone(),

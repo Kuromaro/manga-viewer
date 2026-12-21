@@ -9,7 +9,7 @@ use manga_core::{ConfigManager, SupportedFormat, ThemeMode, WindowState};
 use parking_lot::Mutex;
 
 use crate::platform::windows::{
-    apply_missing_recent_folders_cleanup, detect_system_dark_mode, find_missing_recent_folders,
+    detect_system_dark_mode, find_missing_recent_folders,
     install_second_instance_listener, is_own_window_minimized, logical_to_physical_window_state,
 };
 use crate::reader::{ReaderEvent, ReaderView};
@@ -234,34 +234,60 @@ impl MangaApp {
             .map(|e| e.path.clone())
             .collect();
         if !recent_paths_to_check.is_empty() {
+            let app_config_manager_cleanup = Arc::clone(&config_manager);
             cx.spawn(async move |this, cx| {
                 let missing = cx
                     .background_executor()
                     .spawn(async move { find_missing_recent_folders(&recent_paths_to_check) })
                     .await;
                 if !missing.is_empty() {
-                    let _ = this.update(cx, |app, cx| {
-                        let changed = {
-                            let mut mgr = app.config_manager.lock();
-                            apply_missing_recent_folders_cleanup(&mut mgr, &missing)
-                        };
-                        if changed {
-                            app.shelf.update(cx, |_, cx| cx.notify());
-                            cx.notify();
-                        }
-                    });
+                    let config_manager = Arc::clone(&app_config_manager_cleanup);
+                    let db_paths_opt = this
+                        .update(cx, |app, cx| {
+                            let db_paths = {
+                                let mut mgr = app.config_manager.lock();
+                                crate::platform::windows::apply_missing_recent_folders_cleanup_memory(
+                                    &mut mgr, &missing,
+                                )
+                            };
+                            if db_paths.is_some() {
+                                app.shelf.update(cx, |_, cx| cx.notify());
+                                cx.notify();
+                            }
+                            db_paths
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some(db_paths) = db_paths_opt {
+                        cx.background_executor()
+                            .spawn(async move {
+                                for db_path in db_paths {
+                                    manga_core::store::remove_redb_file(&db_path);
+                                }
+                                let _ = config_manager.lock().save();
+                            })
+                            .await;
+                    }
                 }
             })
             .detach();
         }
 
-        // Windows システムテーマ変更の動的追従（ThemeMode::System 時）
+        // Windows システムテーマ変更の動的追従（ThemeMode::System 時のみレジストリ参照）
         let mut last_sys_dark = detect_system_dark_mode();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(2))
                     .await;
+                let is_system_mode = this
+                    .read_with(cx, |app, _| {
+                        app.config_manager.lock().config().theme == ThemeMode::System
+                    })
+                    .unwrap_or(false);
+                if !is_system_mode {
+                    continue;
+                }
                 let now_dark = detect_system_dark_mode();
                 if now_dark == last_sys_dark {
                     continue;

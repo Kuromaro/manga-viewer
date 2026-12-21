@@ -285,12 +285,17 @@ impl SettingsModal {
 
     fn refresh_cache_size(&mut self, cx: &mut Context<Self>) {
         let dir = self.preview_cache_dir.clone();
+        let expected_dir = dir.clone();
+        self.cache_size_bytes = None;
         cx.spawn(async move |this, cx| {
             let size = cx
                 .background_executor()
                 .spawn(async move { LibraryManager::calculate_cache_size(&dir).unwrap_or(0) })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                if view.preview_cache_dir != expected_dir {
+                    return;
+                }
                 view.cache_size_bytes = Some(size);
                 cx.notify();
             });
@@ -465,43 +470,90 @@ impl SettingsModal {
         let ng_changed = self.draft.ng_keywords != self.original_ng;
         let cache_dir_changed = self.draft.custom_cache_dir != self.original_cache_dir;
 
-        if cache_dir_changed {
-            if let Some(ref custom) = self.draft.custom_cache_dir {
-                let target = resolve_preview_cache_dir(Some(custom), &self.default_cache_dir);
-                if !StoragePaths::can_write_to_dir(&target) {
-                    cx.emit(SettingsModalEvent::ShowToast {
-                        message: "指定されたキャッシュフォルダに書き込み権限がありません"
-                            .to_string(),
-                        is_error: true,
-                    });
-                    return;
-                }
-            }
-            cx.emit(SettingsModalEvent::BeforeCacheOp);
-            let _io_guard = crate::shelf::thumbnail_worker::lock_thumbnail_io();
-            let _ = manga_core::store::clear_cache_stores(&self.active_cache_dir);
-        }
-
-        {
-            let mut mgr = self.config_manager.lock();
+        let apply_and_save = |config_manager: &Arc<Mutex<ConfigManager>>, draft: &AppConfig| -> Result<(), String> {
+            let mut mgr = config_manager.lock();
+            let prev = mgr.config().clone();
             {
                 let cfg = mgr.config_mut();
-                cfg.theme = self.draft.theme;
-                cfg.spread_mode = self.draft.spread_mode;
-                cfg.auto_left_second_page = self.draft.auto_left_second_page;
-                cfg.key_bindings = self.draft.key_bindings.clone();
-                cfg.mouse_bindings = self.draft.mouse_bindings.clone();
-                cfg.custom_cache_dir = self.draft.custom_cache_dir.clone();
-                cfg.ng_keywords = self.draft.ng_keywords.clone();
+                cfg.theme = draft.theme;
+                cfg.spread_mode = draft.spread_mode;
+                cfg.auto_left_second_page = draft.auto_left_second_page;
+                cfg.key_bindings = draft.key_bindings.clone();
+                cfg.mouse_bindings = draft.mouse_bindings.clone();
+                cfg.custom_cache_dir = draft.custom_cache_dir.clone();
+                cfg.ng_keywords = draft.ng_keywords.clone();
             }
             mgr.update_effective_cache_dir();
             if let Err(e) = mgr.save() {
-                cx.emit(SettingsModalEvent::ShowToast {
-                    message: format!("設定保存に失敗: {}", e),
-                    is_error: true,
-                });
-                return;
+                *mgr.config_mut() = prev;
+                mgr.update_effective_cache_dir();
+                return Err(e.to_string());
             }
+            Ok(())
+        };
+
+        if cache_dir_changed {
+            self.is_clearing_cache = true;
+            cx.emit(SettingsModalEvent::BeforeCacheOp);
+            cx.notify();
+
+            let custom_cache_dir = self.draft.custom_cache_dir.clone();
+            let default_cache_dir = self.default_cache_dir.clone();
+            let active_cache_dir = self.active_cache_dir.clone();
+            let config_manager = Arc::clone(&self.config_manager);
+            let draft_snapshot = self.draft.clone();
+
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if let Some(ref custom) = custom_cache_dir {
+                            let target =
+                                resolve_preview_cache_dir(Some(custom), &default_cache_dir);
+                            if !StoragePaths::can_write_to_dir(&target) {
+                                return Err(
+                                    "指定されたキャッシュフォルダに書き込み権限がありません"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        let _io_guard = crate::shelf::thumbnail_worker::lock_thumbnail_io();
+                        let _ = manga_core::store::clear_cache_stores(&active_cache_dir);
+                        apply_and_save(&config_manager, &draft_snapshot)
+                            .map_err(|e| format!("設定保存に失敗: {}", e))
+                    })
+                    .await;
+
+                let _ = this.update(cx, |view, cx| {
+                    view.is_clearing_cache = false;
+                    match res {
+                        Ok(()) => {
+                            cx.emit(SettingsModalEvent::Saved {
+                                theme_changed,
+                                ng_changed,
+                                cache_dir_changed,
+                            });
+                        }
+                        Err(message) => {
+                            cx.emit(SettingsModalEvent::ShowToast {
+                                message,
+                                is_error: true,
+                            });
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        if let Err(e) = apply_and_save(&self.config_manager, &self.draft) {
+            cx.emit(SettingsModalEvent::ShowToast {
+                message: format!("設定保存に失敗: {}", e),
+                is_error: true,
+            });
+            return;
         }
 
         cx.emit(SettingsModalEvent::Saved {

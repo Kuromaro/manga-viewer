@@ -237,6 +237,9 @@ impl ReaderView {
                                     .retain_by_distance(PAGE_CACHE_LIMIT, |&p| p.abs_diff(anchor));
                                 view.page_cache_phys_size
                                     .retain(|&p, _| view.page_cache.contains_key(&p));
+                                if target_box != view.target_box_for_page(page_idx) {
+                                    view.sync_media_or_prefetch();
+                                }
                             }
                             PageLoadOutcome::Failed(e) => {
                                 view.page_errors
@@ -311,6 +314,8 @@ impl ReaderView {
                                 } => {
                                     if let Some(state) = &mut view.ugoira_state {
                                         if state.generation == generation {
+                                            state.is_buffering = false;
+                                            state.is_complete = true;
                                             state.error = Some(message.clone());
                                             view.emit_event(
                                                 ReaderEvent::ShowToast {
@@ -587,6 +592,8 @@ impl ReaderView {
                             .as_ref()
                             .and_then(|s| s.view_mode)
                             .unwrap_or(default_view_mode);
+                        let has_saved_front_matter =
+                            saved_opt.as_ref().and_then(|s| s.front_matter).is_some();
                         view.front_matter = saved_opt.as_ref().and_then(|s| s.front_matter).or(
                             if !auto_left_second {
                                 Some(FrontMatterSpec {
@@ -597,7 +604,7 @@ impl ReaderView {
                                 None
                             },
                         );
-                        view.is_manual_offset_adjusted = false;
+                        view.is_manual_offset_adjusted = has_saved_front_matter;
                         view.anchor_page = None;
                         view.archive = Some(Arc::clone(&archive));
                         view.status_message = None;
@@ -827,9 +834,18 @@ impl ReaderView {
     fn target_box_for_page(&self, page_idx: usize) -> Option<(u32, u32)> {
         let (w, h) = self.current_stage_target_box()?;
         if self.view_mode == ViewMode::Spread {
-            if let Some(dim) = self.dimensions.get(page_idx).copied().flatten() {
-                if dim.width > 0 && dim.height > 0 && dim.width <= dim.height {
-                    return Some((w.div_ceil(2), h));
+            let in_paired_spread = self.spreads.iter().any(|spread| match spread {
+                PageSpread::Spread {
+                    right_page,
+                    left_page,
+                } => *right_page == Some(page_idx) || *left_page == Some(page_idx),
+                PageSpread::Single { .. } => false,
+            });
+            if in_paired_spread {
+                if let Some(dim) = self.dimensions.get(page_idx).copied().flatten() {
+                    if dim.width > 0 && dim.height > 0 && dim.width <= dim.height {
+                        return Some((w.div_ceil(2), h));
+                    }
                 }
             }
         }
@@ -1422,29 +1438,30 @@ impl Render for ReaderView {
             div().size_full().into_any_element()
         };
 
-        let cfg = self.config_manager.lock().config().clone();
-        let mb = cfg.mouse_bindings;
-        let kb = cfg.key_bindings;
-        let back_key_hint = kb
-            .viewer_back_to_shelf
-            .first()
-            .map(|k| format_key_display(k));
-        let step_next_key = kb
-            .viewer_step_next_page
-            .first()
-            .map(|k| format_key_display(k));
-        let view_mode_key = kb
-            .viewer_cycle_view_mode
-            .first()
-            .map(|k| format_key_display(k));
-        let fullscreen_key = kb
-            .viewer_toggle_fullscreen
-            .first()
-            .map(|k| format_key_display(k));
-        let cover_key_hint = kb
-            .viewer_set_cover_page
-            .first()
-            .map(|k| format_key_display(k));
+        let (mb, back_key_hint, step_next_key, view_mode_key, fullscreen_key, cover_key_hint) = {
+            let mgr = self.config_manager.lock();
+            let cfg = mgr.config();
+            let mb = cfg.mouse_bindings.clone();
+            let kb = &cfg.key_bindings;
+            (
+                mb,
+                kb.viewer_back_to_shelf
+                    .first()
+                    .map(|k| format_key_display(k)),
+                kb.viewer_step_next_page
+                    .first()
+                    .map(|k| format_key_display(k)),
+                kb.viewer_cycle_view_mode
+                    .first()
+                    .map(|k| format_key_display(k)),
+                kb.viewer_toggle_fullscreen
+                    .first()
+                    .map(|k| format_key_display(k)),
+                kb.viewer_set_cover_page
+                    .first()
+                    .map(|k| format_key_display(k)),
+            )
+        };
 
         let cover_options =
             resolve_cover_menu_options(current_spread.as_ref(), self.current_first_page(), cover_key_hint);

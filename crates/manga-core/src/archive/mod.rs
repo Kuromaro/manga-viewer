@@ -344,7 +344,7 @@ pub(crate) fn open_file_for_shared_read(path: &Path) -> std::io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .read(true)
-            .share_mode(1 | 2 | 4) // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            .share_mode(1) // FILE_SHARE_READ のみ（他プロセスによる書込・削除・トランケートを防止）
             .open(path)
     }
     #[cfg(not(target_os = "windows"))]
@@ -962,7 +962,7 @@ impl MangaArchive {
                         image::ImageReader::new(Cursor::new(header_slice)).with_guessed_format()
                     {
                         if let Ok((width, height)) = reader.into_dimensions() {
-                            if width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION {
+                            if Self::validate_image_dimensions(width, height).is_ok() {
                                 results.push((page_index, ImageDimension::new(width, height)));
                             }
                         }
@@ -1234,9 +1234,9 @@ impl MangaArchive {
                 pdf::PdfExtractedImage::Decoded(img) => {
                     let (src_w, src_h) = img.dimensions();
                     Self::validate_image_dimensions(src_w, src_h)?;
-                    let rgb = img.into_rgb8();
+                    let rgb = Self::flatten_image_to_rgb8_on_white(img);
                     Self::resize_rgb8_to_jpeg_and_dhash(
-                        rgb.as_raw(),
+                        &rgb,
                         src_w,
                         src_h,
                         max_width,

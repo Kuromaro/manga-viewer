@@ -46,6 +46,7 @@ impl ReaderView {
                         }
                     }
                     view.recompute_spreads();
+                    view.sync_media_or_prefetch();
                     cx.notify();
                 });
             }
@@ -225,11 +226,36 @@ impl ReaderView {
             return;
         };
         let cache_dir = self.config_manager.lock().effective_cache_dir();
-        std::thread::spawn(move || {
+        static BOOK_STORE_TX: std::sync::OnceLock<
+            flume::Sender<Box<dyn FnOnce() + Send + 'static>>,
+        > = std::sync::OnceLock::new();
+        let tx = BOOK_STORE_TX.get_or_init(|| {
+            let (tx, rx) = flume::unbounded::<Box<dyn FnOnce() + Send + 'static>>();
+            std::thread::spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    task();
+                }
+            });
+            tx
+        });
+        let _ = tx.send(Box::new(move || {
             if let Ok((store, key)) = resolve_book_store_and_key(&cache_dir, &path) {
                 f(&store, &key);
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    let file_size = meta.len();
+                    let modified_time = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let _ = store.update_book_settings(&key, |s| {
+                        s.file_size = Some(file_size);
+                        s.modified_time = Some(modified_time);
+                    });
+                }
             }
-        });
+        }));
     }
 
     pub(super) fn persist_front_matter(&self, spec: FrontMatterSpec) {

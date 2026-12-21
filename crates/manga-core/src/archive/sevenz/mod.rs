@@ -27,7 +27,7 @@ use super::{
     get_image_dimension_from_bytes, is_macos_system_entry, is_valid_image_entry,
     is_valid_static_image_entry, is_video_entry, ArchiveImageEntry, ByteRangeSpec,
     FastInspectResult, MangaArchive, MediaRangeResult, MediaType, SharedMmap, UgoiraMetadata,
-    VideoPreviewRangeResult, MAX_ENTRY_UNCOMPRESSED_SIZE, MAX_IMAGE_DIMENSION,
+    VideoPreviewRangeResult, MAX_ENTRY_UNCOMPRESSED_SIZE,
     MAX_METADATA_UNCOMPRESSED_SIZE, MAX_VIDEO_UNCOMPRESSED_SIZE,
 };
 
@@ -544,11 +544,12 @@ impl SevenZArchiveState {
             };
 
             if loc.is_solid_block {
-                let bytes = self.extract_solid_page_arc(block_index, page_index)?;
-                if let Some(dim) = get_image_dimension_from_bytes(&bytes)
-                    .filter(|d| d.width <= MAX_IMAGE_DIMENSION && d.height <= MAX_IMAGE_DIMENSION)
-                {
-                    results.push((page_index, dim));
+                if let Ok(bytes) = self.extract_solid_page_arc(block_index, page_index) {
+                    if let Some(dim) = get_image_dimension_from_bytes(&bytes)
+                        .filter(|d| MangaArchive::validate_image_dimensions(d.width, d.height).is_ok())
+                    {
+                        results.push((page_index, dim));
+                    }
                 }
             } else {
                 let mut cursor = CancellableSharedMmapCursor::new(
@@ -564,7 +565,7 @@ impl SevenZArchiveState {
                     &self.path,
                 ) {
                     if let Some(dim) = get_image_dimension_from_bytes(&header_bytes).filter(|d| {
-                        d.width <= MAX_IMAGE_DIMENSION && d.height <= MAX_IMAGE_DIMENSION
+                        MangaArchive::validate_image_dimensions(d.width, d.height).is_ok()
                     }) {
                         results.push((page_index, dim));
                     }
@@ -588,114 +589,129 @@ impl SevenZArchiveState {
             CoreError::SevenZ(format!("Missing 7z block page map: {}", block_index))
         })?;
 
-        let mut guard = slot.state.lock().map_err(|_| {
-            CoreError::Io(std::io::Error::other(
-                "Failed to lock 7z solid block progress",
-            ))
-        })?;
-
-        // Fast path: 対象ページが既に展開済みなら後続が展開中でも待たずに即返却
-        if let Some(bytes) = guard.pages.get(&page_index) {
-            return Ok(Arc::clone(bytes));
-        }
-
-        if self.cancel_flag.load(Ordering::Acquire) {
-            return Err(CoreError::Io(std::io::Error::other(CANCELLED_ERR_MSG)));
-        }
-
-        let need_spawn = matches!(
-            guard.status,
-            SolidBlockStatus::Idle | SolidBlockStatus::Completed
-        );
-        if need_spawn {
-            guard.status = SolidBlockStatus::Decoding;
-            guard.initial_target_page = Some(page_index);
-            guard.resume_requested = false;
-            guard.is_paused_after_initial = false;
-            guard.active_workers += 1;
-        } else if matches!(guard.status, SolidBlockStatus::Decoding)
-            && guard.initial_target_page != Some(page_index)
-            && !guard.resume_requested
-        {
-            // 初回要求ページ以外のページが要求されたら 150ms 一時停止ウィンドウを即解除
-            guard.resume_requested = true;
-            slot.condvar.notify_all();
-        }
-
-        *guard.awaited_pages.entry(page_index).or_insert(0) += 1;
-        let _awaited_guard = AwaitedPageGuard {
-            slot: Arc::clone(slot),
-            page_index,
-        };
-
-        drop(guard);
-
-        if need_spawn {
-            let slot_clone = Arc::clone(slot);
-            let target_map_clone = Arc::clone(target_map);
-            let mmap_clone = Arc::clone(&self.mmap);
-            let archive_clone = Arc::clone(&self.archive);
-            let cached_bytes_clone = Arc::clone(&self.cached_bytes_total);
-            let max_cache_clone = Arc::clone(&self.max_solid_cache_bytes);
-            let cancel_clone = Arc::clone(&self.cancel_flag);
-            let path_clone = self.path.clone();
-            let pause_window = self.pause_window;
-
-            let spawn_res = std::thread::Builder::new()
-                .name(format!("sevenz-solid-b{}", block_index))
-                .spawn(move || {
-                    run_solid_block_worker(SolidBlockWorkerArgs {
-                        block_index,
-                        initial_target_page: page_index,
-                        pause_window,
-                        path: path_clone,
-                        mmap: mmap_clone,
-                        archive: archive_clone,
-                        target_map: target_map_clone,
-                        slot: slot_clone,
-                        cached_bytes_total: cached_bytes_clone,
-                        max_solid_cache_bytes: max_cache_clone,
-                        cancel_flag: cancel_clone,
-                    });
-                });
-
-            if let Err(e) = spawn_res {
-                if let Ok(mut g) = slot.state.lock() {
-                    g.active_workers = g.active_workers.saturating_sub(1);
-                    g.status = SolidBlockStatus::Failed(SolidBlockFailure::Io(e.to_string()));
-                    slot.condvar.notify_all();
-                }
-                return Err(CoreError::Io(e));
-            }
-        }
-
-        let mut guard = slot.state.lock().map_err(|_| {
-            CoreError::Io(std::io::Error::other(
-                "Failed to lock 7z solid block progress",
-            ))
-        })?;
-
+        let mut retried_after_evict = false;
         loop {
+            let mut guard = slot.state.lock().map_err(|_| {
+                CoreError::Io(std::io::Error::other(
+                    "Failed to lock 7z solid block progress",
+                ))
+            })?;
+
+            // Fast path: 対象ページが既に展開済みなら後続が展開中でも待たずに即返却
             if let Some(bytes) = guard.pages.get(&page_index) {
                 return Ok(Arc::clone(bytes));
             }
+
             if self.cancel_flag.load(Ordering::Acquire) {
                 return Err(CoreError::Io(std::io::Error::other(CANCELLED_ERR_MSG)));
             }
-            match &guard.status {
-                SolidBlockStatus::Completed => {
-                    return Err(CoreError::NoValidImages(self.path.clone()));
+
+            let need_spawn = matches!(
+                guard.status,
+                SolidBlockStatus::Idle | SolidBlockStatus::Completed
+            );
+            if need_spawn {
+                guard.status = SolidBlockStatus::Decoding;
+                guard.initial_target_page = Some(page_index);
+                guard.resume_requested = false;
+                guard.is_paused_after_initial = false;
+                guard.active_workers += 1;
+            } else if matches!(guard.status, SolidBlockStatus::Decoding)
+                && guard.initial_target_page != Some(page_index)
+                && !guard.resume_requested
+            {
+                // 初回要求ページ以外のページが要求されたら 150ms 一時停止ウィンドウを即解除
+                guard.resume_requested = true;
+                slot.condvar.notify_all();
+            }
+
+            *guard.awaited_pages.entry(page_index).or_insert(0) += 1;
+            let _awaited_guard = AwaitedPageGuard {
+                slot: Arc::clone(slot),
+                page_index,
+            };
+
+            drop(guard);
+
+            if need_spawn {
+                let slot_clone = Arc::clone(slot);
+                let all_slots_clone = self.solid_block_slots.clone();
+                let target_map_clone = Arc::clone(target_map);
+                let mmap_clone = Arc::clone(&self.mmap);
+                let archive_clone = Arc::clone(&self.archive);
+                let cached_bytes_clone = Arc::clone(&self.cached_bytes_total);
+                let max_cache_clone = Arc::clone(&self.max_solid_cache_bytes);
+                let cancel_clone = Arc::clone(&self.cancel_flag);
+                let path_clone = self.path.clone();
+                let pause_window = self.pause_window;
+
+                let spawn_res = std::thread::Builder::new()
+                    .name(format!("sevenz-solid-b{}", block_index))
+                    .spawn(move || {
+                        run_solid_block_worker(SolidBlockWorkerArgs {
+                            block_index,
+                            initial_target_page: page_index,
+                            pause_window,
+                            path: path_clone,
+                            mmap: mmap_clone,
+                            archive: archive_clone,
+                            target_map: target_map_clone,
+                            slot: slot_clone,
+                            all_slots: all_slots_clone,
+                            cached_bytes_total: cached_bytes_clone,
+                            max_solid_cache_bytes: max_cache_clone,
+                            cancel_flag: cancel_clone,
+                        });
+                    });
+
+                if let Err(e) = spawn_res {
+                    if let Ok(mut g) = slot.state.lock() {
+                        g.active_workers = g.active_workers.saturating_sub(1);
+                        g.status = SolidBlockStatus::Failed(SolidBlockFailure::Io(e.to_string()));
+                        slot.condvar.notify_all();
+                    }
+                    return Err(CoreError::Io(e));
                 }
-                SolidBlockStatus::Failed(fail) => {
-                    return Err(fail.to_core_error());
+            }
+
+            let mut guard = slot.state.lock().map_err(|_| {
+                CoreError::Io(std::io::Error::other(
+                    "Failed to lock 7z solid block progress",
+                ))
+            })?;
+
+            let should_retry = loop {
+                if let Some(bytes) = guard.pages.get(&page_index) {
+                    return Ok(Arc::clone(bytes));
                 }
-                SolidBlockStatus::Idle | SolidBlockStatus::Decoding => {
-                    guard = slot.condvar.wait(guard).map_err(|_| {
-                        CoreError::Io(std::io::Error::other(
-                            "7z solid block condvar wait poisoned",
-                        ))
-                    })?;
+                if self.cancel_flag.load(Ordering::Acquire) {
+                    return Err(CoreError::Io(std::io::Error::other(CANCELLED_ERR_MSG)));
                 }
+                match &guard.status {
+                    SolidBlockStatus::Completed => {
+                        if !retried_after_evict {
+                            // 既に展開・退避済みだったページをワーカー完了前に再要求した場合、1回だけ再展開する
+                            break true;
+                        }
+                        return Err(CoreError::NoValidImages(self.path.clone()));
+                    }
+                    SolidBlockStatus::Failed(fail) => {
+                        return Err(fail.to_core_error());
+                    }
+                    SolidBlockStatus::Idle | SolidBlockStatus::Decoding => {
+                        guard = slot.condvar.wait(guard).map_err(|_| {
+                            CoreError::Io(std::io::Error::other(
+                                "7z solid block condvar wait poisoned",
+                            ))
+                        })?;
+                    }
+                }
+            };
+            drop(guard);
+            drop(_awaited_guard);
+            if should_retry {
+                retried_after_evict = true;
+                continue;
             }
         }
     }
@@ -710,6 +726,7 @@ struct SolidBlockWorkerArgs {
     archive: Arc<Archive>,
     target_map: Arc<HashMap<usize, usize>>,
     slot: Arc<SolidBlockSlot>,
+    all_slots: Vec<Arc<SolidBlockSlot>>,
     cached_bytes_total: Arc<AtomicUsize>,
     max_solid_cache_bytes: Arc<AtomicUsize>,
     cancel_flag: Arc<AtomicBool>,
@@ -726,6 +743,7 @@ fn run_solid_block_worker(args: SolidBlockWorkerArgs) {
         archive,
         target_map,
         slot,
+        all_slots,
         cached_bytes_total,
         max_solid_cache_bytes,
         cancel_flag,
@@ -796,9 +814,42 @@ fn run_solid_block_worker(args: SolidBlockWorkerArgs) {
                 }
             };
 
-            // オンメモリキャッシュ合計上限を超過する場合は、既存ページを退避してスペースを確保する（偽 ZipBomb 失敗を防止）
+            // オンメモリキャッシュ合計上限を超過する場合は、全ソリッドブロックから非待機ページを退避してスペースを確保する
             let byte_len = bytes.len();
             let max_allowed = max_solid_cache_bytes.load(Ordering::Relaxed);
+            if cached_bytes_total.load(Ordering::Relaxed).saturating_add(byte_len) > max_allowed {
+                for (other_idx, other_slot) in all_slots.iter().enumerate() {
+                    if other_idx == block_index {
+                        continue;
+                    }
+                    if cached_bytes_total.load(Ordering::Relaxed).saturating_add(byte_len)
+                        <= max_allowed
+                    {
+                        break;
+                    }
+                    if let Ok(mut other_guard) = other_slot.state.lock() {
+                        while cached_bytes_total
+                            .load(Ordering::Relaxed)
+                            .saturating_add(byte_len)
+                            > max_allowed
+                        {
+                            let evict_key = other_guard
+                                .pages
+                                .keys()
+                                .copied()
+                                .filter(|&k| !other_guard.awaited_pages.contains_key(&k))
+                                .min();
+                            if let Some(k) = evict_key {
+                                if let Some(removed) = other_guard.pages.remove(&k) {
+                                    cached_bytes_total.fetch_sub(removed.len(), Ordering::SeqCst);
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
             if let Ok(mut guard) = slot.state.lock() {
                 while cached_bytes_total.load(Ordering::Relaxed).saturating_add(byte_len)
                     > max_allowed
@@ -1208,13 +1259,17 @@ fn extract_ugoira_json_and_cache_solid_block<R: Read + Seek>(
                 return Ok(false);
             }
 
-            let remaining_budget = MAX_SOLID_CACHE_BYTES.saturating_sub(block_bytes_accum);
-            let per_entry_limit = (remaining_budget as u64).min(MAX_ENTRY_UNCOMPRESSED_SIZE);
-
-            match read_entry_limited(&mut reader, entry.name(), declared_size, per_entry_limit) {
+            match read_entry_limited(
+                &mut reader,
+                entry.name(),
+                declared_size,
+                MAX_ENTRY_UNCOMPRESSED_SIZE,
+            ) {
                 Ok(bytes) => {
-                    block_bytes_accum = block_bytes_accum.saturating_add(bytes.len());
-                    cached_pages.insert(page_index, Arc::new(bytes));
+                    if block_bytes_accum.saturating_add(bytes.len()) <= MAX_SOLID_CACHE_BYTES {
+                        block_bytes_accum = block_bytes_accum.saturating_add(bytes.len());
+                        cached_pages.insert(page_index, Arc::new(bytes));
+                    }
                     remaining_images = remaining_images.saturating_sub(1);
                     if json_bytes.is_some() && remaining_images == 0 {
                         return Ok(false);

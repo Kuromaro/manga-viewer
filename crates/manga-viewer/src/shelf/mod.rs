@@ -89,6 +89,7 @@ pub struct ShelfView {
     queued_thumbs: HashSet<PathBuf>,
     queued_uncached: HashSet<PathBuf>,
     active_priority_uncached: HashSet<PathBuf>,
+    pending_visible_uncached: HashSet<PathBuf>,
     failed_thumbs: HashSet<PathBuf>,
     visible_pos_range: std::ops::Range<usize>,
     is_scanning: bool,
@@ -155,10 +156,18 @@ impl ShelfView {
             while let Ok(ev) = thumb_rx.recv_async().await {
                 let ok = this
                     .update(cx, |view, cx| {
-                        view.queued_thumbs.remove(&ev.book_path);
-                        view.queued_uncached.remove(&ev.book_path);
-                        view.active_priority_uncached.remove(&ev.book_path);
+                        let batch_stale = ev
+                            .batch_gen
+                            .is_some_and(|bg| view.batch_gen.load(Ordering::SeqCst) != bg);
+                        if !batch_stale {
+                            view.queued_uncached.remove(&ev.book_path);
+                            view.active_priority_uncached.remove(&ev.book_path);
+                        }
+                        if ev.batch_gen.is_none() {
+                            view.queued_thumbs.remove(&ev.book_path);
+                        }
                         if view.folder_gen.load(Ordering::SeqCst) != ev.folder_gen
+                            || batch_stale
                             || !view.all_books.iter().any(|b| b.path == ev.book_path)
                         {
                             if let Some(img) = ev.render_image {
@@ -171,8 +180,12 @@ impl ShelfView {
                             cx.notify();
                             return;
                         }
+                        let mut should_notify = false;
                         if let Some(batch_item) = &ev.item {
                             view.apply_batch_item_to_book(&ev.book_path, batch_item);
+                            if view.is_book_near_visible(&ev.book_path) {
+                                should_notify = true;
+                            }
                         }
                         if let Some(render_image) = ev.render_image {
                             // バックグラウンド一括生成(item.is_some())で画面外にある本は
@@ -181,11 +194,14 @@ impl ShelfView {
                                 || view.is_book_near_visible(&ev.book_path);
                             if keep_in_cache {
                                 view.thumbnails.insert(ev.book_path, render_image);
+                                should_notify = true;
                             } else {
                                 view.gc.push(render_image);
                             }
                         }
-                        cx.notify();
+                        if should_notify {
+                            cx.notify();
+                        }
                     })
                     .is_ok();
                 if !ok {
@@ -256,6 +272,7 @@ impl ShelfView {
             queued_thumbs: HashSet::new(),
             queued_uncached: HashSet::new(),
             active_priority_uncached: HashSet::new(),
+            pending_visible_uncached: HashSet::new(),
             failed_thumbs: HashSet::new(),
             visible_pos_range: 0..0,
             is_scanning: false,

@@ -324,7 +324,92 @@ pub fn is_pdf_1bit_decode_inverted(doc: &lopdf::Document, dict: &lopdf::Dictiona
     }
 }
 
-/// PDFストリームを展開する（`FlateDecode` は `take(limit + 1)` でストリーミング展開し OOM を防止）
+/// PNG Predictor (10..=15) の逆変換を行う（展開サイズ上限チェック付き）
+fn decode_png_predictor(
+    data: &[u8],
+    colors: usize,
+    bpc: usize,
+    columns: usize,
+    max_limit: u64,
+) -> Option<Vec<u8>> {
+    let bits_per_pixel = colors.saturating_mul(bpc);
+    let bpp = bits_per_pixel.div_ceil(8).max(1);
+    let row_bytes = columns.saturating_mul(bits_per_pixel).div_ceil(8);
+    if row_bytes == 0 {
+        return Some(Vec::new());
+    }
+    let stride = row_bytes.checked_add(1)?;
+    if !data.len().is_multiple_of(stride) {
+        return None;
+    }
+    let rows = data.len() / stride;
+    let out_len = row_bytes.checked_mul(rows)?;
+    if out_len as u64 > max_limit {
+        return None;
+    }
+    let mut out = Vec::with_capacity(out_len);
+    for r in 0..rows {
+        let filter = data[r * stride];
+        let src = &data[r * stride + 1..(r + 1) * stride];
+        let row_start = out.len();
+        out.resize(row_start + row_bytes, 0);
+        for i in 0..row_bytes {
+            let raw = src[i];
+            let left = if i >= bpp { out[row_start + i - bpp] } else { 0 };
+            let up = if r > 0 { out[row_start - row_bytes + i] } else { 0 };
+            let up_left = if r > 0 && i >= bpp {
+                out[row_start - row_bytes + i - bpp]
+            } else {
+                0
+            };
+            let val = match filter {
+                0 => raw,
+                1 => raw.wrapping_add(left),
+                2 => raw.wrapping_add(up),
+                3 => raw.wrapping_add((((left as u16) + (up as u16)) / 2) as u8),
+                4 => {
+                    let p = (left as i32) + (up as i32) - (up_left as i32);
+                    let pa = (p - left as i32).abs();
+                    let pb = (p - up as i32).abs();
+                    let pc = (p - up_left as i32).abs();
+                    let pr = if pa <= pb && pa <= pc {
+                        left
+                    } else if pb <= pc {
+                        up
+                    } else {
+                        up_left
+                    };
+                    raw.wrapping_add(pr)
+                }
+                _ => return None,
+            };
+            out[row_start + i] = val;
+        }
+    }
+    Some(out)
+}
+
+/// TIFF Predictor 2 (Horizontal Differencing, 8bit) の逆変換を行う
+fn decode_tiff_predictor2(data: &mut [u8], colors: usize, bpc: usize, columns: usize) -> bool {
+    if bpc != 8 || colors == 0 || columns == 0 {
+        return false;
+    }
+    let row_bytes = match columns.checked_mul(colors) {
+        Some(v) if v > 0 => v,
+        _ => return false,
+    };
+    if !data.len().is_multiple_of(row_bytes) {
+        return false;
+    }
+    for row in data.chunks_exact_mut(row_bytes) {
+        for i in colors..row_bytes {
+            row[i] = row[i].wrapping_add(row[i - colors]);
+        }
+    }
+    true
+}
+
+/// PDFストリームを展開する（`FlateDecode` は `DecodeParms` 付きを含め `take(limit + 1)` でストリーミング展開し OOM を防止）
 fn decompress_pdf_stream_with_limit(
     stream: &lopdf::Stream,
     filters: &[String],
@@ -341,10 +426,9 @@ fn decompress_pdf_stream_with_limit(
         return Ok(stream.content.clone());
     }
 
-    // 単一 FlateDecode の場合は lopdf の無制限展開を避け、take(max_limit + 1) でストリーミング展開する
+    // 単一 FlateDecode（DecodeParms 有無問わず）は lopdf の無制限展開を避け、take(max_limit + 1) でストリーミング展開する
     if filters.len() == 1
         && (filters[0].eq_ignore_ascii_case("FlateDecode") || filters[0].eq_ignore_ascii_case("Fl"))
-        && !stream.dict.has(b"DecodeParms")
     {
         use std::io::Read;
         let mut decoder = flate2::read::ZlibDecoder::new(Cursor::new(&stream.content));
@@ -358,6 +442,48 @@ fn decompress_pdf_stream_with_limit(
                 max_size: max_limit,
             });
         }
+
+        if let Ok(parms_obj) = stream.dict.get(b"DecodeParms") {
+            let parms_dict = match parms_obj {
+                lopdf::Object::Dictionary(d) => Some(d),
+                lopdf::Object::Array(arr) => arr.first().and_then(|o| o.as_dict().ok()),
+                _ => None,
+            };
+            if let Some(parms) = parms_dict {
+                let predictor = parms
+                    .get(b"Predictor")
+                    .and_then(|o| o.as_i64())
+                    .unwrap_or(1);
+                let colors = parms
+                    .get(b"Colors")
+                    .and_then(|o| o.as_i64())
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                let bpc = parms
+                    .get(b"BitsPerComponent")
+                    .and_then(|o| o.as_i64())
+                    .unwrap_or(8)
+                    .max(1) as usize;
+                let columns = parms
+                    .get(b"Columns")
+                    .and_then(|o| o.as_i64())
+                    .unwrap_or(1)
+                    .max(1) as usize;
+
+                if (10..=15).contains(&predictor) {
+                    return decode_png_predictor(&buffer, colors, bpc, columns, max_limit)
+                        .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)));
+                } else if predictor == 2 {
+                    if !decode_tiff_predictor2(&mut buffer, colors, bpc, columns) {
+                        return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
+                    }
+                    return Ok(buffer);
+                } else if predictor != 1 {
+                    return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
+                }
+            }
+        }
+
         return Ok(buffer);
     }
 
@@ -522,7 +648,7 @@ fn unpack_sub_byte_samples(
     }
     let bpc = bits_per_component as usize;
     let row_bytes = width.saturating_mul(bpc).div_ceil(8);
-    if data.len() != row_bytes.saturating_mul(height) {
+    if data.len() < row_bytes.saturating_mul(height) {
         return None;
     }
     let mask = ((1u16 << bpc) - 1) as u8;
@@ -633,40 +759,95 @@ fn decode_raw_pdf_pixels(
         let buf = image::GrayImage::from_raw(w, h, gray)
             .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
         Ok(DynamicImage::ImageLuma8(buf))
-    } else if decompressed.len() >= pixel_count.saturating_mul(3) {
-        let mut rgb = decompressed;
-        rgb.truncate(pixel_count.saturating_mul(3));
-        let buf = image::RgbImage::from_raw(w, h, rgb)
-            .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
-        Ok(DynamicImage::ImageRgb8(buf))
-    } else if decompressed.len() >= pixel_count {
-        let mut gray = decompressed;
-        gray.truncate(pixel_count);
-        if inverted {
-            for px in &mut gray {
-                *px = 255 - *px;
-            }
-        }
-        let buf = image::GrayImage::from_raw(w, h, gray)
-            .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
-        Ok(DynamicImage::ImageLuma8(buf))
-    } else if decompressed.len() >= pixel_count.saturating_mul(4) {
-        let mut rgb = Vec::with_capacity(pixel_count * 3);
-        let cmyk_slice = &decompressed[..pixel_count.saturating_mul(4)];
-        let (chunks, _) = cmyk_slice.as_chunks::<4>();
-        for chunk in chunks {
-            let (c, m, y, k) = if inverted {
-                (255 - chunk[0], 255 - chunk[1], 255 - chunk[2], 255 - chunk[3])
-            } else {
-                (chunk[0], chunk[1], chunk[2], chunk[3])
-            };
-            rgb.extend_from_slice(&cmyk_to_rgb(c, m, y, k));
-        }
-        let buf = image::RgbImage::from_raw(w, h, rgb)
-            .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
-        Ok(DynamicImage::ImageRgb8(buf))
     } else {
-        Err(CoreError::NoValidImages(PathBuf::from(entry_name)))
+        // /ColorSpace の明示指定を優先し、未指定時は CMYK(4) -> RGB(3) -> Gray(1) の順で判定する
+        let explicit_channels = dict
+            .get(b"ColorSpace")
+            .ok()
+            .and_then(|o| resolve_pdf_obj(doc, o))
+            .and_then(|obj| match obj {
+                lopdf::Object::Name(n) => Some(n.as_slice()),
+                lopdf::Object::Array(arr) => arr
+                    .first()
+                    .and_then(|o| resolve_pdf_obj(doc, o))
+                    .and_then(|o| match o {
+                        lopdf::Object::Name(n) => Some(n.as_slice()),
+                        _ => None,
+                    }),
+                _ => None,
+            })
+            .and_then(|name| {
+                if name.eq_ignore_ascii_case(b"DeviceCMYK") || name.eq_ignore_ascii_case(b"CMYK") {
+                    Some(4usize)
+                } else if name.eq_ignore_ascii_case(b"DeviceRGB")
+                    || name.eq_ignore_ascii_case(b"RGB")
+                {
+                    Some(3usize)
+                } else if name.eq_ignore_ascii_case(b"DeviceGray")
+                    || name.eq_ignore_ascii_case(b"G")
+                {
+                    Some(1usize)
+                } else {
+                    None
+                }
+            });
+
+        let channels = explicit_channels.unwrap_or_else(|| {
+            if decompressed.len() == pixel_count.saturating_mul(4) {
+                4
+            } else if decompressed.len() == pixel_count.saturating_mul(3) {
+                3
+            } else if decompressed.len() == pixel_count {
+                1
+            } else if decompressed.len() >= pixel_count.saturating_mul(4) {
+                4
+            } else if decompressed.len() >= pixel_count.saturating_mul(3) {
+                3
+            } else if decompressed.len() >= pixel_count {
+                1
+            } else {
+                0
+            }
+        });
+
+        match channels {
+            4 if decompressed.len() >= pixel_count.saturating_mul(4) => {
+                let mut rgb = Vec::with_capacity(pixel_count * 3);
+                let cmyk_slice = &decompressed[..pixel_count.saturating_mul(4)];
+                let (chunks, _) = cmyk_slice.as_chunks::<4>();
+                for chunk in chunks {
+                    let (c, m, y, k) = if inverted {
+                        (255 - chunk[0], 255 - chunk[1], 255 - chunk[2], 255 - chunk[3])
+                    } else {
+                        (chunk[0], chunk[1], chunk[2], chunk[3])
+                    };
+                    rgb.extend_from_slice(&cmyk_to_rgb(c, m, y, k));
+                }
+                let buf = image::RgbImage::from_raw(w, h, rgb)
+                    .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
+                Ok(DynamicImage::ImageRgb8(buf))
+            }
+            3 if decompressed.len() >= pixel_count.saturating_mul(3) => {
+                let mut rgb = decompressed;
+                rgb.truncate(pixel_count.saturating_mul(3));
+                let buf = image::RgbImage::from_raw(w, h, rgb)
+                    .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
+                Ok(DynamicImage::ImageRgb8(buf))
+            }
+            1 if decompressed.len() >= pixel_count => {
+                let mut gray = decompressed;
+                gray.truncate(pixel_count);
+                if inverted {
+                    for px in &mut gray {
+                        *px = 255 - *px;
+                    }
+                }
+                let buf = image::GrayImage::from_raw(w, h, gray)
+                    .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
+                Ok(DynamicImage::ImageLuma8(buf))
+            }
+            _ => Err(CoreError::NoValidImages(PathBuf::from(entry_name))),
+        }
     }
 }
 

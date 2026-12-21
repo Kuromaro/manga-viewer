@@ -390,8 +390,12 @@ fn extract_video_thumbnail_bytes_inner(
                 }
             }
 
-            // AVCC または Annex B を判定して NAL に分解
-            let nals = if packet_data.len() > 4 && packet_data[0..4].starts_with(&[0, 0, 0, 1]) {
+            // AVCC または Annex B（4バイト/3バイト開始コード）を判定して NAL に分解
+            let is_annex_b = (packet_data.len() > 4 && packet_data.starts_with(&[0, 0, 0, 1]))
+                || (packet_data.len() > 3
+                    && packet_data.starts_with(&[0, 0, 1])
+                    && extradata_bytes.is_empty());
+            let nals = if is_annex_b {
                 rust_h264::nal::parse_annex_b(packet_data)
             } else {
                 parse_avcc_to_nals_with_len_size(packet_data, nal_len_size)

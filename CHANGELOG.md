@@ -4,6 +4,22 @@
 
 ## [Unreleased]
 
+## [v2.7.1] - 2026-12-21
+
+### 🔒 安全性・信頼性向上 (`manga-core` `v5.1.2`)
+- **Windows `Mmap` 共有モード契約の厳格化**: `open_file_for_shared_read` を `FILE_SHARE_READ` のみ（`share_mode(1)`）へ修正し、`extract_first_zip_video_range` も経由するよう統一して外部変更・トランケート時の未定義動作リスクを解消しました。
+- **PDF デコード安全性・正確性の改善**: `FlateDecode` + `DecodeParms`（PNG Predictor 10..=15 / TIFF Predictor 2 / Predictor 1）の上限付きストリーミング展開対応、8bit `DeviceCMYK` 色化け修正と画素値検証テスト強化、サブバイト画像の末尾パディング許容、`/SMask` 付き PDF サムネイルの白背景アルファ合成統一を行いました。
+- **ソリッド 7z・単体動画・ZIP / EPUB の堅牢化**: ソリッド 7z の退避済みページ再要求時リトライと全ブロック横断 512MB キャッシュ退避、うごイラ 7z の偽 `ZipBombDetected` 回避、`extract_single_video_range` の空読み出しアンダーフロー修正、全 `zip.by_name` のエラー変換統一、EPUB Fast/Full モード間の表紙 `spine` 判定統一、`get_dimensions_batch_with_cancel` の `MAX_IMAGE_PIXELS` 検証統一を行いました。
+- **`redb` ストア・ライブラリ管理の整合性強化**: `FolderRedbStore` の `write_lock` 徹底・`remove_many` ロック範囲短縮、`REDB_WEAK_STORES` 同期、`remove_keys_by_folder_hash_in_cache` による実パス削除および未ロード `.redb` 無効化対応、`rename_book_item` のファイル名・拡張子グループ・symlink 検証強化、外部リネーム時の `BookSettings`（`file_size` / `modified_time` フィンガープリント）自動引き継ぎ対応、インポート一時ファイル名衝突防止と symlink 保護、`delete_book_with_cache` / `ShelfWatcher` の `symlink_metadata` 対応、重複検出の巻数ガード改善、ルートパス正規化保護を行いました。
+
+### 🐛 バグ修正・パフォーマンス改善
+- **GPU テクスチャリーク解消と `O(1)` LRU キャッシュ化**: `TextureGcQueue` の上限超過時直接ドロップ切り捨てを廃止して `Window::drop_image` で段階解放するよう変更し、`ManagedImageCache` を世代番号付き償却 `O(1)` LRU へ刷新しました。
+- **うごイラ・WMF 動画再生の安定化**: うごイラの 512 MiB メモリ予算超過時に面積比ダウンスケールを行うよう修正し、エラー時の `is_buffering` 固着を解消しました。WMF 再生でも PTS 逆行時のペーシング基準リセット、一時停止中の余剰フレーム送信抑止、`CURRENTMEDIATYPECHANGED` エラー伝播、サムネイル抽出時の二重縮小回避を実装しました。
+- **本棚・リーダー・設定・UI の改善**:
+  - 本棚: 可視範囲サムネイル優先デバウンス飢餓の解消、`ThumbnailReadyEvent` の `batch_gen` 照合、重複検出の `all_books` 変更競合・`is_checking_duplicates` 固着解消、事前生成の二重カウント防止、リネーム後の選択追従・候補抑制フラグ追加、D&D の部分失敗再同期・`OpenFirstDirectly` 選択復元・同名/symlink 衝突検出、監視イベントの単体動画メタデータ・選択追従、ドロップダウン背景の透過抑止。
+  - リーダー: `auto_left_second_page == false` 時の保存済み `front_matter` 復元、`PageSpread::Single` のフル幅デコード化、寸法スキャン完了時・リサイズ時の再プリフェッチ、`spawn_book_store_update` の FIFO 直列化、`render` での `AppConfig` 全体クローン廃止。
+  - 設定・OS 連携・共通 UI: `save_and_close` の `cache_dir_changed` 非同期化・失敗時ロールバック、`refresh_cache_size` の競合ガード、マルチモニタ混在 DPI での個別モニタ DPI 復元（`GetDpiForMonitor`）、`is_own_window_minimized()` の `HWND` キャッシュ、欠落履歴クリーンアップのロック外 I/O 化、固定テーマ時のレジストリ参照抑止、`Mitchell` `Resizer` の `thread_local!` 再利用、`TextInput` の左方向選択スクロール追従・IME 状態解除・`Ctrl+Alt` 非干渉化、モーダル背景の中クリック/サイドボタン遮断、トースト通知の最大幅・省略対応。
+
 ## [v2.7.0] - 2026-12-21
 
 ### ✨ 新機能・UI/UX 改善

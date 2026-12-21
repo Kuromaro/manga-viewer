@@ -5,12 +5,12 @@ use std::sync::Arc;
 use gpui::{RenderImage, Window};
 use parking_lot::Mutex;
 
-/// ウィンドウ最小化等で `drain` が停止した際に無制限なメモリ蓄積を防ぐ上限
-const MAX_PENDING_GC_IMAGES: usize = 128;
+/// 1フレームの `drain(window)` で解放する最大テクスチャ枚数（直接ドロップせず段階的に `Window::drop_image` を呼ぶ）
+const MAX_GC_DRAIN_PER_FRAME: usize = 128;
 
 /// GPUI の DirectX 11 テクスチャアトラスから破棄済み `RenderImage` を確実に解放するための回収キュー。
 /// `Window::drop_image` はメイン UI スレッドかつ `&mut Window` が必要であるため、退避画像をここへ積み
-/// 毎フレーム `drain(window)` で一括解放する。
+/// 毎フレーム `drain(window)` で `Window::drop_image` 経由で解放する。
 #[derive(Clone, Default)]
 pub struct TextureGcQueue {
     pending: Arc<Mutex<VecDeque<Arc<RenderImage>>>>,
@@ -21,34 +21,27 @@ impl TextureGcQueue {
         Self::default()
     }
 
-    /// 破棄予定の画像を回収キューへ積む（上限超過時は古い要素から直接ドロップしメモリ枯渇を防止）
+    /// 破棄予定の画像を回収キューへ積む（直接ドロップせず必ず `drain(window)` 経由で解放する）
     pub fn push(&self, img: Arc<RenderImage>) {
         let mut guard = self.pending.lock();
         guard.push_back(img);
-        if guard.len() > MAX_PENDING_GC_IMAGES {
-            let excess = guard.len() - MAX_PENDING_GC_IMAGES;
-            guard.drain(0..excess);
-        }
     }
 
     /// 複数枚の画像をまとめて回収キューへ積む
     pub fn push_all<I: IntoIterator<Item = Arc<RenderImage>>>(&self, images: I) {
         let mut guard = self.pending.lock();
         guard.extend(images);
-        if guard.len() > MAX_PENDING_GC_IMAGES {
-            let excess = guard.len() - MAX_PENDING_GC_IMAGES;
-            guard.drain(0..excess);
-        }
     }
 
-    /// 溜まった画像を `Window::drop_image` 経由で GPU アトラスから解放する
+    /// 溜まった画像を `Window::drop_image` 経由で GPU アトラスから段階解放する
     pub fn drain(&self, window: &mut Window) {
-        let items = {
+        let items: Vec<Arc<RenderImage>> = {
             let mut guard = self.pending.lock();
             if guard.is_empty() {
                 return;
             }
-            std::mem::take(&mut *guard)
+            let count = guard.len().min(MAX_GC_DRAIN_PER_FRAME);
+            guard.drain(0..count).collect()
         };
         for img in items {
             let _ = window.drop_image(img);
@@ -62,11 +55,12 @@ impl TextureGcQueue {
     }
 }
 
-/// 容量上限付きの LRU 画像キャッシュ。退避・削除・クリア時に必ず `TextureGcQueue` へ画像を渡す。
+/// 容量上限付きの O(1) LRU 画像キャッシュ。退避・削除・クリア時に必ず `TextureGcQueue` へ画像を渡す。
 pub struct ManagedImageCache<K> {
     capacity: usize,
-    map: HashMap<K, Arc<RenderImage>>,
-    order: VecDeque<K>,
+    map: HashMap<K, (Arc<RenderImage>, u64)>,
+    order: VecDeque<(K, u64)>,
+    next_gen: u64,
     gc: TextureGcQueue,
 }
 
@@ -76,6 +70,7 @@ impl<K: Eq + Hash + Clone> ManagedImageCache<K> {
             capacity: capacity.max(1),
             map: HashMap::new(),
             order: VecDeque::new(),
+            next_gen: 0,
             gc,
         }
     }
@@ -85,31 +80,44 @@ impl<K: Eq + Hash + Clone> ManagedImageCache<K> {
     }
 
     pub fn get(&mut self, key: &K) -> Option<Arc<RenderImage>> {
-        let val = self.map.get(key).cloned()?;
-        self.touch(key);
+        let gen = self.bump_gen();
+        let entry = self.map.get_mut(key)?;
+        entry.1 = gen;
+        let val = Arc::clone(&entry.0);
+        self.order.push_back((key.clone(), gen));
+        self.compact_order_if_needed();
         Some(val)
     }
 
     pub fn peek(&self, key: &K) -> Option<&Arc<RenderImage>> {
-        self.map.get(key)
+        self.map.get(key).map(|(img, _)| img)
     }
 
     pub fn insert(&mut self, key: K, img: Arc<RenderImage>) {
-        if let Some(old) = self.map.insert(key.clone(), img) {
+        let gen = self.bump_gen();
+        if let Some((old, _)) = self.map.insert(key.clone(), (img, gen)) {
             self.gc.push(old);
-            self.touch(&key);
+            self.order.push_back((key, gen));
+            self.compact_order_if_needed();
             return;
         }
-        self.order.push_back(key);
+        self.order.push_back((key, gen));
         while self.map.len() > self.capacity {
-            if let Some(evicted_key) = self.order.pop_front() {
-                if let Some(evicted_img) = self.map.remove(&evicted_key) {
-                    self.gc.push(evicted_img);
+            if let Some((evicted_key, evicted_gen)) = self.order.pop_front() {
+                let is_current = self
+                    .map
+                    .get(&evicted_key)
+                    .is_some_and(|(_, cur_gen)| *cur_gen == evicted_gen);
+                if is_current {
+                    if let Some((evicted_img, _)) = self.map.remove(&evicted_key) {
+                        self.gc.push(evicted_img);
+                    }
                 }
             } else {
                 break;
             }
         }
+        self.compact_order_if_needed();
     }
 
     /// アンカーから遠い順に間引きする（リーダー先読みキャッシュ用）
@@ -123,26 +131,25 @@ impl<K: Eq + Hash + Clone> ManagedImageCache<K> {
         let mut keys: Vec<K> = self.map.keys().cloned().collect();
         keys.sort_by_key(|k| dist_fn(k));
         for k in keys.into_iter().skip(max_keep) {
-            if let Some(img) = self.map.remove(&k) {
+            if let Some((img, _)) = self.map.remove(&k) {
                 self.gc.push(img);
             }
-            self.order.retain(|x| x != &k);
         }
+        self.compact_order_if_needed();
     }
 
     pub fn clear(&mut self) {
         if self.map.is_empty() {
             return;
         }
-        let images = self.map.drain().map(|(_, v)| v);
+        let images = self.map.drain().map(|(_, (v, _))| v);
         self.gc.push_all(images);
         self.order.clear();
     }
 
     pub fn remove(&mut self, key: &K) -> bool {
-        if let Some(img) = self.map.remove(key) {
+        if let Some((img, _)) = self.map.remove(key) {
             self.gc.push(img);
-            self.order.retain(|k| k != key);
             true
         } else {
             false
@@ -155,20 +162,32 @@ impl<K: Eq + Hash + Clone> ManagedImageCache<K> {
         if old_key == &new_key {
             return;
         }
-        let Some(img) = self.map.remove(old_key) else {
+        let Some((img, _)) = self.map.remove(old_key) else {
             self.remove(&new_key);
             return;
         };
-        self.order.retain(|k| k != old_key);
-        if let Some(existing_new) = self.map.insert(new_key.clone(), img) {
+        let gen = self.bump_gen();
+        if let Some((existing_new, _)) = self.map.insert(new_key.clone(), (img, gen)) {
             self.gc.push(existing_new);
         }
-        self.touch(&new_key);
+        self.order.push_back((new_key, gen));
+        self.compact_order_if_needed();
     }
 
-    fn touch(&mut self, key: &K) {
-        self.order.retain(|k| k != key);
-        self.order.push_back(key.clone());
+    fn bump_gen(&mut self) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.next_gen
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        let limit = self.capacity.saturating_mul(8).saturating_add(64);
+        if self.order.len() > limit {
+            self.order.retain(|(k, g)| {
+                self.map
+                    .get(k)
+                    .is_some_and(|(_, cur_gen)| *cur_gen == *g)
+            });
+        }
     }
 }
 

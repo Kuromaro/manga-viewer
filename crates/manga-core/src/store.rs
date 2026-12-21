@@ -54,6 +54,14 @@ pub struct BookSettings {
     /// 2回目以降の冒頭解析・画像解凍をスキップしてザッピングを高速化
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub front_matter: Option<FrontMatterSpec>,
+
+    /// 外部リネーム時の自動引き継ぎ用ファイルサイズ（未保存時は None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
+
+    /// 外部リネーム時の自動引き継ぎ用最終更新日時（UNIX秒、未保存時は None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_time: Option<u64>,
 }
 
 /// キャッシュされた書籍メタデータ
@@ -116,6 +124,8 @@ pub struct ThumbnailPutRecord<'a> {
 /// `manga-thumb://` プロトコルからの並列読み取りは Mutex ロック待ちゼロで動作します。
 pub struct FolderRedbStore {
     db: Database,
+    /// 実ファイルシステム上の元パス（小文字正規化キーではなく実パスで削除を行うため保持）
+    db_path: PathBuf,
     /// 書き込みトランザクション直列化ロック (MV-065)
     write_lock: Mutex<()>,
     /// オンメモリ索引: thumb_key -> CachedBookMeta
@@ -230,6 +240,7 @@ impl FolderRedbStore {
 
         Ok(Self {
             db,
+            db_path: db_path.to_path_buf(),
             write_lock: Mutex::new(()),
             entries: RwLock::new(entries),
         })
@@ -430,6 +441,18 @@ impl FolderRedbStore {
             return results;
         }
 
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let to_store: Vec<(String, Option<u64>)> = if let Ok(map) = self.entries.read() {
+            to_store
+                .into_iter()
+                .filter(|(k, _)| map.contains_key(k))
+                .collect()
+        } else {
+            return results;
+        };
+        if to_store.is_empty() {
+            return results;
+        }
         if let Ok(write_txn) = self.db.begin_write() {
             let ok = if let Ok(mut dhashes) = write_txn.open_table(DHASH_TABLE) {
                 for (k, opt_h) in &to_store {
@@ -463,6 +486,7 @@ impl FolderRedbStore {
         if keys.is_empty() {
             return Ok(0);
         }
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let write_txn = self.db.begin_write().map_err(to_io_err)?;
         let mut removed_count = 0;
         {
@@ -479,10 +503,9 @@ impl FolderRedbStore {
                 let _ = settings_table.remove(key.as_str());
             }
         }
-        let mut map_guard = self.entries.write().ok();
         write_txn.commit().map_err(to_io_err)?;
 
-        if let Some(ref mut map) = map_guard {
+        if let Ok(mut map) = self.entries.write() {
             for key in keys {
                 map.remove(key);
             }
@@ -647,6 +670,27 @@ impl FolderRedbStore {
             .collect()
     }
 
+    /// `BOOK_SETTINGS_TABLE` の全エントリ（キーと設定値）を返す
+    pub fn book_settings_entries(&self) -> Vec<(String, BookSettings)> {
+        let Ok(read_txn) = self.db.begin_read() else {
+            return Vec::new();
+        };
+        let Ok(table) = read_txn.open_table(BOOK_SETTINGS_TABLE) else {
+            return Vec::new();
+        };
+        let Ok(iter) = table.iter() else {
+            return Vec::new();
+        };
+        iter.flatten()
+            .filter_map(|item| {
+                let key = item.0.value().to_string();
+                let text = std::str::from_utf8(item.1.value()).ok()?;
+                let settings: BookSettings = toml::from_str(text).ok()?;
+                Some((key, settings))
+            })
+            .collect()
+    }
+
     /// オンメモリ索引（`thumb_key -> CachedBookMeta`）への参照を返す
     pub fn entries(&self) -> &RwLock<HashMap<String, CachedBookMeta>> {
         &self.entries
@@ -664,6 +708,7 @@ impl FolderRedbStore {
     /// 書籍固有の設定・解析キャッシュを保存
     pub fn set_book_settings(&self, thumb_key: &str, settings: &BookSettings) -> CoreResult<()> {
         let text = toml::to_string(settings).map_err(to_io_err)?;
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let write_txn = self.db.begin_write().map_err(to_io_err)?;
         {
             let mut table = write_txn.open_table(BOOK_SETTINGS_TABLE).map_err(to_io_err)?;
@@ -678,6 +723,7 @@ impl FolderRedbStore {
     where
         F: FnOnce(&mut BookSettings),
     {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let write_txn = self.db.begin_write().map_err(to_io_err)?;
         let mut settings = {
             let table = write_txn.open_table(BOOK_SETTINGS_TABLE).map_err(to_io_err)?;
@@ -871,26 +917,37 @@ pub fn remove_redb_file(db_path: &Path) {
     }
 }
 
-/// キャッシュディレクトリ内の全 redb ファイルをレジストリからアンロードする
+/// キャッシュディレクトリ内の全 redb ファイルをレジストリ（強参照・弱参照とも）からアンロードする
 pub fn clear_cache_stores(cache_dir: &Path) -> CoreResult<()> {
+    let norm_cache = normalize_store_key(cache_dir);
     let registry = REDB_STORES.get_or_init(|| RwLock::new(HashMap::new()));
     let mut map = registry.write().map_err(|_| {
         CoreError::Io(std::io::Error::other(
             "Failed to lock redb store registry for clear_cache",
         ))
     })?;
-    let norm_cache = normalize_store_key(cache_dir);
     map.retain(|k, _| !k.starts_with(&norm_cache));
+    drop(map);
+    if let Some(weak_reg) = REDB_WEAK_STORES.get() {
+        if let Ok(mut wmap) = weak_reg.write() {
+            wmap.retain(|k, _| !k.starts_with(&norm_cache));
+        }
+    }
     Ok(())
 }
 
-/// 指定した folder_hash に一致するストアをオンメモリレジストリから検索し、指定キー群を一括削除。空になった場合はファイルを削除する
-pub fn remove_keys_by_folder_hash(folder_hash: &str, keys: &[String]) {
+/// 指定した folder_hash に一致するストアをレジストリ（必要なら `cache_dir` 配下の未ロード `.redb` も開いて）から検索し、指定キー群を一括削除。空になった場合は実パスでファイルを削除する
+pub fn remove_keys_by_folder_hash_in_cache(
+    cache_dir: Option<&Path>,
+    folder_hash: &str,
+    keys: &[String],
+) {
     if keys.is_empty() {
         return;
     }
     let expected_file = format!("{}.redb", folder_hash);
-    let targets: Vec<(PathBuf, Arc<FolderRedbStore>)> = if let Some(registry) = REDB_STORES.get() {
+    let mut targets: Vec<(PathBuf, Arc<FolderRedbStore>)> = if let Some(registry) = REDB_STORES.get()
+    {
         if let Ok(map) = registry.read() {
             map.iter()
                 .filter(|(k, _)| k.file_name().and_then(|n| n.to_str()) == Some(&expected_file))
@@ -903,9 +960,19 @@ pub fn remove_keys_by_folder_hash(folder_hash: &str, keys: &[String]) {
         Vec::new()
     };
 
+    if targets.is_empty() {
+        if let Some(cd) = cache_dir {
+            let db_path = cd.join(&expected_file);
+            if let Some(store) = get_existing_redb_store(&db_path) {
+                targets.push((normalize_store_key(&db_path), store));
+            }
+        }
+    }
+
     for (p, store) in targets {
         let path_lock = get_path_open_lock(&p);
         let _guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let real_path = store.db_path.clone();
         let _ = store.remove_many(keys);
         if store.is_empty() {
             drop(store);
@@ -919,11 +986,16 @@ pub fn remove_keys_by_folder_hash(folder_hash: &str, keys: &[String]) {
                     wmap.remove(&p);
                 }
             }
-            if p.exists() {
-                let _ = fs::remove_file(&p);
+            if real_path.exists() {
+                let _ = fs::remove_file(&real_path);
             }
         }
     }
+}
+
+/// 指定した folder_hash に一致するストアをオンメモリレジストリから検索し、指定キー群を一括削除。空になった場合はファイルを削除する
+pub fn remove_keys_by_folder_hash(folder_hash: &str, keys: &[String]) {
+    remove_keys_by_folder_hash_in_cache(None, folder_hash, keys);
 }
 
 /// 挿入順（FIFO）で上限管理する汎用オンメモリ一時キャッシュ

@@ -76,8 +76,8 @@ fn save_single_image_pdf(path: &Path, img_stream: lopdf::Stream) {
 
 #[test]
 fn test_open_manga_archive() {
-    let temp_zip = create_test_zip();
-    let archive = MangaArchive::open(temp_zip.path()).unwrap();
+    let temp_zip = create_test_zip().into_temp_path();
+    let archive = MangaArchive::open(&temp_zip).unwrap();
 
     assert_eq!(archive.page_count(), 2);
     assert_eq!(archive.entries()[0].name, "page01.png");
@@ -195,8 +195,9 @@ fn test_open_ugoira_archive() {
     zip_writer.write_all(json_content.as_bytes()).unwrap();
 
     zip_writer.finish().unwrap();
+    let temp_path = temp_file.into_temp_path();
 
-    let archive = MangaArchive::open(temp_file.path()).unwrap();
+    let archive = MangaArchive::open(&temp_path).unwrap();
     assert_eq!(archive.page_count(), 2);
 
     let ugoira = archive.ugoira_metadata().expect("うごイラメタデータが存在すること");
@@ -217,8 +218,8 @@ fn test_open_ugoira_archive() {
 
 #[test]
 fn test_open_empty_zero_byte_zip_returns_no_valid_images() {
-    let temp_file = NamedTempFile::new().unwrap();
-    let err = MangaArchive::open(temp_file.path()).err().unwrap();
+    let temp_path = NamedTempFile::new().unwrap().into_temp_path();
+    let err = MangaArchive::open(&temp_path).err().unwrap();
     assert!(matches!(err, CoreError::NoValidImages(_)));
 }
 
@@ -235,16 +236,17 @@ fn test_zip_bomb_detection_blocks_oversized_entry() {
         zip_writer.write_all(&zeroes).unwrap();
     }
     zip_writer.finish().unwrap();
+    let temp_path = temp_file.into_temp_path();
 
-    let archive = MangaArchive::open(temp_file.path()).unwrap();
+    let archive = MangaArchive::open(&temp_path).unwrap();
     assert_eq!(archive.page_count(), 1);
     let err = archive.extract_page_bytes(0).err().unwrap();
     assert!(matches!(err, CoreError::ZipBombDetected { max_size, .. } if max_size == MAX_ENTRY_UNCOMPRESSED_SIZE));
 
-    let fast_err = MangaArchive::extract_first_image_fast(temp_file.path()).err().unwrap();
+    let fast_err = MangaArchive::extract_first_image_fast(&temp_path).err().unwrap();
     assert!(matches!(fast_err, CoreError::ZipBombDetected { max_size, .. } if max_size == MAX_ENTRY_UNCOMPRESSED_SIZE));
 
-    let inspect_err = MangaArchive::inspect_and_generate_fast_thumbnail(temp_file.path(), 240, 340).err().unwrap();
+    let inspect_err = MangaArchive::inspect_and_generate_fast_thumbnail(&temp_path, 240, 340).err().unwrap();
     assert!(matches!(inspect_err, CoreError::ZipBombDetected { max_size, .. } if max_size == MAX_ENTRY_UNCOMPRESSED_SIZE));
 }
 
@@ -261,14 +263,15 @@ fn test_large_entry_up_to_200mb_is_allowed() {
         zip_writer.write_all(&zeroes).unwrap();
     }
     zip_writer.finish().unwrap();
+    let temp_path = temp_file.into_temp_path();
 
-    let archive = MangaArchive::open(temp_file.path()).unwrap();
+    let archive = MangaArchive::open(&temp_path).unwrap();
     assert_eq!(archive.page_count(), 1);
 
     let extracted = archive.extract_page_bytes(0).unwrap();
     assert_eq!(extracted.len(), 100 * 1024 * 1024);
 
-    let first = MangaArchive::extract_first_image_fast(temp_file.path()).unwrap();
+    let first = MangaArchive::extract_first_image_fast(&temp_path).unwrap();
     assert_eq!(first.len(), 100 * 1024 * 1024);
 }
 
@@ -591,6 +594,9 @@ fn test_pdf_form_xobject_inherited_resources_multi_image_and_cmyk() {
     assert_eq!(archive.page_count(), 1);
     let bytes = archive.extract_page_bytes(0).unwrap();
     assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+    let decoded = image::load_from_memory(&bytes).unwrap().into_rgb8();
+    assert_eq!(decoded.dimensions(), (1, 1));
+    assert_eq!(decoded.get_pixel(0, 0).0, [0, 255, 255]);
 }
 
 #[test]
@@ -944,8 +950,8 @@ fn test_pdf_owner_restricted_and_user_password_encryption() {
 
 #[test]
 fn test_get_dimensions_batch_with_cancel() {
-    let temp_zip = create_test_zip();
-    let archive = MangaArchive::open(temp_zip.path()).unwrap();
+    let temp_zip = create_test_zip().into_temp_path();
+    let archive = MangaArchive::open(&temp_zip).unwrap();
 
     let token = AtomicBool::new(true);
     let res = archive.get_dimensions_batch_with_cancel(&[0, 1], Some(&token)).unwrap();
@@ -1114,8 +1120,8 @@ fn test_is_macos_system_entry_backslash() {
 
 #[test]
 fn test_prefetch_page_and_cover_served_signal() {
-    let temp_zip = create_test_zip();
-    let archive = MangaArchive::open(temp_zip.path()).unwrap();
+    let temp_zip = create_test_zip().into_temp_path();
+    let archive = MangaArchive::open(&temp_zip).unwrap();
 
     // 表紙プリフェッチと寸法同時取得
     let dim = archive

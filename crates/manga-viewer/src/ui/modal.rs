@@ -117,6 +117,15 @@ pub fn modal_backdrop(
         .on_mouse_down(MouseButton::Right, |_, _, cx| {
             cx.stop_propagation();
         })
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Forward), |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {

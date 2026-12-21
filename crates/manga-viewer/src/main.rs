@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 
 use crate::app::MangaApp;
 use crate::platform::windows::{
-    clamp_window_state, physical_to_logical_window_state, primary_display_scale_factor,
+    clamp_window_state, physical_to_logical_window_state,
     SingleInstanceGuard, MAIN_WINDOW_TITLE,
 };
 
@@ -50,23 +50,25 @@ fn main() {
     application()
         .with_assets(crate::ui::assets::EmbeddedAssets)
         .run(move |cx: &mut App| {
-            // GPUI の DPI 初期化後にモニタ情報を取得し、対象 display_id と scale_factor で復元する
+            // GPUI の DPI 初期化後にモニタ情報を取得し、対象 display_id と個別モニタ DPI で復元する
             let (display_id, bounds) = if let Some(ws) = saved_window_state.as_ref() {
-                let fallback_scale = primary_display_scale_factor();
+                let cx_p = ws.x.saturating_add((ws.width as i32) / 2);
+                let cy_p = ws.y.saturating_add((ws.height as i32) / 2);
+                let target_scale = crate::platform::windows::display_scale_factor_for_point(cx_p, cy_p);
                 let displays = cx.displays();
                 let matched_display = displays.iter().find(|d| {
                     let b = d.bounds();
-                    let sx = f32::from(b.origin.x) * fallback_scale;
-                    let sy = f32::from(b.origin.y) * fallback_scale;
-                    let sw = f32::from(b.size.width) * fallback_scale;
-                    let sh = f32::from(b.size.height) * fallback_scale;
-                    let cx_p = (ws.x as f32) + (ws.width as f32) * 0.5;
-                    let cy_p = (ws.y as f32) + (ws.height as f32) * 0.5;
-                    cx_p >= sx && cx_p < sx + sw && cy_p >= sy && cy_p < sy + sh
+                    let sx = f32::from(b.origin.x) * target_scale;
+                    let sy = f32::from(b.origin.y) * target_scale;
+                    let sw = f32::from(b.size.width) * target_scale;
+                    let sh = f32::from(b.size.height) * target_scale;
+                    let cx_f = cx_p as f32;
+                    let cy_f = cy_p as f32;
+                    cx_f >= sx && cx_f < sx + sw && cy_f >= sy && cy_f < sy + sh
                 });
                 let (did, scale) = match matched_display {
-                    Some(d) => (Some(d.id()), fallback_scale),
-                    None => (None, fallback_scale),
+                    Some(d) => (Some(d.id()), target_scale),
+                    None => (None, target_scale),
                 };
                 let (lx, ly, lw, lh) = physical_to_logical_window_state(ws, scale);
                 let b = Bounds::new(

@@ -101,6 +101,13 @@ impl ShelfView {
         }
 
         if has_new_priority_uncached && self.pregen_modal.is_none() {
+            let next_pending_set: std::collections::HashSet<PathBuf> =
+                uncached_visible.iter().cloned().collect();
+            if next_pending_set == self.pending_visible_uncached {
+                return;
+            }
+            self.pending_visible_uncached = next_pending_set;
+
             // 選択中の書籍があれば先頭へ配置して最優先生成する
             prioritize_selected_path(&mut uncached_visible, selected_path.as_deref());
 
@@ -123,6 +130,7 @@ impl ShelfView {
                     return;
                 }
                 let _ = this.update(cx, |view, _| {
+                    view.pending_visible_uncached.clear();
                     if view.pregen_modal.is_some() {
                         return;
                     }
@@ -210,6 +218,8 @@ impl ShelfView {
         self.queued_thumbs.clear();
         self.queued_uncached.clear();
         self.active_priority_uncached.clear();
+        self.pending_visible_uncached.clear();
+        self.is_checking_duplicates = false;
         manga_core::store::clear_all_pending_thumbnails();
     }
 

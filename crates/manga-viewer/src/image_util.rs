@@ -65,9 +65,14 @@ fn resize_rgba_mitchell(
         panic!("ImageBuffer raw length mismatch");
     };
     let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x4);
-    let mut resizer = Resizer::new();
     let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Mitchell));
-    if resizer.resize(&src_img, &mut dst_img, &options).is_ok() {
+    thread_local! {
+        static MITCHELL_RESIZER: std::cell::RefCell<Resizer> =
+            std::cell::RefCell::new(Resizer::new());
+    }
+    let resized_ok = MITCHELL_RESIZER
+        .with(|cell| cell.borrow_mut().resize(&src_img, &mut dst_img, &options).is_ok());
+    if resized_ok {
         if let Some(buf) = ImageBuffer::from_raw(dst_w, dst_h, dst_img.into_vec()) {
             return buf;
         }

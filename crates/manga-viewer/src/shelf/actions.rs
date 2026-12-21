@@ -205,6 +205,7 @@ impl ShelfView {
 
     pub(super) fn run_duplicate_detection(&mut self, cx: &mut Context<Self>) {
         let books = self.all_books.clone();
+        let books_snapshot: Vec<PathBuf> = books.iter().map(|b| b.path.clone()).collect();
         let f_gen = self.folder_gen.load(Ordering::SeqCst);
         let folder_gen_ref = Arc::clone(&self.folder_gen);
         self.is_checking_duplicates = true;
@@ -218,6 +219,20 @@ impl ShelfView {
 
             let _ = this.update(cx, |view, cx| {
                 if folder_gen_ref.load(Ordering::SeqCst) != f_gen {
+                    view.is_checking_duplicates = false;
+                    return;
+                }
+                let unchanged = view.all_books.len() == books_snapshot.len()
+                    && view
+                        .all_books
+                        .iter()
+                        .zip(&books_snapshot)
+                        .all(|(b, p)| b.path == *p);
+                if !unchanged {
+                    // 解析中に同一フォルダ内でソート・追加・削除・リネームが発生した場合は最新状態で再実行
+                    if view.is_checking_duplicates {
+                        view.run_duplicate_detection(cx);
+                    }
                     return;
                 }
                 view.is_checking_duplicates = false;
@@ -263,6 +278,10 @@ impl ShelfView {
                 match ev {
                     TextInputEvent::Changed | TextInputEvent::CursorMoved => {
                         if let Some(rm) = &mut view.rename_modal {
+                            if rm.suppress_next_changed {
+                                rm.suppress_next_changed = false;
+                                return;
+                            }
                             rm.suggestions_dismissed = false;
                             rm.selected_suggestion_idx = 0;
                             rm.error_message = None;
@@ -361,6 +380,7 @@ impl ShelfView {
                                     }
                                 });
                                 rm.suggestions_dismissed = true;
+                                rm.suppress_next_changed = true;
                                 rm.selected_suggestion_idx = 0;
                             }
                             cx.notify();
@@ -412,6 +432,7 @@ impl ShelfView {
             existing_lower_names,
             error_message: None,
             suggestions_dismissed: false,
+            suppress_next_changed: false,
             selected_suggestion_idx: 0,
             focused: RenameFocus::Input,
         });
@@ -477,6 +498,7 @@ impl ShelfView {
                         ti.set_text(&cleaned, cx);
                     });
                     rm.suggestions_dismissed = true;
+                    rm.suppress_next_changed = true;
                     rm.focused = RenameFocus::Input;
                     let h = rm.input.read(cx).focus_handle(cx);
                     window.focus(&h, cx);
@@ -497,6 +519,7 @@ impl ShelfView {
                         }
                     });
                     rm.suggestions_dismissed = true;
+                    rm.suppress_next_changed = true;
                     rm.selected_suggestion_idx = 0;
                     let h = rm.input.read(cx).focus_handle(cx);
                     window.focus(&h, cx);
@@ -565,10 +588,18 @@ impl ShelfView {
                             .position(|&idx| self.all_books[idx].path == new_path)
                         {
                             self.selected_index = Some(new_pos);
+                            let cols = self.last_columns.max(1);
+                            self.scroll_handle
+                                .scroll_to_item(new_pos / cols, ScrollStrategy::Nearest);
+                        } else {
+                            self.selected_index = None;
                         }
                         self.rename_modal = None;
                         self.rename_sub = None;
                         self.text_context_menu = None;
+                        if self.pregen_modal.is_none() {
+                            self.resume_thumbnail_batch_if_needed();
+                        }
                         self.focus(window, cx);
                         self.notify_toast(
                             format!("名前を変更しました: {}", new_file_name),
@@ -700,17 +731,25 @@ impl ShelfView {
         }
 
         let mut conflicts = Vec::new();
-        if let Some(target) = &self.folder {
-            let existing: HashSet<String> = self
-                .all_books
+        let mut seen_drop_names: HashSet<String> = HashSet::new();
+        let existing: HashSet<String> = if self.folder.is_some() {
+            self.all_books
                 .iter()
                 .map(|b| b.file_name.to_lowercase())
-                .collect();
-            for p in &external_files {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if existing.contains(&name.to_lowercase()) || target.join(name).exists() {
-                        conflicts.push(name.to_string());
-                    }
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        for p in &external_files {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                let lower = name.to_lowercase();
+                let exists_on_target = self
+                    .folder
+                    .as_ref()
+                    .is_some_and(|target| target.join(name).symlink_metadata().is_ok());
+                let dup_in_drop = !seen_drop_names.insert(lower.clone());
+                if existing.contains(&lower) || exists_on_target || dup_in_drop {
+                    conflicts.push(name.to_string());
                 }
             }
         }
@@ -752,8 +791,8 @@ impl ShelfView {
                     if let Some(first) = modal.dropped_files.into_iter().next() {
                         if self.folder.is_none() {
                             if let Some(parent) = first.parent() {
-                                self.pending_restore_book_path = Some(first.clone());
                                 self.load_folder_internal(parent.to_path_buf(), false, cx);
+                                self.pending_restore_book_path = Some(first.clone());
                             }
                         }
                         self.emit_event(ShelfEvent::OpenBook(first), window, cx);
@@ -784,15 +823,17 @@ impl ShelfView {
                 );
 
                 let target_bg = target.clone();
+                let cache_dir_bg = self.config_manager.lock().effective_cache_dir();
                 cx.spawn_in(window, async move |this, cx| {
                     let res = cx
                         .background_executor()
                         .spawn(async move {
-                            LibraryManager::import_books_to_folder(
+                            LibraryManager::import_books_to_folder_with_cache(
                                 &files,
                                 &target_bg,
                                 move_files,
                                 overwrite,
+                                Some(&cache_dir_bg),
                             )
                         })
                         .await;
@@ -825,6 +866,14 @@ impl ShelfView {
                                     window,
                                     cx,
                                 );
+                                if let Some(folder) = view.folder.clone() {
+                                    if normalize_folder_path(&folder)
+                                        == normalize_folder_path(&target)
+                                    {
+                                        // 部分失敗時も既に追加済みのファイルを本棚へ反映する
+                                        view.load_folder_internal(folder, false, cx);
+                                    }
+                                }
                             }
                         }
                         view.focus(window, cx);

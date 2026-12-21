@@ -494,9 +494,17 @@ fn parse_epub_opf_internal<R: Read + std::io::Seek>(
             }
         }
 
-        let cover_in_spine = effective_cover_id
-            .as_ref()
-            .map(|cid| spine_idrefs.iter().any(|s| s == cid))
+        let cover_in_spine = cover_img
+            .as_deref()
+            .map(|c_path| {
+                spine_idrefs.iter().any(|idref| {
+                    manifest.get(idref).is_some_and(|item| {
+                        resolve_item_images(item, zip)
+                            .iter()
+                            .any(|img| img == c_path)
+                    })
+                })
+            })
             .unwrap_or(false);
 
         return match (cover_img, first_spine_img) {

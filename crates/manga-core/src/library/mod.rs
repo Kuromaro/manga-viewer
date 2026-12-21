@@ -171,6 +171,19 @@ impl LibraryManager {
                 }
             }
 
+            // サムネイル未生成の BOOK_SETTINGS_TABLE エントリも、フィンガープリントが記録されていればリネーム引き継ぎ対象に含める
+            for (settings_key, settings) in store.book_settings_entries() {
+                if active_keys.contains(settings_key.as_str()) {
+                    continue;
+                }
+                if let (Some(sz), Some(mt)) = (settings.file_size, settings.modified_time) {
+                    let list = orphan_by_fingerprint.entry((sz, mt)).or_default();
+                    if !list.contains(&settings_key) {
+                        list.push(settings_key);
+                    }
+                }
+            }
+
             if !orphan_by_fingerprint.is_empty() {
                 let mut unmatched_fp_counts: HashMap<(u64, u64), usize> = HashMap::new();
                 for &idx in &unmatched_indices {
@@ -732,17 +745,20 @@ impl LibraryManager {
                                 Err(_) => break,
                             };
                             match guard.as_ref() {
-                                Some(rx) => match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                                Some(rx) => match rx.try_recv() {
                                     Ok(w) => Some(Some(w)),
-                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(None),
-                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                                    Err(std::sync::mpsc::TryRecvError::Empty) => Some(None),
+                                    Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
                                 },
                                 None => None,
                             }
                         };
                         let work = match item {
                             Some(Some(w)) => w,
-                            Some(None) => continue,
+                            Some(None) => {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                continue;
+                            }
                             None => break,
                         };
                         if cancel_ref.load(std::sync::atomic::Ordering::Relaxed) != 0 {
@@ -1101,15 +1117,24 @@ impl LibraryManager {
             ))
         })?;
 
-        if new_file_name.is_empty()
-            || new_file_name == "."
-            || new_file_name == ".."
-            || new_file_name.contains('/')
-            || new_file_name.contains('\\')
-            || new_file_name.chars().any(|c| c.is_control())
-            || new_file_name.ends_with(' ')
-            || new_file_name.ends_with('.')
-        {
+        if let Err(msg) = crate::search::validate_file_name(new_file_name) {
+            if new_file_name.is_empty()
+                || new_file_name == "."
+                || new_file_name == ".."
+                || new_file_name.contains('/')
+                || new_file_name.contains('\\')
+                || new_file_name.chars().any(|c| c.is_control())
+                || new_file_name.ends_with(' ')
+                || new_file_name.ends_with('.')
+            {
+                return Err(CoreError::PathTraversalDetected(PathBuf::from(new_file_name)));
+            }
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                msg,
+            )));
+        }
+        if new_file_name == "." || new_file_name == ".." {
             return Err(CoreError::PathTraversalDetected(PathBuf::from(new_file_name)));
         }
 
@@ -1118,10 +1143,21 @@ impl LibraryManager {
             return Err(CoreError::PathTraversalDetected(target_path));
         }
 
-        // 元ファイルと異なる書庫/メディア種別への拡張子変更を拒否 (MV-058)
+        // 元ファイルと異なる書庫/メディア互換グループへの拡張子変更を拒否 (MV-058)
+        let format_group = |fmt: Option<SupportedFormat>| -> Option<u8> {
+            match fmt {
+                Some(SupportedFormat::Zip | SupportedFormat::Cbz) => Some(0),
+                Some(SupportedFormat::SevenZ | SupportedFormat::Cb7) => Some(1),
+                Some(SupportedFormat::Epub) => Some(2),
+                Some(SupportedFormat::Pdf) => Some(3),
+                Some(f) if f.is_single_video() => Some(4),
+                Some(_) => Some(5),
+                None => None,
+            }
+        };
         let old_fmt = SupportedFormat::from_path(book_path);
         let new_fmt = SupportedFormat::from_path(&target_path);
-        if old_fmt.map(|f| f.is_single_video()) != new_fmt.map(|f| f.is_single_video())
+        if format_group(old_fmt) != format_group(new_fmt)
             || (old_fmt.is_some() && new_fmt.is_none())
         {
             return Err(CoreError::Io(std::io::Error::new(
@@ -1130,20 +1166,15 @@ impl LibraryManager {
             )));
         }
 
-        // 同名ファイル（壊れたシンボリックリンクを含む）が存在する場合の上書き防止 (MV-058)
+        // 同名ファイル（壊れたシンボリックリンクや別名シンボリックリンクを含む）が存在する場合の上書き防止 (MV-058)
         if target_path.symlink_metadata().is_ok() {
-            let is_same_file = match (book_path.canonicalize(), target_path.canonicalize()) {
-                (Ok(p1), Ok(p2)) => p1 == p2,
-                _ => {
-                    book_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_lowercase())
-                        == target_path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_lowercase())
-                }
-            };
-            if !is_same_file {
+            let is_same_name_case_insensitive = book_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                == target_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase());
+            if !is_same_name_case_insensitive {
                 return Err(CoreError::Io(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     format!("リネーム先のファイル '{}' は既に存在します", new_file_name),
@@ -1225,7 +1256,7 @@ impl LibraryManager {
             (size, mtime)
         });
 
-        if book_path.exists() {
+        if book_path.symlink_metadata().is_ok() {
             fs::remove_file(book_path)?;
         }
 
@@ -1279,6 +1310,20 @@ impl LibraryManager {
         move_files: bool,
         overwrite: bool,
     ) -> CoreResult<Vec<PathBuf>> {
+        Self::import_books_to_folder_with_cache(source_paths, target_dir, move_files, overwrite, None)
+    }
+
+    /// 外部からのファイル群を本棚フォルダへインポートする（キャッシュディレクトリ指定付き）
+    /// 上書き時に未ロードの `.redb` ストアも確実に無効化できるよう `cache_dir` を渡せる。
+    pub fn import_books_to_folder_with_cache(
+        source_paths: &[PathBuf],
+        target_dir: &Path,
+        move_files: bool,
+        overwrite: bool,
+        cache_dir: Option<&Path>,
+    ) -> CoreResult<Vec<PathBuf>> {
+        static IMPORT_TMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
         if !target_dir.exists() || !target_dir.is_dir() {
             return Err(CoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -1337,20 +1382,20 @@ impl LibraryManager {
                         old_mtime,
                     ));
                 }
-                // 上書き先がシンボリックリンクの場合はリンク先外部ファイルを破壊しないよう先にリンク自体を削除 (MV-059)
-                if dest
-                    .symlink_metadata()
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
-                {
-                    let _ = fs::remove_file(&dest);
-                }
             }
 
-            let copy_atomic = |from: &Path, to: &Path| -> std::io::Result<()> {
+            let dest_is_symlink = was_existing
+                && dest
+                    .symlink_metadata()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+
+            let copy_atomic = |from: &Path, to: &Path, remove_symlink_before_rename: bool| -> std::io::Result<()> {
+                let seq = IMPORT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let tmp_name = format!(
-                    ".import_tmp_{}_{}",
+                    ".import_tmp_{}_{}_{}",
                     std::process::id(),
+                    seq,
                     to.file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_default()
@@ -1360,6 +1405,10 @@ impl LibraryManager {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(e);
                 }
+                if remove_symlink_before_rename {
+                    // コピー完了後にリンク自体を削除してから置換する（失敗時の元リンク消失を防止）
+                    let _ = fs::remove_file(to);
+                }
                 if let Err(e) = fs::rename(&tmp_path, to) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(e);
@@ -1368,16 +1417,22 @@ impl LibraryManager {
             };
 
             if move_files {
-                match fs::rename(src, &dest) {
-                    Ok(()) => {}
-                    Err(_) => {
-                        // 別ドライブ間移動などの場合は一時ファイル経由でコピー後に元ファイルを削除 (MV-059)
-                        copy_atomic(src, &dest)?;
-                        fs::remove_file(src)?;
+                if dest_is_symlink {
+                    // 上書き先がシンボリックリンクの場合はリンク先外部ファイルを破壊しないよう別ファイル経由または削除後に移動
+                    copy_atomic(src, &dest, true)?;
+                    fs::remove_file(src)?;
+                } else {
+                    match fs::rename(src, &dest) {
+                        Ok(()) => {}
+                        Err(_) => {
+                            // 別ドライブ間移動などの場合は一時ファイル経由でコピー後に元ファイルを削除 (MV-059)
+                            copy_atomic(src, &dest, false)?;
+                            fs::remove_file(src)?;
+                        }
                     }
                 }
             } else {
-                copy_atomic(src, &dest)?;
+                copy_atomic(src, &dest, dest_is_symlink)?;
             }
 
             // 上書き時は旧サムネイルキャッシュ（および同一サイズ・同一時刻だった場合の新キー）を即時削除し、古い表紙の残存や誤エイリアスを防ぐ
@@ -1398,7 +1453,11 @@ impl LibraryManager {
                 }
                 if !keys_to_invalidate.is_empty() {
                     let folder_hash = Self::get_folder_hash(target_dir);
-                    remove_keys_by_folder_hash(&folder_hash, &keys_to_invalidate);
+                    crate::store::remove_keys_by_folder_hash_in_cache(
+                        cache_dir,
+                        &folder_hash,
+                        &keys_to_invalidate,
+                    );
                 }
             }
 

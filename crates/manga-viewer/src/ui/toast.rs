@@ -68,6 +68,7 @@ pub fn render_toast(toast: &ToastState, theme: ThemeTokens) -> AnyElement {
         .absolute()
         .top(px(62.))
         .right(px(20.))
+        .max_w(px(480.))
         .px(px(14.))
         .py(px(9.))
         .rounded(px(8.))
@@ -81,6 +82,8 @@ pub fn render_toast(toast: &ToastState, theme: ThemeTokens) -> AnyElement {
         .child(icon(ic, px(15.), icon_color))
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg)
