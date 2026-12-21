@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use memmap2::Mmap;
 use sevenz_rust2::{Archive, BlockDecoder, EncoderMethod, Error as SevenZError, Password};
 
 use crate::error::{CoreError, CoreResult};
@@ -26,8 +25,8 @@ use super::zip::{parse_ugoira_metadata, read_entry_limited};
 use super::{
     get_image_dimension_from_bytes, is_macos_system_entry, is_valid_image_entry,
     is_valid_static_image_entry, is_video_entry, ArchiveImageEntry, ByteRangeSpec,
-    FastInspectResult, MangaArchive, MediaRangeResult, MediaType, SharedMmap, UgoiraMetadata,
-    VideoPreviewRangeResult, MAX_ENTRY_UNCOMPRESSED_SIZE,
+    FastInspectResult, MangaArchive, MediaRangeResult, MediaType, SharedArchiveData,
+    UgoiraMetadata, VideoPreviewRangeResult, MAX_ENTRY_UNCOMPRESSED_SIZE,
     MAX_METADATA_UNCOMPRESSED_SIZE, MAX_VIDEO_UNCOMPRESSED_SIZE,
 };
 
@@ -59,17 +58,17 @@ pub(crate) struct SevenZEntryLocation {
     pub uncompressed_size: u64,
 }
 
-/// 64KB チャンクごとに `cancel_flag` を検査する中断対応 `Cursor<SharedMmap>` ラッパー
+/// 64KB チャンクごとに `cancel_flag` を検査する中断対応 `Cursor<SharedArchiveData>` ラッパー
 struct CancellableSharedMmapCursor {
-    inner: Cursor<SharedMmap>,
+    inner: Cursor<SharedArchiveData>,
     cancel_flag: Arc<AtomicBool>,
 }
 
 impl CancellableSharedMmapCursor {
     #[inline]
-    fn new(mmap: Arc<Mmap>, cancel_flag: Arc<AtomicBool>) -> Self {
+    fn new(data: SharedArchiveData, cancel_flag: Arc<AtomicBool>) -> Self {
         Self {
-            inner: Cursor::new(SharedMmap(mmap)),
+            inner: Cursor::new(data),
             cancel_flag,
         }
     }
@@ -305,7 +304,7 @@ impl Drop for WorkerExitGuard {
 /// 開かれた 7z / CB7 アーカイブの内部状態
 pub(crate) struct SevenZArchiveState {
     path: PathBuf,
-    mmap: Arc<Mmap>,
+    mmap: SharedArchiveData,
     archive: Arc<Archive>,
     entry_locations: Vec<SevenZEntryLocation>,
     /// `block_index` -> (`archive_file_index` -> `page_index`)
@@ -486,7 +485,7 @@ impl SevenZArchiveState {
         }
 
         let mut cursor =
-            CancellableSharedMmapCursor::new(Arc::clone(&self.mmap), Arc::clone(&self.cancel_flag));
+            CancellableSharedMmapCursor::new(self.mmap.clone(), Arc::clone(&self.cancel_flag));
         let bytes = extract_single_entry_from_block_cancellable(
             &self.archive,
             &mut cursor,
@@ -553,7 +552,7 @@ impl SevenZArchiveState {
                 }
             } else {
                 let mut cursor = CancellableSharedMmapCursor::new(
-                    Arc::clone(&self.mmap),
+                    self.mmap.clone(),
                     Arc::clone(&self.cancel_flag),
                 );
                 if let Ok(header_bytes) = extract_entry_prefix_from_block(
@@ -637,7 +636,7 @@ impl SevenZArchiveState {
                 let slot_clone = Arc::clone(slot);
                 let all_slots_clone = self.solid_block_slots.clone();
                 let target_map_clone = Arc::clone(target_map);
-                let mmap_clone = Arc::clone(&self.mmap);
+                let mmap_clone = self.mmap.clone();
                 let archive_clone = Arc::clone(&self.archive);
                 let cached_bytes_clone = Arc::clone(&self.cached_bytes_total);
                 let max_cache_clone = Arc::clone(&self.max_solid_cache_bytes);
@@ -722,7 +721,7 @@ struct SolidBlockWorkerArgs {
     initial_target_page: usize,
     pause_window: Duration,
     path: PathBuf,
-    mmap: Arc<Mmap>,
+    mmap: SharedArchiveData,
     archive: Arc<Archive>,
     target_map: Arc<HashMap<usize, usize>>,
     slot: Arc<SolidBlockSlot>,
@@ -1296,13 +1295,13 @@ fn extract_ugoira_json_and_cache_solid_block<R: Read + Seek>(
 /// メモリマップ上の 7z / CB7 アーカイブを開き、ヘッダー情報からエントリ一覧と内部状態を構築する
 pub(crate) fn open_sevenz_archive(
     path: &Path,
-    mmap: &Arc<Mmap>,
+    mmap: &SharedArchiveData,
 ) -> CoreResult<(
     Vec<ArchiveImageEntry>,
     SevenZArchiveState,
     Option<UgoiraMetadata>,
 )> {
-    let mut cursor = Cursor::new(SharedMmap(Arc::clone(mmap)));
+    let mut cursor = Cursor::new(mmap.clone());
     let archive = Archive::read_with_memory_limit(
         &mut cursor,
         &Password::empty(),
@@ -1408,7 +1407,7 @@ pub(crate) fn open_sevenz_archive(
                 .copied()
                 .map(|cnt| cnt > 1)
                 .unwrap_or(false);
-            let mut json_cursor = Cursor::new(SharedMmap(Arc::clone(mmap)));
+            let mut json_cursor = Cursor::new(mmap.clone());
             if is_solid_json_block {
                 let empty_map = HashMap::new();
                 let target_map = raw_block_maps.get(bi).unwrap_or(&empty_map);
@@ -1458,7 +1457,7 @@ pub(crate) fn open_sevenz_archive(
 
     let state = SevenZArchiveState {
         path: path.to_path_buf(),
-        mmap: Arc::clone(mmap),
+        mmap: mmap.clone(),
         archive: Arc::new(archive),
         entry_locations,
         block_page_map,

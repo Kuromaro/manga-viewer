@@ -442,8 +442,7 @@ pub fn resolve_preview_cache_dir(custom_dir: Option<&Path>, default_dir: &Path) 
 }
 
 pub fn is_unc_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    s.starts_with("\\\\") || s.starts_with("//")
+    manga_core::is_unc_path(path)
 }
 
 /// サードパーティクレート一覧をパッケージ名・バージョン・ライセンス・説明で絞り込む（スペース区切り AND 対応）

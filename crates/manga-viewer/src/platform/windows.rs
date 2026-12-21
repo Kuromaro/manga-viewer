@@ -565,12 +565,11 @@ pub fn is_drive_available(path: &Path) -> bool {
     true
 }
 
-/// 履歴フォルダ群から削除済み（かつドライブ接続中）のパスを抽出する（UNC はタイムアウト回避のため先行除外）
+/// 履歴フォルダ群から削除済み（かつドライブ接続中）のパスを抽出する（UNC・リモートドライブはタイムアウト回避のため先行除外）
 pub fn find_missing_recent_folders(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut missing = Vec::new();
     for path in paths {
-        let is_unc = path.to_string_lossy().starts_with("\\\\");
-        if is_unc {
+        if manga_core::is_network_path(path) {
             continue;
         }
         if !is_drive_available(path) {

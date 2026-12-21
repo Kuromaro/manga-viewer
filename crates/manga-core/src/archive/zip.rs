@@ -3,7 +3,6 @@
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
-use std::sync::Arc;
 
 use memmap2::Mmap;
 use serde::Deserialize;
@@ -14,8 +13,9 @@ use crate::naming::natural_compare;
 use super::{
     epub, is_macos_system_entry, is_valid_image_entry, is_valid_static_image_entry, is_video_entry,
     resolve_byte_range, ArchiveImageEntry, ByteRangeSpec, FastInspectResult, MediaRangeResult,
-    MediaType, SharedMmap, SupportedFormat, UgoiraFrame, UgoiraMetadata, VideoPreviewRangeResult,
-    MAX_ENTRY_UNCOMPRESSED_SIZE, MAX_METADATA_UNCOMPRESSED_SIZE, MAX_VIDEO_UNCOMPRESSED_SIZE,
+    MediaType, SharedArchiveData, SupportedFormat, UgoiraFrame, UgoiraMetadata,
+    VideoPreviewRangeResult, MAX_ENTRY_UNCOMPRESSED_SIZE, MAX_METADATA_UNCOMPRESSED_SIZE,
+    MAX_NETWORK_ARCHIVE_BYTES, MAX_VIDEO_UNCOMPRESSED_SIZE,
 };
 
 /// ZIP エントリの物理配置情報（Stored エントリのゼロコピー範囲切り出し用）
@@ -57,14 +57,14 @@ pub fn map_zip_error(err: ::zip::result::ZipError, path: &Path) -> CoreError {
 
 /// Stored ZIP エントリのバイトスライスを Mmap から安全に参照する
 #[inline]
-pub fn stored_entry_slice(mmap: &Mmap, loc: ZipEntryLocation) -> Option<&[u8]> {
+pub fn stored_entry_slice(data: &[u8], loc: ZipEntryLocation) -> Option<&[u8]> {
     if !loc.is_stored {
         return None;
     }
     let start = usize::try_from(loc.data_start).ok()?;
     let len = usize::try_from(loc.uncompressed_size).ok()?;
     let end = start.checked_add(len)?;
-    mmap.get(start..end)
+    data.get(start..end)
 }
 
 /// ZIP エントリから物理展開上限（take(limit + 1)）付きで安全にバイト列を読み出す共通ヘルパー
@@ -91,7 +91,7 @@ pub fn read_entry_limited<R: Read>(
 
 pub(crate) type OpenedZipArchive = (
     Vec<ArchiveImageEntry>,
-    ZipArchive<Cursor<SharedMmap>>,
+    ZipArchive<Cursor<SharedArchiveData>>,
     Option<UgoiraMetadata>,
 );
 
@@ -99,10 +99,10 @@ pub(crate) type OpenedZipArchive = (
 /// （オープン時の全ページ Local File Header へのランダムシークを完全排除）
 pub(crate) fn open_zip_archive_cached(
     path: &Path,
-    mmap: &Arc<Mmap>,
+    data: &SharedArchiveData,
     is_epub: bool,
 ) -> CoreResult<OpenedZipArchive> {
-    let cursor = Cursor::new(SharedMmap(Arc::clone(mmap)));
+    let cursor = Cursor::new(data.clone());
     let mut zip = ZipArchive::new(cursor)?;
 
     let mut entries = Vec::new();
@@ -456,12 +456,12 @@ pub fn extract_first_zip_video_range(
     range: Option<ByteRangeSpec>,
 ) -> CoreResult<Option<VideoPreviewRangeResult>> {
     let file = super::open_file_for_shared_read(path)?;
-    if file.metadata()?.len() == 0 {
+    let file_size = file.metadata()?.len();
+    if file_size == 0 {
         return Ok(None);
     }
-    // SAFETY: `open_file_for_shared_read` により Windows 上では `FILE_SHARE_READ` のみで開き、
-    // 外部プロセスからの同時変更・トランケートを防止している。
-    let mmap = unsafe { Mmap::map(&file)? };
+    let mmap =
+        SharedArchiveData::from_file(path, file, file_size, MAX_NETWORK_ARCHIVE_BYTES)?;
     let mut zip = ZipArchive::new(Cursor::new(&mmap[..]))?;
 
     let target_name = zip

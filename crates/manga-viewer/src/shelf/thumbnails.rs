@@ -150,11 +150,25 @@ impl ShelfView {
                     let b_gen = batch_gen_ref.fetch_add(1, Ordering::SeqCst) + 1;
                     view.queued_uncached.clear();
                     view.active_priority_uncached.clear();
-                    let mut targets = Vec::with_capacity(priority_targets.len());
+                    let mut targets: Vec<manga_core::BatchThumbnailTarget> =
+                        Vec::with_capacity(priority_targets.len());
+                    let book_meta_map: std::collections::HashMap<&Path, (u64, u64)> = view
+                        .all_books
+                        .iter()
+                        .map(|b| (b.path.as_path(), (b.file_size, b.modified_time)))
+                        .collect();
                     for p in priority_targets {
                         if view.queued_uncached.insert(p.clone()) {
                             view.active_priority_uncached.insert(p.clone());
-                            targets.push(p);
+                            let (file_size, modified_time) = book_meta_map
+                                .get(p.as_path())
+                                .copied()
+                                .unwrap_or((0, 0));
+                            targets.push(manga_core::BatchThumbnailTarget {
+                                path: p,
+                                file_size,
+                                modified_time,
+                            });
                         }
                     }
                     // 表示優先ターゲットに続けて残りの未生成本もバックグラウンド継続させる
@@ -168,7 +182,11 @@ impl ShelfView {
                             && !view.failed_thumbs.contains(&book.path)
                             && view.queued_uncached.insert(book.path.clone())
                         {
-                            targets.push(book.path.clone());
+                            targets.push(manga_core::BatchThumbnailTarget {
+                                path: book.path.clone(),
+                                file_size: book.file_size,
+                                modified_time: book.modified_time,
+                            });
                         }
                     }
                     if !targets.is_empty() {
@@ -179,7 +197,7 @@ impl ShelfView {
                             batch_gen_ref,
                             is_reader_active: reader_active,
                             cache_dir,
-                            uncached_paths: targets,
+                            uncached_targets: targets,
                             tx: thumb_tx,
                         });
                     }
@@ -251,7 +269,7 @@ impl ShelfView {
     ) {
         let cache_dir = self.effective_cache_dir();
         let mut initial_cached = Vec::new();
-        let mut uncached_paths = Vec::new();
+        let mut uncached_targets = Vec::new();
 
         // 初期表示の高速化のため、先頭64冊のみキャッシュ済みサムネイルを即ロードし、
         // それ以降のキャッシュ済み本はスクロール時のオンデマンドロードに委ねる
@@ -271,7 +289,11 @@ impl ShelfView {
             } else if !self.failed_thumbs.contains(&book.path)
                 && self.queued_uncached.insert(book.path.clone())
             {
-                uncached_paths.push(book.path.clone());
+                uncached_targets.push(manga_core::BatchThumbnailTarget {
+                    path: book.path.clone(),
+                    file_size: book.file_size,
+                    modified_time: book.modified_time,
+                });
             }
         }
 
@@ -285,10 +307,10 @@ impl ShelfView {
             );
         }
 
-        if !uncached_paths.is_empty() {
+        if !uncached_targets.is_empty() {
             self.active_priority_uncached.clear();
-            for p in uncached_paths.iter().take(INITIAL_CACHED_PRELOAD) {
-                self.active_priority_uncached.insert(p.clone());
+            for t in uncached_targets.iter().take(INITIAL_CACHED_PRELOAD) {
+                self.active_priority_uncached.insert(t.path.clone());
             }
             spawn_uncached_thumbnail_generator(UncachedThumbnailJob {
                 folder_gen: f_gen,
@@ -297,7 +319,7 @@ impl ShelfView {
                 batch_gen_ref,
                 is_reader_active: reader_active,
                 cache_dir,
-                uncached_paths,
+                uncached_targets,
                 tx: thumb_tx,
             });
         }

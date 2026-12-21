@@ -62,8 +62,11 @@ impl ShelfWatcher {
                                         shelf_events.push(ShelfChangeEvent::Upserted(path));
                                     }
                                 }
-                                Err(_) => {
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                                     shelf_events.push(ShelfChangeEvent::Removed(path));
+                                }
+                                Err(_) => {
+                                    // ネットワーク瞬断・アクセス拒否など一時エラーは誤削除しない
                                 }
                                 _ => {}
                             }

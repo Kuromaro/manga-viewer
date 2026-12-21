@@ -8,6 +8,63 @@ use manga_core::{BookNameParser, LibraryManager, MangaBookItem, ShelfChangeEvent
 
 use super::ShelfView;
 
+enum WatcherMessage {
+    WatchFailed,
+    Batch {
+        needs_rescan: bool,
+        removed: Vec<PathBuf>,
+        upserted: Vec<ResolvedUpsert>,
+    },
+}
+
+struct ResolvedUpsert {
+    path: PathBuf,
+    file_size: u64,
+    modified_time: u64,
+}
+
+fn resolve_watcher_events(events: Vec<ShelfChangeEvent>) -> WatcherMessage {
+    let mut needs_rescan = false;
+    let mut removed = Vec::new();
+    let mut upserted = Vec::new();
+
+    for ev in events {
+        match ev {
+            ShelfChangeEvent::RescanRequired => {
+                needs_rescan = true;
+                break;
+            }
+            ShelfChangeEvent::Removed(p) => {
+                removed.push(p);
+            }
+            ShelfChangeEvent::Upserted(p) => {
+                if let Ok(meta) = std::fs::metadata(&p) {
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let modified_time = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    upserted.push(ResolvedUpsert {
+                        path: p,
+                        file_size: meta.len(),
+                        modified_time,
+                    });
+                }
+            }
+        }
+    }
+
+    WatcherMessage::Batch {
+        needs_rescan,
+        removed,
+        upserted,
+    }
+}
+
 impl ShelfView {
     pub(super) fn restart_watcher(&mut self, folder: PathBuf, f_gen: u64, cx: &mut Context<Self>) {
         if let Some(stop) = self.watcher_stop.take() {
@@ -17,9 +74,10 @@ impl ShelfView {
         self.watcher_stop = Some(Arc::clone(&stop));
         let folder_gen_ref = Arc::clone(&self.folder_gen);
 
-        let (tx, rx) = flume::unbounded::<Vec<ShelfChangeEvent>>();
+        let (tx, rx) = flume::unbounded::<WatcherMessage>();
         std::thread::spawn(move || {
             let Ok(watcher) = ShelfWatcher::watch(&folder) else {
+                let _ = tx.send(WatcherMessage::WatchFailed);
                 return;
             };
             while !stop.load(Ordering::Relaxed) && folder_gen_ref.load(Ordering::SeqCst) == f_gen {
@@ -27,21 +85,44 @@ impl ShelfView {
                     .receiver()
                     .recv_timeout(std::time::Duration::from_millis(300))
                 {
-                    if !events.is_empty() && tx.send(events).is_err() {
-                        break;
+                    if !events.is_empty() {
+                        let msg = resolve_watcher_events(events);
+                        if tx.send(msg).is_err() {
+                            break;
+                        }
                     }
                 }
             }
         });
 
         cx.spawn(async move |this, cx| {
-            while let Ok(events) = rx.recv_async().await {
+            while let Ok(msg) = rx.recv_async().await {
                 let ok = this
                     .update(cx, |view, cx| {
                         if view.folder_gen.load(Ordering::SeqCst) != f_gen {
                             return;
                         }
-                        view.apply_watcher_events(events, cx);
+                        match msg {
+                            WatcherMessage::WatchFailed => {
+                                view.pending_toast = Some((
+                                    "このフォルダの自動更新は無効です（F5で手動更新）".to_string(),
+                                    false,
+                                ));
+                                cx.notify();
+                            }
+                            WatcherMessage::Batch {
+                                needs_rescan,
+                                removed,
+                                upserted,
+                            } => {
+                                view.apply_resolved_watcher_batch(
+                                    needs_rescan,
+                                    removed,
+                                    upserted,
+                                    cx,
+                                );
+                            }
+                        }
                     })
                     .is_ok();
                 if !ok {
@@ -52,9 +133,11 @@ impl ShelfView {
         .detach();
     }
 
-    pub(super) fn apply_watcher_events(
+    fn apply_resolved_watcher_batch(
         &mut self,
-        events: Vec<ShelfChangeEvent>,
+        needs_rescan: bool,
+        removed: Vec<PathBuf>,
+        upserted: Vec<ResolvedUpsert>,
         cx: &mut Context<Self>,
     ) {
         if self.is_importing_drop {
@@ -70,36 +153,22 @@ impl ShelfView {
             return;
         }
 
-        let mut needs_rescan = false;
-        let mut changed = false;
-        let mut upserted_paths = Vec::new();
-
-        for ev in events {
-            match ev {
-                ShelfChangeEvent::RescanRequired => {
-                    needs_rescan = true;
-                    break;
-                }
-                ShelfChangeEvent::Removed(p) => {
-                    let before = self.all_books.len();
-                    self.all_books.retain(|b| b.path != p);
-                    if self.all_books.len() != before {
-                        self.thumbnails.remove(&p);
-                        self.failed_thumbs.remove(&p);
-                        self.queued_thumbs.remove(&p);
-                        self.queued_uncached.remove(&p);
-                        changed = true;
-                    }
-                }
-                ShelfChangeEvent::Upserted(p) => {
-                    upserted_paths.push(p);
-                }
-            }
-        }
-
         if needs_rescan {
             self.reload_current_folder(cx);
             return;
+        }
+
+        let mut changed = false;
+        for p in removed {
+            let before = self.all_books.len();
+            self.all_books.retain(|b| b.path != p);
+            if self.all_books.len() != before {
+                self.thumbnails.remove(&p);
+                self.failed_thumbs.remove(&p);
+                self.queued_thumbs.remove(&p);
+                self.queued_uncached.remove(&p);
+                changed = true;
+            }
         }
 
         let prev_selected_path = self
@@ -108,55 +177,47 @@ impl ShelfView {
             .and_then(|idx| self.all_books.get(idx))
             .map(|b| b.path.clone());
 
-        for p in upserted_paths {
-            if let Ok(meta) = std::fs::metadata(&p) {
-                if !meta.is_file() {
-                    continue;
-                }
-                let file_name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let modified_time = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let unchanged = self.all_books.iter().any(|b| {
-                    b.path == p && b.file_size == meta.len() && b.modified_time == modified_time
-                });
-                if unchanged {
-                    continue;
-                }
-                self.thumbnails.remove(&p);
-                self.failed_thumbs.remove(&p);
-                self.queued_thumbs.remove(&p);
-                self.queued_uncached.remove(&p);
-                let is_video = manga_core::SupportedFormat::from_path(&p)
-                    .is_some_and(manga_core::SupportedFormat::is_single_video);
-                let item = MangaBookItem {
-                    path: p.clone(),
-                    file_name: file_name.clone(),
-                    metadata: BookNameParser::parse_fast(&file_name),
-                    file_size: meta.len(),
-                    modified_time,
-                    page_count: if is_video { Some(1) } else { None },
-                    media_type: if is_video {
-                        manga_core::MediaType::Video as u8
-                    } else {
-                        0
-                    },
-                    thumbnail_path: None,
-                    cover_dhash: None,
-                };
-                if let Some(slot) = self.all_books.iter_mut().find(|b| b.path == p) {
-                    *slot = item;
-                } else {
-                    self.all_books.push(item);
-                }
-                changed = true;
+        for upsert in upserted {
+            let p = upsert.path;
+            let file_name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let unchanged = self.all_books.iter().any(|b| {
+                b.path == p
+                    && b.file_size == upsert.file_size
+                    && b.modified_time == upsert.modified_time
+            });
+            if unchanged {
+                continue;
             }
+            self.thumbnails.remove(&p);
+            self.failed_thumbs.remove(&p);
+            self.queued_thumbs.remove(&p);
+            self.queued_uncached.remove(&p);
+            let is_video = manga_core::SupportedFormat::from_path(&p)
+                .is_some_and(manga_core::SupportedFormat::is_single_video);
+            let item = MangaBookItem {
+                path: p.clone(),
+                file_name: file_name.clone(),
+                metadata: BookNameParser::parse_fast(&file_name),
+                file_size: upsert.file_size,
+                modified_time: upsert.modified_time,
+                page_count: if is_video { Some(1) } else { None },
+                media_type: if is_video {
+                    manga_core::MediaType::Video as u8
+                } else {
+                    0
+                },
+                thumbnail_path: None,
+                cover_dhash: None,
+            };
+            if let Some(slot) = self.all_books.iter_mut().find(|b| b.path == p) {
+                *slot = item;
+            } else {
+                self.all_books.push(item);
+            }
+            changed = true;
         }
 
         if changed {

@@ -12,10 +12,10 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 ## 🌟 Key Features
 
 ### 1. Fast, Low-Resource Design for Large Libraries & HDDs
-- **Zero-copy memory mapping (`memmap2`), lazy indexing & instant release**  
-  Opens large archives and PDFs quickly without exhausting memory. For ZIP files, only the Central Directory is parsed on open, and resources are released immediately in the background when returning to the shelf (`close_book`).
+- **Zero-copy memory mapping (`memmap2`), NAS-safe buffered reads, lazy indexing & instant release**  
+  Opens large archives and PDFs quickly on local drives without exhausting memory. For ZIP files, only the Central Directory is parsed on open, and resources are released immediately in the background when returning to the shelf (`close_book`). On UNC paths and mapped network drives, it automatically switches to safe buffered reads (up to 512 MB) to prevent crashes during SMB disconnects.
 - **On-demand viewport loading & progressive parallel thumbnails**  
-  Uses a variable-column virtualized scrolling grid with fixed card width and centered alignment to handle tens of thousands of books while rendering only visible rows. Includes always-visible vertical overlay scrollbars (supporting drag and track click) across the shelf, settings modal, dropdowns, and dialogs. Uncached thumbnails are generated in the background with priority for visible and selected items (up to 64 books), serialized I/O, and debouncing, updating progressively as they finish.
+  Uses a variable-column virtualized scrolling grid with fixed card width and centered alignment to handle tens of thousands of books while rendering only visible rows. Includes always-visible vertical overlay scrollbars (supporting drag and track click) across the shelf, settings modal, dropdowns, and dialogs. Uncached thumbnails are generated in a single pipeline reusing scanned metadata with a `Condvar` bounded queue, prioritizing visible and selected items (up to 64 books) with debouncing and updating progressively as they finish.
 - **Bounded worker-pool prefetch & atomic book switching**  
   Prefetches adjacent pages using a bounded worker thread pool with automatic retry. When switching to the next/previous book, the previous view is kept on screen until the new cover is ready to prevent black-screen flicker.
 
@@ -23,7 +23,7 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 - **ZIP (`.zip`) / CBZ (`.cbz`)**: Fast extraction with zero-copy mapping for standard comic archives.
 - **7z (`.7z`) / CB7 (`.cb7`)**: Pure Rust extraction via `sevenz-rust2` (cover-first priority in solid archives, cancellation-friendly zapping, AES-256 / Bzip2 / PPMd support).
 - **EPUB (`.epub`)**: Parses OPF manifests and spine order to display embedded images in the correct reading sequence.
-- **PDF (`.pdf`)**: Pure Rust direct image stream extraction via `lopdf` (supports `/Rotate`, `/Indexed`, CMYK, `/SMask` alpha compositing, and empty-password decryption).
+- **PDF (`.pdf`)**: Pure Rust direct image stream extraction via `lopdf` (supports `/Rotate`, `/Indexed`, CMYK, `/SMask` alpha compositing, empty-password decryption, and two-pass low-memory thumbnail extraction for large PDFs).
 - **Video files (`.mp4`, `.m4v`, `.webm`)**: Inline auto-loop playback via Windows Media Foundation (WMF) for both standalone files and videos inside archives. Thumbnail generation prefers Pure Rust decoding (VP8 / VP9 / H.264) and falls back to WMF capture when needed.
 - **pixiv Ugoira (`animation.json` / `ugoira.json`)**: Starts smooth auto-loop playback immediately with first-frame-first decoding and multithreaded parallel streaming.
 

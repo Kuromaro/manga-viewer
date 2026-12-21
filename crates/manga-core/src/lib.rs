@@ -22,6 +22,8 @@ pub mod layout;
 pub mod library;
 /// 書籍ファイル名のパース・自然順ソートモジュール
 pub mod naming;
+/// ネットワークパス（UNC パス / リモートドライブ）判定モジュール
+pub mod net_path;
 /// 検索クエリ解析・NG キーワードフィルタ・カテゴリ別キーワード抽出モジュール
 pub mod search;
 /// SQLite / redb 等を用いたメタデータ・サムネイルキャッシュ永続化モジュール
@@ -50,8 +52,11 @@ pub use layout::{
     get_scrubber_page_index, resolve_target_spread_from_scrubber, FrontMatterDetectionResult,
     FrontMatterSpec, ImageDimension, LayoutEngine, PageSpread, ViewMode,
 };
-pub use library::{BatchThumbnailItem, LibraryManager, MangaBookItem, SortOrder};
+pub use library::{
+    BatchThumbnailItem, BatchThumbnailTarget, LibraryManager, MangaBookItem, SortOrder,
+};
 pub use naming::{BookNameParser, ParsedBookName, natural_compare, sort_by_natural_order};
+pub use net_path::{is_network_path, is_unc_path};
 pub use search::{
     collect_rename_bracket_suggestions, extract_categorized_keywords, format_clean_book_base_name,
     format_file_size, matches_search_tokens, parse_search_tokens, sanitize_or_exclude_word,

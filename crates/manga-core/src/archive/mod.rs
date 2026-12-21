@@ -34,6 +34,8 @@ thread_local! {
 /// サムネイル JPEG エンコード品質（画質と容量・速度の最適バランス）
 const THUMBNAIL_JPEG_QUALITY: u8 = 85;
 
+/// ネットワークパスでメモリバッファへ一括読込するアーカイブサイズ上限（512MB）
+pub const MAX_NETWORK_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 /// 1エントリあたりの最大展開サイズ（静止画・アニメーションWebP・動画共通: 200MB）
 pub const MAX_ENTRY_UNCOMPRESSED_SIZE: u64 = 200 * 1024 * 1024;
 /// 動画1エントリあたりの最大展開サイズ（200MB）
@@ -325,14 +327,65 @@ pub struct VideoPreviewRangeResult {
     pub is_webm: bool,
 }
 
-/// `Arc<Mmap>` を `Cursor` で参照するためのゼロコスト・ラッパー
+/// ローカルではゼロコピー `Mmap`、ネットワークパスでは安全なメモリバッファを保持する共有データ型。
+///
+/// SMB 越しの `Mmap` はネットワーク瞬断・スリープ復帰時に in-page error でプロセス終了し得るため、
+/// UNC パスおよびリモートドライブでは `Read` ベースのバッファ読込へ切り替える。
 #[derive(Clone)]
-pub(crate) struct SharedMmap(pub Arc<Mmap>);
+pub(crate) enum SharedArchiveData {
+    Mmap(Arc<Mmap>),
+    Bytes(Arc<[u8]>),
+}
 
-impl AsRef<[u8]> for SharedMmap {
+impl SharedArchiveData {
+    pub(crate) fn from_file(
+        path: &Path,
+        file: File,
+        file_size: u64,
+        max_network_bytes: u64,
+    ) -> CoreResult<Self> {
+        if crate::is_network_path(path) {
+            if file_size > max_network_bytes {
+                return Err(CoreError::ZipBombDetected {
+                    entry_name: path.to_string_lossy().to_string(),
+                    max_size: max_network_bytes,
+                });
+            }
+            let cap = usize::try_from(file_size).unwrap_or(0);
+            let mut buf = Vec::with_capacity(cap);
+            file.take(max_network_bytes.saturating_add(1))
+                .read_to_end(&mut buf)?;
+            if buf.len() as u64 > max_network_bytes {
+                return Err(CoreError::ZipBombDetected {
+                    entry_name: path.to_string_lossy().to_string(),
+                    max_size: max_network_bytes,
+                });
+            }
+            Ok(Self::Bytes(Arc::from(buf)))
+        } else {
+            // SAFETY: `open_file_for_shared_read` により Windows 上では外部書込・削除・トランケートを OS 排他している。
+            let mmap = unsafe { Mmap::map(&file)? };
+            Ok(Self::Mmap(Arc::new(mmap)))
+        }
+    }
+}
+
+impl AsRef<[u8]> for SharedArchiveData {
     #[inline]
     fn as_ref(&self) -> &[u8] {
-        &self.0[..]
+        match self {
+            Self::Mmap(m) => &m[..],
+            Self::Bytes(b) => b,
+        }
+    }
+}
+
+impl std::ops::Deref for SharedArchiveData {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_ref()
     }
 }
 
@@ -365,10 +418,10 @@ pub(crate) fn build_image_decode_limits() -> image::Limits {
 /// アーカイブフォーマット別の内部バックエンド
 enum ArchiveBackend {
     Zip {
-        mmap: Arc<Mmap>,
+        mmap: SharedArchiveData,
         /// ページインデックス単位でオンデマンド解決・キャッシュする物理配置情報
         locations: RwLock<Vec<Option<zip::ZipEntryLocation>>>,
-        archive: Mutex<::zip::ZipArchive<Cursor<SharedMmap>>>,
+        archive: Mutex<::zip::ZipArchive<Cursor<SharedArchiveData>>>,
     },
     Pdf {
         doc: Box<lopdf::Document>,
@@ -436,11 +489,11 @@ impl MangaArchive {
             });
         }
 
-        // SAFETY: `open_file_for_shared_read` により Windows 上では外部書込・トランケートを OS 排他している。
-        let mmap = unsafe { Mmap::map(&file)? };
+        let shared_data =
+            SharedArchiveData::from_file(&path, file, file_size, MAX_NETWORK_ARCHIVE_BYTES)?;
 
         if format == Some(SupportedFormat::Pdf) {
-            let (doc, pages, entries) = pdf::open_pdf_archive(path.clone(), &mmap)?;
+            let (doc, pages, entries) = pdf::open_pdf_archive(path.clone(), &shared_data)?;
             return Ok(Self {
                 path,
                 backend: ArchiveBackend::Pdf {
@@ -455,9 +508,8 @@ impl MangaArchive {
         }
 
         if matches!(format, Some(SupportedFormat::SevenZ | SupportedFormat::Cb7)) {
-            let shared_mmap = Arc::new(mmap);
             let (entries, state, ugoira_metadata) =
-                sevenz::open_sevenz_archive(&path, &shared_mmap)?;
+                sevenz::open_sevenz_archive(&path, &shared_data)?;
             return Ok(Self {
                 path,
                 backend: ArchiveBackend::SevenZ(state),
@@ -469,15 +521,14 @@ impl MangaArchive {
         }
 
         let is_epub = format == Some(SupportedFormat::Epub);
-        let shared_mmap = Arc::new(mmap);
         let (entries, zip_archive, ugoira_metadata) =
-            zip::open_zip_archive_cached(&path, &shared_mmap, is_epub)?;
+            zip::open_zip_archive_cached(&path, &shared_data, is_epub)?;
         let page_len = entries.len();
 
         Ok(Self {
             path,
             backend: ArchiveBackend::Zip {
-                mmap: shared_mmap,
+                mmap: shared_data,
                 locations: RwLock::new(vec![None; page_len]),
                 archive: Mutex::new(zip_archive),
             },

@@ -39,6 +39,17 @@ pub struct MangaBookItem {
     pub cover_dhash: Option<String>,
 }
 
+/// 事前取得済みメタデータ付きのバッチサムネイル生成ターゲット
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchThumbnailTarget {
+    /// 書籍ファイルのパス
+    pub path: PathBuf,
+    /// ファイルサイズ（バイト）
+    pub file_size: u64,
+    /// 更新日時（UNIX エポック秒）
+    pub modified_time: u64,
+}
+
 /// バッチサムネイル生成結果の単一アイテム情報
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchThumbnailItem {
@@ -570,11 +581,55 @@ impl LibraryManager {
         )
     }
 
-    /// キャンセル判定クロージャ付きのバッチサムネイル生成
+    /// キャンセル判定クロージャ付きのバッチサムネイル生成（`fs::metadata` を内部で取得する後方互換ラッパー）
     /// - 1冊の書庫解凍に入る前に check_cancel() を確認し、中断時は残りの書庫解凍を即座に打ち切る
     /// - 別フォルダ移動による中断（CancelledFolderChanged）時は、旧フォルダの redb 再オープンを行わず一時バッファをクリーンアップする
     pub fn generate_thumbnails_batch_progressive_cancellable<F, C>(
         paths: &[PathBuf],
+        cache_dir: &Path,
+        on_item_ready: F,
+        mut check_cancel: C,
+    ) -> (HashMap<String, BatchThumbnailItem>, Vec<String>)
+    where
+        F: FnMut(&str, &BatchThumbnailItem),
+        C: FnMut() -> BatchCancelState,
+    {
+        let mut targets = Vec::with_capacity(paths.len());
+        for path in paths {
+            if check_cancel() != BatchCancelState::Continue {
+                return (HashMap::new(), Vec::new());
+            }
+            let metadata_fs = match fs::metadata(path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let file_size = metadata_fs.len();
+            let modified_time = metadata_fs
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            targets.push(BatchThumbnailTarget {
+                path: path.clone(),
+                file_size,
+                modified_time,
+            });
+        }
+        Self::generate_thumbnails_batch_with_meta_cancellable(
+            &targets,
+            cache_dir,
+            on_item_ready,
+            check_cancel,
+        )
+    }
+
+    /// 事前取得済みメタデータ（`file_size` / `modified_time`）を使用するキャンセル対応バッチサムネイル生成。
+    ///
+    /// 前処理で `fs::metadata` を再発行しないため、NAS 上の大量書籍や重複チェック前の一括生成で
+    /// SMB `stat` 往復を大幅に削減します。
+    pub fn generate_thumbnails_batch_with_meta_cancellable<F, C>(
+        targets: &[BatchThumbnailTarget],
         cache_dir: &Path,
         mut on_item_ready: F,
         mut check_cancel: C,
@@ -604,22 +659,14 @@ impl LibraryManager {
         let mut folder_cache: HashMap<PathBuf, (String, PathBuf)> = HashMap::new();
         let mut uncached: Vec<UncachedTarget> = Vec::new();
 
-        for path in paths {
+        for target in targets {
             if check_cancel() != BatchCancelState::Continue {
                 break;
             }
+            let path = &target.path;
             let path_str = path.to_string_lossy().to_string();
-            let metadata_fs = match fs::metadata(path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let file_size = metadata_fs.len();
-            let modified_time = metadata_fs
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+            let file_size = target.file_size;
+            let modified_time = target.modified_time;
 
             let folder = path.parent().unwrap_or(path).to_path_buf();
             let (folder_hash, db_path) = folder_cache
@@ -670,8 +717,12 @@ impl LibraryManager {
             });
         }
 
-        // 未キャッシュ書籍を「1スレッド逐次 I/O（HDD ヘッド局所性維持）→ 複数ワーカー並列デコード・リサイズ・直接 dHash」で処理
+        // 未キャッシュ書籍を「I/O プロデューサー（HDD:1 / ネットワーク:2）→ Condvar 有界キュー → 複数ワーカー並列デコード・リサイズ・直接 dHash」で処理
         if !uncached.is_empty() && check_cancel() == BatchCancelState::Continue {
+            use std::collections::VecDeque;
+            use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+            use std::sync::{Condvar, Mutex};
+
             enum WorkPayload {
                 ZipPrefetched(crate::archive::zip::ZipPrefetchedCover),
                 FallbackPath,
@@ -683,104 +734,212 @@ impl LibraryManager {
                 payload: WorkPayload,
             }
 
+            struct BoundedWorkQueue {
+                state: Mutex<(VecDeque<WorkItem>, bool)>,
+                not_empty: Condvar,
+                not_full: Condvar,
+                capacity: usize,
+            }
+
+            impl BoundedWorkQueue {
+                fn new(capacity: usize) -> Self {
+                    Self {
+                        state: Mutex::new((VecDeque::with_capacity(capacity), false)),
+                        not_empty: Condvar::new(),
+                        not_full: Condvar::new(),
+                        capacity: capacity.max(1),
+                    }
+                }
+
+                fn push(&self, item: WorkItem, cancel_flag: &AtomicU8) -> bool {
+                    let mut guard = match self.state.lock() {
+                        Ok(g) => g,
+                        Err(_) => return false,
+                    };
+                    while guard.0.len() >= self.capacity
+                        && !guard.1
+                        && cancel_flag.load(Ordering::Relaxed) == 0
+                    {
+                        guard = match self.not_full.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return false,
+                        };
+                    }
+                    if guard.1 || cancel_flag.load(Ordering::Relaxed) != 0 {
+                        return false;
+                    }
+                    guard.0.push_back(item);
+                    self.not_empty.notify_one();
+                    true
+                }
+
+                fn pop(&self, cancel_flag: &AtomicU8) -> Option<WorkItem> {
+                    let mut guard = self.state.lock().ok()?;
+                    loop {
+                        if cancel_flag.load(Ordering::Relaxed) != 0 {
+                            return None;
+                        }
+                        if let Some(item) = guard.0.pop_front() {
+                            self.not_full.notify_one();
+                            return Some(item);
+                        }
+                        if guard.1 {
+                            return None;
+                        }
+                        guard = self.not_empty.wait(guard).ok()?;
+                    }
+                }
+
+                fn close(&self) {
+                    if let Ok(mut guard) = self.state.lock() {
+                        guard.1 = true;
+                        self.not_empty.notify_all();
+                        self.not_full.notify_all();
+                    }
+                }
+            }
+
+            struct IoSemaphore {
+                active: Mutex<usize>,
+                cond: Condvar,
+                limit: usize,
+            }
+
+            struct IoPermit<'a> {
+                sem: &'a IoSemaphore,
+            }
+
+            impl<'a> Drop for IoPermit<'a> {
+                fn drop(&mut self) {
+                    if let Ok(mut guard) = self.sem.active.lock() {
+                        *guard = guard.saturating_sub(1);
+                        self.sem.cond.notify_one();
+                    }
+                }
+            }
+
+            impl IoSemaphore {
+                fn new(limit: usize) -> Self {
+                    Self {
+                        active: Mutex::new(0),
+                        cond: Condvar::new(),
+                        limit: limit.max(1),
+                    }
+                }
+
+                fn acquire(&self) -> Option<IoPermit<'_>> {
+                    let mut guard = self.active.lock().ok()?;
+                    while *guard >= self.limit {
+                        guard = self.cond.wait(guard).ok()?;
+                    }
+                    *guard += 1;
+                    Some(IoPermit { sem: self })
+                }
+            }
+
             let max_workers = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
                 .clamp(1, 8);
             let worker_count = max_workers.min(uncached.len());
+            let is_network = uncached
+                .first()
+                .is_some_and(|t| crate::is_network_path(&t.path));
+            let producer_count = if is_network {
+                2.min(uncached.len())
+            } else {
+                1
+            };
 
-            let cancel_flag = std::sync::atomic::AtomicU8::new(0);
-            let (work_tx, work_rx) =
-                std::sync::mpsc::sync_channel::<WorkItem>(worker_count * 2);
-            let shared_work_rx = std::sync::Mutex::new(Some(work_rx));
+            let cancel_flag = AtomicU8::new(0);
+            let work_queue = BoundedWorkQueue::new(worker_count * 2);
+            let fallback_io_sem = IoSemaphore::new(2);
+            let next_producer_idx = AtomicUsize::new(0);
+            let active_producers = AtomicUsize::new(producer_count);
+            let uncached_slots: Vec<Mutex<Option<UncachedTarget>>> = uncached
+                .into_iter()
+                .map(|t| Mutex::new(Some(t)))
+                .collect();
             let (result_tx, result_rx) =
                 std::sync::mpsc::channel::<(UncachedTarget, CoreResult<crate::FastInspectResult>)>();
 
-            let close_work_queue = || {
-                if let Ok(mut guard) = shared_work_rx.lock() {
-                    *guard = None;
-                }
-            };
-
             std::thread::scope(|scope| {
-                // 1. I/O プロデューサー（単一スレッドで順次ファイル読込し、HDD ヘッド往復を防止）
-                let cancel_ref = &cancel_flag;
-                scope.spawn(move || {
-                    for target in uncached {
-                        if cancel_ref.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-                            break;
+                // 1. I/O プロデューサー（ローカル HDD: 1スレッド逐次読込 / ネットワーク: 2スレッドでレイテンシ隠蔽）
+                for _ in 0..producer_count {
+                    let cancel_ref = &cancel_flag;
+                    let queue_ref = &work_queue;
+                    let next_idx_ref = &next_producer_idx;
+                    let active_ref = &active_producers;
+                    let slots_ref = &uncached_slots;
+                    scope.spawn(move || {
+                        loop {
+                            if cancel_ref.load(Ordering::Relaxed) != 0 {
+                                break;
+                            }
+                            let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                            let Some(slot) = slots_ref.get(idx) else {
+                                break;
+                            };
+                            let Some(target) = slot.lock().ok().and_then(|mut g| g.take()) else {
+                                continue;
+                            };
+                            let format = crate::SupportedFormat::from_path(&target.path);
+                            let payload = match format {
+                                Some(crate::SupportedFormat::Pdf)
+                                | Some(crate::SupportedFormat::Mp4)
+                                | Some(crate::SupportedFormat::M4v)
+                                | Some(crate::SupportedFormat::Webm)
+                                | Some(crate::SupportedFormat::SevenZ)
+                                | Some(crate::SupportedFormat::Cb7) => WorkPayload::FallbackPath,
+                                _ => match crate::archive::zip::prefetch_zip_cover_bytes(&target.path)
+                                {
+                                    Ok(prefetched) => WorkPayload::ZipPrefetched(prefetched),
+                                    Err(e) => WorkPayload::PrefetchErr(e),
+                                },
+                            };
+                            if !queue_ref.push(WorkItem { target, payload }, cancel_ref) {
+                                break;
+                            }
                         }
-                        let format = crate::SupportedFormat::from_path(&target.path);
-                        let payload = match format {
-                            Some(crate::SupportedFormat::Pdf)
-                            | Some(crate::SupportedFormat::Mp4)
-                            | Some(crate::SupportedFormat::M4v)
-                            | Some(crate::SupportedFormat::Webm)
-                            | Some(crate::SupportedFormat::SevenZ)
-                            | Some(crate::SupportedFormat::Cb7) => WorkPayload::FallbackPath,
-                            _ => match crate::archive::zip::prefetch_zip_cover_bytes(&target.path) {
-                                Ok(prefetched) => WorkPayload::ZipPrefetched(prefetched),
-                                Err(e) => WorkPayload::PrefetchErr(e),
-                            },
-                        };
-                        if work_tx.send(WorkItem { target, payload }).is_err() {
-                            break;
+                        if active_ref.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            queue_ref.close();
                         }
-                    }
-                    drop(work_tx);
-                });
+                    });
+                }
 
-                // 2. CPU ワーカー群（デコード・リサイズ・JPEG エンコード・RGB8 直接 dHash を並列実行）
+                // 2. CPU ワーカー群（Condvar ブロック待機・並列デコード・リサイズ・JPEG エンコード・RGB8 直接 dHash）
                 for _ in 0..worker_count {
-                    let rx_ref = &shared_work_rx;
+                    let queue_ref = &work_queue;
+                    let sem_ref = &fallback_io_sem;
                     let tx = result_tx.clone();
                     let cancel_ref = &cancel_flag;
-                    scope.spawn(move || loop {
-                        if cancel_ref.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-                            break;
-                        }
-                        let item = {
-                            let guard = match rx_ref.lock() {
-                                Ok(g) => g,
-                                Err(_) => break,
+                    scope.spawn(move || {
+                        while let Some(work) = queue_ref.pop(cancel_ref) {
+                            if cancel_ref.load(Ordering::Relaxed) != 0 {
+                                break;
+                            }
+                            let res = match work.payload {
+                                WorkPayload::ZipPrefetched(prefetched) => {
+                                    crate::archive::zip::decode_prefetched_zip_cover(
+                                        prefetched, 240, 340,
+                                    )
+                                }
+                                WorkPayload::FallbackPath => {
+                                    let _permit = sem_ref.acquire();
+                                    if cancel_ref.load(Ordering::Relaxed) != 0 {
+                                        break;
+                                    }
+                                    MangaArchive::inspect_and_generate_fast_thumbnail(
+                                        &work.target.path,
+                                        240,
+                                        340,
+                                    )
+                                }
+                                WorkPayload::PrefetchErr(e) => Err(e),
                             };
-                            match guard.as_ref() {
-                                Some(rx) => match rx.try_recv() {
-                                    Ok(w) => Some(Some(w)),
-                                    Err(std::sync::mpsc::TryRecvError::Empty) => Some(None),
-                                    Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
-                                },
-                                None => None,
+                            if tx.send((work.target, res)).is_err() {
+                                break;
                             }
-                        };
-                        let work = match item {
-                            Some(Some(w)) => w,
-                            Some(None) => {
-                                std::thread::sleep(std::time::Duration::from_millis(2));
-                                continue;
-                            }
-                            None => break,
-                        };
-                        if cancel_ref.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-                            break;
-                        }
-                        let res = match work.payload {
-                            WorkPayload::ZipPrefetched(prefetched) => {
-                                crate::archive::zip::decode_prefetched_zip_cover(
-                                    prefetched, 240, 340,
-                                )
-                            }
-                            WorkPayload::FallbackPath => {
-                                MangaArchive::inspect_and_generate_fast_thumbnail(
-                                    &work.target.path,
-                                    240,
-                                    340,
-                                )
-                            }
-                            WorkPayload::PrefetchErr(e) => Err(e),
-                        };
-                        if tx.send((work.target, res)).is_err() {
-                            break;
                         }
                     });
                 }
@@ -795,16 +954,16 @@ impl LibraryManager {
                             BatchCancelState::CancelledSameFolder => 1,
                             BatchCancelState::Continue => 0,
                         };
-                        cancel_flag.store(code, std::sync::atomic::Ordering::Relaxed);
-                        close_work_queue();
+                        cancel_flag.store(code, Ordering::Relaxed);
+                        work_queue.close();
                         break;
                     }
 
                     match result_rx.recv_timeout(std::time::Duration::from_millis(15)) {
                         Ok((target, inspect_result)) => {
                             if check_cancel() == BatchCancelState::CancelledFolderChanged {
-                                cancel_flag.store(2, std::sync::atomic::Ordering::Relaxed);
-                                close_work_queue();
+                                cancel_flag.store(2, Ordering::Relaxed);
+                                work_queue.close();
                                 break;
                             }
                             match inspect_result {

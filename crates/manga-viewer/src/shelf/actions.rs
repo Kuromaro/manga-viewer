@@ -89,11 +89,15 @@ impl ShelfView {
                 cx.notify();
             }
             DuplicatePreGenAction::StartGeneration => {
-                let targets: Vec<PathBuf> = self
+                let targets: Vec<manga_core::BatchThumbnailTarget> = self
                     .all_books
                     .iter()
                     .filter(|b| b.thumbnail_path.is_none() && !self.failed_thumbs.contains(&b.path))
-                    .map(|b| b.path.clone())
+                    .map(|b| manga_core::BatchThumbnailTarget {
+                        path: b.path.clone(),
+                        file_size: b.file_size,
+                        modified_time: b.modified_time,
+                    })
                     .collect();
 
                 if targets.is_empty() {

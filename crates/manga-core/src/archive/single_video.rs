@@ -4,8 +4,6 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use memmap2::Mmap;
-
 use crate::error::{CoreError, CoreResult};
 use super::{
     resolve_byte_range, ArchiveImageEntry, ByteRangeSpec, FastInspectResult, MediaRangeResult,
@@ -118,10 +116,14 @@ pub fn extract_single_video_thumbnail_fast(
         // 16MB〜200MB の場合のみ Mmap フォールバック（200MB超はフロントエンド video-preview へ委譲）
         drop(buf);
         if let Ok(shared_file) = super::open_file_for_shared_read(path) {
-            // SAFETY: `open_file_for_shared_read` により Windows 上では外部書込を排他している。
-            if let Ok(mmap) = unsafe { Mmap::map(&shared_file) } {
+            if let Ok(data) = super::SharedArchiveData::from_file(
+                path,
+                shared_file,
+                file_size,
+                MAX_VIDEO_UNCOMPRESSED_SIZE,
+            ) {
                 thumbnail_bytes =
-                    crate::video::extract_video_thumbnail_bytes(&mmap[..], max_width, max_height)
+                    crate::video::extract_video_thumbnail_bytes(&data[..], max_width, max_height)
                         .ok();
             }
         }

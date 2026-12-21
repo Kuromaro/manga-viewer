@@ -1,10 +1,12 @@
 //! PDF電子書籍ドキュメントバックエンド（lopdf による XObject 画像抽出方式 A）
 
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 
 use image::{DynamicImage, GenericImageView, ImageFormat};
-use memmap2::Mmap;
+use lopdf::LoadOptions;
 
 use crate::error::{CoreError, CoreResult};
 use crate::naming::natural_compare;
@@ -33,8 +35,107 @@ pub struct PdfPageImageInfo {
 
 /// PDFバイト列を読み込み、空パスワード（権限保護のみ）で自動復号する。
 /// ユーザーパスワードが必要な場合や復号に失敗した場合は `CoreError::EncryptedPdf` を返す。
-fn load_and_decrypt_pdf(bytes: &[u8], path: &Path) -> CoreResult<lopdf::Document> {
-    let mut doc = match lopdf::Document::load_mem(bytes) {
+/// PDF ロード時の単一ストリーム（オブジェクト/xref ストリーム）最大展開サイズ（64MB）
+const PDF_LOAD_MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
+/// サムネイル抽出時に 2 パス省メモリロードへ切り替えるファイルサイズ閾値（16MB）
+const PDF_TWO_PASS_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Pass 2 ロード時の対象 ID 集合（`lopdf` は `rayon` 並列パースで別スレッドから
+/// `filter_func` を呼ぶため、`thread_local!` ではなくプロセス共有 `RwLock` で保持する）。
+static PDF_KEEP_IMAGE_IDS: OnceLock<RwLock<HashSet<lopdf::ObjectId>>> = OnceLock::new();
+/// 複数ワーカースレッドが同時に Pass 2 を実行して対象 ID を上書きしないよう直列化するロック
+static PDF_PASS2_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn keep_image_ids_lock() -> &'static RwLock<HashSet<lopdf::ObjectId>> {
+    PDF_KEEP_IMAGE_IDS.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+struct KeepImageIdsGuard {
+    _serial_guard: MutexGuard<'static, ()>,
+}
+
+impl KeepImageIdsGuard {
+    fn set(ids: HashSet<lopdf::ObjectId>) -> Self {
+        let serial_guard = PDF_PASS2_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut set) = keep_image_ids_lock().write() {
+            *set = ids;
+        }
+        Self {
+            _serial_guard: serial_guard,
+        }
+    }
+}
+
+impl Drop for KeepImageIdsGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = keep_image_ids_lock().write() {
+            set.clear();
+        }
+    }
+}
+
+fn is_image_stream(stream: &lopdf::Stream) -> bool {
+    matches!(
+        stream.dict.get(b"Subtype"),
+        Ok(lopdf::Object::Name(n)) if n == b"Image"
+    )
+}
+
+/// Pass 1 用フィルタ: 全画像ストリームの本体を空にして辞書のみ保持する。
+///
+/// NOTE: `lopdf 0.46` の `load_objects_raw` は通常オブジェクトでは `filter_func` の戻り値を破棄し
+/// `&mut obj` のインプレース変更を採用する一方、`ObjStm` 内オブジェクトでは戻り値を採用する。
+/// PDF 仕様上 `ObjStm` にストリームは格納されないため、`Object::Stream` はインプレース変更のみ行い
+/// 非ストリームのみ `obj.clone()` を返すことで無駄なコピーを避ける。
+fn strip_all_image_streams_filter(
+    id: (u32, u16),
+    obj: &mut lopdf::Object,
+) -> Option<((u32, u16), lopdf::Object)> {
+    if let lopdf::Object::Stream(ref mut stream) = obj {
+        if is_image_stream(stream) {
+            stream.content = Vec::new();
+            stream.start_position = None;
+        }
+        return Some((id, lopdf::Object::Null));
+    }
+    Some((id, obj.clone()))
+}
+
+/// Pass 2 用フィルタ: `PDF_KEEP_IMAGE_IDS` に含まれる画像ストリームのみ本体を保持する
+fn keep_target_image_streams_filter(
+    id: (u32, u16),
+    obj: &mut lopdf::Object,
+) -> Option<((u32, u16), lopdf::Object)> {
+    if let lopdf::Object::Stream(ref mut stream) = obj {
+        if is_image_stream(stream) {
+            let keep = keep_image_ids_lock()
+                .read()
+                .map(|set| set.contains(&id))
+                .unwrap_or(false);
+            if !keep {
+                stream.content = Vec::new();
+                stream.start_position = None;
+            }
+        }
+        return Some((id, lopdf::Object::Null));
+    }
+    Some((id, obj.clone()))
+}
+
+fn load_pdf_with_options(
+    bytes: &[u8],
+    path: &Path,
+    filter: Option<lopdf::FilterFunc>,
+) -> CoreResult<lopdf::Document> {
+    let options = LoadOptions {
+        filter,
+        max_decompressed_size: Some(PDF_LOAD_MAX_DECOMPRESSED_SIZE),
+        ..Default::default()
+    };
+    let mut doc = match lopdf::Document::load_mem_with_options(bytes, options) {
         Ok(d) => d,
         Err(lopdf::Error::Decryption(_)) => return Err(CoreError::EncryptedPdf(path.to_path_buf())),
         Err(e) => return Err(e.into()),
@@ -43,6 +144,64 @@ fn load_and_decrypt_pdf(bytes: &[u8], path: &Path) -> CoreResult<lopdf::Document
         return Err(CoreError::EncryptedPdf(path.to_path_buf()));
     }
     Ok(doc)
+}
+
+fn load_and_decrypt_pdf(bytes: &[u8], path: &Path) -> CoreResult<lopdf::Document> {
+    load_pdf_with_options(bytes, path, None)
+}
+
+fn collect_keep_ids_for_first_page(
+    doc: &lopdf::Document,
+    first: &PdfPageImageInfo,
+) -> HashSet<lopdf::ObjectId> {
+    let mut keep_ids = HashSet::new();
+    keep_ids.insert(first.object_id);
+    if let Ok(lopdf::Object::Stream(stream)) = doc.get_object(first.object_id) {
+        if let Ok(lopdf::Object::Reference(smask_id)) = stream.dict.get(b"SMask") {
+            keep_ids.insert(*smask_id);
+        }
+    }
+    keep_ids
+}
+
+/// サムネイル抽出用に先頭ページ画像と総画像ページ数をロードする。
+/// 大容量の非暗号化 PDF では 2 パスフィルタロードを用いてピークメモリを大幅に削減する。
+fn load_first_page_doc_for_thumbnail(
+    bytes: &[u8],
+    path: &Path,
+    use_two_pass: bool,
+) -> CoreResult<(lopdf::Document, PdfPageImageInfo, u32)> {
+    if !use_two_pass {
+        let doc = load_and_decrypt_pdf(bytes, path)?;
+        let pages = collect_pdf_page_images(&doc);
+        let total = pages.len() as u32;
+        let first = pages
+            .into_iter()
+            .next()
+            .ok_or_else(|| CoreError::NoValidImages(path.to_path_buf()))?;
+        return Ok((doc, first, total));
+    }
+
+    // Pass 1: 全画像ストリーム本体を空にして辞書とページ構造のみ低メモリで取得
+    let meta_doc = load_pdf_with_options(bytes, path, Some(strip_all_image_streams_filter))?;
+    let pages = collect_pdf_page_images(&meta_doc);
+    let total = pages.len() as u32;
+    let first = pages
+        .into_iter()
+        .next()
+        .ok_or_else(|| CoreError::NoValidImages(path.to_path_buf()))?;
+
+    // 暗号化 PDF では lopdf が filter_func を無視して全読込済みのため、そのまま再利用する
+    if meta_doc.was_encrypted() {
+        return Ok((meta_doc, first, total));
+    }
+
+    // Pass 2: 先頭画像（+ SMask）のみストリーム本体を保持して再ロード
+    let keep_ids = collect_keep_ids_for_first_page(&meta_doc, &first);
+    drop(meta_doc);
+    let _guard = KeepImageIdsGuard::set(keep_ids);
+    let doc = load_pdf_with_options(bytes, path, Some(keep_target_image_streams_filter))?;
+    Ok((doc, first, total))
 }
 
 /// PDFファイルを開き、各ページの埋め込み画像エントリを収集する
@@ -1052,16 +1211,14 @@ pub fn extract_pdf_first_image_and_count_for_thumbnail(
             max_size: MAX_PDF_FILE_SIZE,
         });
     }
-    // SAFETY: `open_file_for_shared_read` により Windows 上では外部書込を排他している。
-    let mmap = unsafe { Mmap::map(&file)? };
-    let mut doc = load_and_decrypt_pdf(&mmap, path)?;
-    let pages = collect_pdf_page_images(&doc);
-    strip_pdf_image_subtypes(&mut doc, &pages);
-    let first = pages
-        .first()
-        .ok_or_else(|| CoreError::NoValidImages(path.to_path_buf()))?;
-    let extracted = extract_pdf_image_for_thumbnail(&doc, first, "page_0001")?;
-    Ok((extracted, pages.len() as u32))
+    let mmap = super::SharedArchiveData::from_file(path, file, size, super::MAX_NETWORK_ARCHIVE_BYTES)?;
+    let use_two_pass = size > PDF_TWO_PASS_THRESHOLD_BYTES;
+    let (mut doc, first, page_count) =
+        load_first_page_doc_for_thumbnail(&mmap, path, use_two_pass)?;
+    drop(mmap);
+    strip_pdf_image_subtypes(&mut doc, std::slice::from_ref(&first));
+    let extracted = extract_pdf_image_for_thumbnail(&doc, &first, "page_0001")?;
+    Ok((extracted, page_count))
 }
 
 /// PDFファイルから先頭ページの画像バイト列と総画像ページ数を抽出する
@@ -1078,22 +1235,21 @@ pub fn extract_pdf_first_image_and_count(path: &Path) -> CoreResult<(Vec<u8>, u3
             max_size: MAX_PDF_FILE_SIZE,
         });
     }
-    // SAFETY: `open_file_for_shared_read` により Windows 上では外部書込を排他している。
-    let mmap = unsafe { Mmap::map(&file)? };
-    let mut doc = load_and_decrypt_pdf(&mmap, path)?;
-    let pages = collect_pdf_page_images(&doc);
-    strip_pdf_image_subtypes(&mut doc, &pages);
-    let first = pages
-        .first()
-        .ok_or_else(|| CoreError::NoValidImages(path.to_path_buf()))?;
-    let bytes = extract_pdf_image_bytes(&doc, first, "page_0001")?;
-    Ok((bytes, pages.len() as u32))
+    let mmap = super::SharedArchiveData::from_file(path, file, size, super::MAX_NETWORK_ARCHIVE_BYTES)?;
+    let use_two_pass = size > PDF_TWO_PASS_THRESHOLD_BYTES;
+    let (mut doc, first, page_count) =
+        load_first_page_doc_for_thumbnail(&mmap, path, use_two_pass)?;
+    drop(mmap);
+    strip_pdf_image_subtypes(&mut doc, std::slice::from_ref(&first));
+    let bytes = extract_pdf_image_bytes(&doc, &first, "page_0001")?;
+    Ok((bytes, page_count))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use flate2::{write::ZlibEncoder, Compression};
+    use lopdf::dictionary;
     use std::io::Write;
 
     #[test]
@@ -1110,5 +1266,126 @@ mod tests {
         let err =
             decompress_pdf_stream_with_limit(&stream, &filters, "bomb_obj", 1024).unwrap_err();
         assert!(matches!(err, CoreError::ZipBombDetected { max_size: 1024, .. }));
+    }
+
+    #[test]
+    fn test_image_stream_filters_strip_and_keep_targets() {
+        let make_image_obj = |data: &[u8]| {
+            lopdf::Object::Stream(lopdf::Stream::new(
+                lopdf::dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 10,
+                    "Height" => 10,
+                },
+                data.to_vec(),
+            ))
+        };
+
+        let mut obj_stripped = make_image_obj(b"payload-1");
+        assert!(strip_all_image_streams_filter((1, 0), &mut obj_stripped).is_some());
+        let kept_stream = obj_stripped.as_stream().unwrap();
+        assert!(kept_stream.content.is_empty());
+        assert_eq!(kept_stream.dict.get(b"Width").unwrap().as_i64().unwrap(), 10);
+
+        let mut keep_ids = HashSet::new();
+        keep_ids.insert((2, 0));
+        let _guard = KeepImageIdsGuard::set(keep_ids);
+
+        let mut target_obj = make_image_obj(b"keep-me");
+        assert!(keep_target_image_streams_filter((2, 0), &mut target_obj).is_some());
+        assert_eq!(target_obj.as_stream().unwrap().content, b"keep-me");
+
+        let mut other_obj = make_image_obj(b"drop-me");
+        assert!(keep_target_image_streams_filter((3, 0), &mut other_obj).is_some());
+        assert!(other_obj.as_stream().unwrap().content.is_empty());
+
+        // lopdf が rayon 等の別スレッドから filter_func を呼ぶケースでも対象 ID が保持されること
+        let handle = std::thread::spawn(move || {
+            let mut cross_thread_keep = make_image_obj(b"keep-cross-thread");
+            assert!(keep_target_image_streams_filter((2, 0), &mut cross_thread_keep).is_some());
+            assert_eq!(
+                cross_thread_keep.as_stream().unwrap().content,
+                b"keep-cross-thread"
+            );
+
+            let mut cross_thread_drop = make_image_obj(b"drop-cross-thread");
+            assert!(keep_target_image_streams_filter((4, 0), &mut cross_thread_drop).is_some());
+            assert!(cross_thread_drop.as_stream().unwrap().content.is_empty());
+        });
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_two_pass_thumbnail_load_returns_first_page_and_count() {
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+
+        let make_img_id = |doc: &mut lopdf::Document, payload: &[u8]| {
+            doc.add_object(lopdf::Stream::new(
+                lopdf::dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 1,
+                    "Height" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                    "Filter" => "DCTDecode",
+                },
+                payload.to_vec(),
+            ))
+        };
+        let img1_id = make_img_id(&mut doc, &[0xFF, 0xD8, 0xFF, 0xD9]);
+        let img2_id = make_img_id(&mut doc, &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+
+        let make_page_id = |doc: &mut lopdf::Document, img_id: lopdf::ObjectId| {
+            let content_id = doc.add_object(lopdf::Stream::new(lopdf::dictionary! {}, vec![]));
+            doc.add_object(lopdf::dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Contents" => content_id,
+                "Resources" => lopdf::dictionary! {
+                    "XObject" => lopdf::dictionary! {
+                        "Im0" => img_id,
+                    },
+                },
+            })
+        };
+        let page1_id = make_page_id(&mut doc, img1_id);
+        let page2_id = make_page_id(&mut doc, img2_id);
+
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page1_id.into(), page2_id.into()],
+                "Count" => 2,
+            }),
+        );
+        let catalog_id = doc.add_object(lopdf::dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let (loaded_doc, first, total) =
+            load_first_page_doc_for_thumbnail(&pdf_bytes, Path::new("sample.pdf"), true).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(first.object_id, img1_id);
+        assert_eq!(
+            loaded_doc.get_object(img1_id).unwrap().as_stream().unwrap().content,
+            &[0xFF, 0xD8, 0xFF, 0xD9]
+        );
+        assert!(loaded_doc
+            .get_object(img2_id)
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .content
+            .is_empty());
     }
 }

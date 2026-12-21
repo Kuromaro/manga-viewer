@@ -4,6 +4,28 @@
 
 ## [Unreleased]
 
+## [v2.8.0] - 2026-12-22
+
+### ✨ 新機能・パフォーマンス改善 (`manga-core` `v5.2.0`)
+- **NAS / ネットワーク共有への耐性強化**:
+  - UNC パス（`\\` / `//`）および Windows マップ済みリモートドライブ（`GetDriveTypeW` による `DRIVE_REMOTE`）を判定する `net_path` モジュール（`is_unc_path` / `is_network_path`）を追加しました。
+  - ローカルではゼロコピー `Mmap` を維持しつつ、ネットワークパスでは `Read` ベースのメモリバッファ読込（`SharedArchiveData::Bytes`、上限 512MB）へ自動切替し、SMB 瞬断・スリープ復帰時の OS 例外（in-page error）によるクラッシュリスクを回避しました。
+  - `find_missing_recent_folders` の先行除外対象をリモートドライブへ拡張し、オフライン時の履歴誤削除・タイムアウト待ちを防止しました。
+- **初回サムネイル一括生成パイプラインの高速化**:
+  - 事前取得済みメタデータ（`file_size` / `modified_time`）を受け取る `BatchThumbnailTarget` / `generate_thumbnails_batch_with_meta_cancellable` を追加し、本棚からの生成時に重複していた `fs::metadata` 呼び出しを排除しました（既存 `&[PathBuf]` API は後方互換ラッパーとして維持）。
+  - CPU ワーカーの `try_recv` + 2ms スリープ待機を `Condvar` ベースの有界キュー（`BoundedWorkQueue`）へ置き換え、即時起床・高速キャンセルに対応しました。
+  - 非 ZIP（PDF / 7z / 動画）の同時 I/O を上限 2 に抑える軽量セマフォ（`IoSemaphore`）と、ネットワークパスでの 2 スレッド先読みプロデューサーを導入しました。
+  - 重複チェック前の事前一括生成（`spawn_duplicate_pregen_worker`）で 64 件ごとのチャンク分割を廃止し、単一パイプラインで処理するよう刷新しました（64 件ごとの `redb` 中間コミットは継続）。
+- **大容量 PDF サムネイル生成の省メモリ化**:
+  - `lopdf 0.46` の `LoadOptions::max_decompressed_size`（64MB）を設定し、オブジェクト/xref ストリームの展開爆弾防御を強化しました。
+  - 16MB 超の大容量 PDF に対して 2 パスフィルタロードを導入し、Pass 1 でページ構造と先頭画像 ID（＋`/SMask`）を特定、Pass 2 で対象画像のみ本体を保持するよう改善しました（`rayon` 並列パース対応の共有 `RwLock` 管理、暗号化 PDF は 1 パス再利用）。
+  - `/Subtype` 除去を全ページから先頭ページのみへ限定し、ロード直後のバッファ早期解放を追加しました。
+
+### 🐛 バグ修正・監視堅牢化
+- **フォルダ監視の一時エラー誤削除防止・UI スレッド I/O 解消**:
+  - `ShelfWatcher` で `symlink_metadata()` が `ErrorKind::NotFound` の場合のみ削除イベントを送るよう修正し、一時的な通信エラーやアクセス拒否による誤削除を防止しました。
+  - 更新イベントの `std::fs::metadata` 取得を監視スレッド側へ移動して UI スレッドのブロッキングを解消し、監視開始失敗時に手動更新（`F5`）を案内するトースト通知を表示するよう改善しました。
+
 ## [v2.7.1] - 2026-12-21
 
 ### 🔒 安全性・信頼性向上 (`manga-core` `v5.1.2`)

@@ -104,6 +104,7 @@ pub struct ShelfView {
     watcher_stop: Option<Arc<AtomicBool>>,
     last_internal_fs_action_at: Option<Instant>,
     pending_watcher_rescan: bool,
+    pending_toast: Option<(String, bool)>,
 
     search_input: Entity<TextInput>,
     search_dropdown_open: bool,
@@ -286,6 +287,7 @@ impl ShelfView {
             watcher_stop: None,
             last_internal_fs_action_at: None,
             pending_watcher_rescan: false,
+            pending_toast: None,
             search_input,
             search_dropdown_open: false,
             search_dropdown_highlight: None,
@@ -1284,6 +1286,9 @@ impl Focusable for ShelfView {
 
 impl Render for ShelfView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((msg, is_error)) = self.pending_toast.take() {
+            self.notify_toast(msg, is_error, window, cx);
+        }
         let theme = self.theme;
         let viewport = window.viewport_size();
         let cols = compute_shelf_grid_columns(f32::from(viewport.width));
