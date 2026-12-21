@@ -79,6 +79,7 @@ impl MangaApp {
                 gc.clone(),
                 theme,
                 initial_folder,
+                window,
                 cx,
             )
             .on_event(move |ev, window, cx| {

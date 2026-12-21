@@ -13,7 +13,8 @@ use super::{ShelfEvent, ShelfView};
 use crate::shelf::dialogs::{
     apply_bracket_suggestion, clean_rename_base, collect_rename_suggestion_items,
     validate_and_build_new_filename, ContextMenuAction, DropImportAction, DropImportModalState,
-    DuplicatePreGenAction, DuplicatePreGenModalState, RenameAction, RenameModalState,
+    DuplicatePreGenAction, DuplicatePreGenFocus, DuplicatePreGenModalState, RenameAction,
+    RenameFocus, RenameModalState,
 };
 use crate::shelf::thumbnail_worker::{
     spawn_cached_thumbnails_loader, spawn_duplicate_pregen_worker, PreGenProgressEvent,
@@ -50,6 +51,7 @@ impl ShelfView {
                 failed_count: 0,
                 is_generating: false,
                 is_cancelling: false,
+                focused_button: DuplicatePreGenFocus::Start,
             });
             cx.notify();
             return;
@@ -114,6 +116,7 @@ impl ShelfView {
                     failed_count: 0,
                     is_generating: true,
                     is_cancelling: false,
+                    focused_button: DuplicatePreGenFocus::Cancel,
                 });
                 cx.notify();
 
@@ -246,136 +249,155 @@ impl ShelfView {
             .collect();
 
         let theme = self.theme;
-        let self_entity = cx.entity().clone();
         let input = cx.new(|cx| {
             let mut ti = TextInput::new(cx, "ファイル名（拡張子なし）");
             ti.set_theme(theme);
             ti.reset_text(base, cx);
             ti.select_all(cx);
-            let e1 = self_entity.clone();
-            let e2 = self_entity.clone();
-            ti.on_submit(move |_, w, cx| {
-                e1.update(cx, |view, cx| {
-                    if let Some(rm) = &view.rename_modal {
-                        if let Some((ctx, list)) = rm.active_suggestions(cx) {
-                            let idx = rm.selected_suggestion_idx.min(list.len().saturating_sub(1));
-                            let chosen = list[idx].formatted.clone();
+            ti
+        });
+
+        let inp_for_sub = input.clone();
+        let sub_rename =
+            cx.subscribe_in(&input, window, move |view, _, ev: &TextInputEvent, w, cx| {
+                match ev {
+                    TextInputEvent::Changed | TextInputEvent::CursorMoved => {
+                        if let Some(rm) = &mut view.rename_modal {
+                            rm.suggestions_dismissed = false;
+                            rm.selected_suggestion_idx = 0;
+                            rm.error_message = None;
+                        }
+                        cx.notify();
+                    }
+                    TextInputEvent::FocusChanged(true) => {
+                        if let Some(rm) = &mut view.rename_modal {
+                            rm.focused = RenameFocus::Input;
+                        }
+                        cx.notify();
+                    }
+                    TextInputEvent::Submitted => {
+                        let chosen_opt = view
+                            .rename_modal
+                            .as_ref()
+                            .and_then(|rm| {
+                                rm.active_suggestions(cx).map(|(ctx, list)| {
+                                    let idx =
+                                        rm.selected_suggestion_idx.min(list.len().saturating_sub(1));
+                                    (ctx, list[idx].formatted.clone())
+                                })
+                            });
+                        if let Some((ctx, chosen)) = chosen_opt {
                             view.handle_rename_action(
                                 RenameAction::ApplyBracketSuggestion(ctx, chosen),
                                 w,
                                 cx,
                             );
-                            return;
+                        } else {
+                            view.handle_rename_action(RenameAction::Confirm, w, cx);
                         }
                     }
-                    view.handle_rename_action(RenameAction::Confirm, w, cx);
-                });
-            })
-            .on_escape(move |w, cx| {
-                e2.update(cx, |view, cx| {
-                    if view.text_context_menu.is_some() {
-                        view.text_context_menu = None;
-                        cx.notify();
-                        return;
+                    TextInputEvent::Escaped => {
+                        if view.text_context_menu.is_some() {
+                            view.text_context_menu = None;
+                            cx.notify();
+                            return;
+                        }
+                        let has_active_sug = view
+                            .rename_modal
+                            .as_ref()
+                            .is_some_and(|rm| rm.active_suggestions(cx).is_some());
+                        if has_active_sug {
+                            if let Some(rm) = &mut view.rename_modal {
+                                rm.suggestions_dismissed = true;
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        view.handle_rename_action(RenameAction::Cancel, w, cx);
                     }
-                    let has_active_sug = view
-                        .rename_modal
-                        .as_ref()
-                        .is_some_and(|rm| rm.active_suggestions(cx).is_some());
-                    if has_active_sug {
+                    TextInputEvent::KeyNavigate(delta) => {
+                        let len = view
+                            .rename_modal
+                            .as_ref()
+                            .and_then(|rm| rm.active_suggestions(cx))
+                            .map(|(_, l)| l.len())
+                            .unwrap_or(0);
+                        if len > 0 {
+                            if let Some(rm) = &mut view.rename_modal {
+                                let cur = rm.selected_suggestion_idx as isize;
+                                rm.selected_suggestion_idx =
+                                    ((cur + *delta).rem_euclid(len as isize)) as usize;
+                            }
+                            cx.notify();
+                        }
+                    }
+                    TextInputEvent::TabPressed => {
+                        let chosen_opt = view
+                            .rename_modal
+                            .as_ref()
+                            .and_then(|rm| rm.active_suggestions(cx))
+                            .map(|(ctx, list)| {
+                                let idx = view
+                                    .rename_modal
+                                    .as_ref()
+                                    .map(|rm| rm.selected_suggestion_idx)
+                                    .unwrap_or(0)
+                                    .min(list.len().saturating_sub(1));
+                                (ctx, list[idx].formatted.clone())
+                            });
+                        if let Some((ctx, chosen)) = chosen_opt {
+                            if let Some(rm) = &mut view.rename_modal {
+                                rm.input.update(cx, |ti, cx| {
+                                    let cur = ti.text().to_string();
+                                    if ctx.replace_end_byte_index <= cur.len() {
+                                        let (next_text, next_cursor) =
+                                            apply_bracket_suggestion(&cur, &ctx, &chosen);
+                                        ti.replace_byte_range(
+                                            0..cur.len(),
+                                            &next_text,
+                                            next_cursor,
+                                            cx,
+                                        );
+                                    }
+                                });
+                                rm.suggestions_dismissed = true;
+                                rm.selected_suggestion_idx = 0;
+                            }
+                            cx.notify();
+                        } else {
+                            view.move_rename_focus_from_input(1, w, cx);
+                        }
+                    }
+                    TextInputEvent::BackTabPressed => {
+                        view.move_rename_focus_from_input(-1, w, cx);
+                    }
+                    TextInputEvent::FormatShortcut => {
                         if let Some(rm) = &mut view.rename_modal {
+                            rm.input.update(cx, |ti, cx| {
+                                let cleaned = clean_rename_base(ti.text());
+                                if !cleaned.is_empty() && cleaned != ti.text() {
+                                    ti.set_text(&cleaned, cx);
+                                }
+                            });
                             rm.suggestions_dismissed = true;
                         }
                         cx.notify();
-                        return;
                     }
-                    view.handle_rename_action(RenameAction::Cancel, w, cx);
-                });
-            })
-        });
-
-        let inp_for_sub = input.clone();
-        let sub_rename = cx.subscribe(&input, move |view, _, ev: &TextInputEvent, cx| match ev {
-            TextInputEvent::Changed | TextInputEvent::CursorMoved => {
-                if let Some(rm) = &mut view.rename_modal {
-                    rm.suggestions_dismissed = false;
-                    rm.selected_suggestion_idx = 0;
-                    rm.error_message = None;
-                }
-                cx.notify();
-            }
-            TextInputEvent::KeyNavigate(delta) => {
-                let len = view
-                    .rename_modal
-                    .as_ref()
-                    .and_then(|rm| rm.active_suggestions(cx))
-                    .map(|(_, l)| l.len())
-                    .unwrap_or(0);
-                if len > 0 {
-                    if let Some(rm) = &mut view.rename_modal {
-                        let cur = rm.selected_suggestion_idx as isize;
-                        rm.selected_suggestion_idx =
-                            ((cur + *delta).rem_euclid(len as isize)) as usize;
-                    }
-                    cx.notify();
-                }
-            }
-            TextInputEvent::TabPressed => {
-                let chosen_opt = view
-                    .rename_modal
-                    .as_ref()
-                    .and_then(|rm| rm.active_suggestions(cx))
-                    .map(|(ctx, list)| {
-                        let idx = view
-                            .rename_modal
-                            .as_ref()
-                            .map(|rm| rm.selected_suggestion_idx)
-                            .unwrap_or(0)
-                            .min(list.len().saturating_sub(1));
-                        (ctx, list[idx].formatted.clone())
-                    });
-                if let Some((ctx, chosen)) = chosen_opt {
-                    if let Some(rm) = &mut view.rename_modal {
-                        rm.input.update(cx, |ti, cx| {
-                            let cur = ti.text().to_string();
-                            if ctx.replace_end_byte_index <= cur.len() {
-                                let (next_text, next_cursor) =
-                                    apply_bracket_suggestion(&cur, &ctx, &chosen);
-                                ti.replace_byte_range(0..cur.len(), &next_text, next_cursor, cx);
-                            }
-                        });
-                        rm.suggestions_dismissed = true;
-                        rm.selected_suggestion_idx = 0;
-                    }
-                    cx.notify();
-                }
-            }
-            TextInputEvent::FormatShortcut => {
-                if let Some(rm) = &mut view.rename_modal {
-                    rm.input.update(cx, |ti, cx| {
-                        let cleaned = clean_rename_base(ti.text());
-                        if !cleaned.is_empty() && cleaned != ti.text() {
-                            ti.set_text(&cleaned, cx);
+                    TextInputEvent::RightClicked(pos) => {
+                        if let Some(rm) = &mut view.rename_modal {
+                            rm.suggestions_dismissed = true;
                         }
-                    });
-                    rm.suggestions_dismissed = true;
+                        view.text_context_menu = Some(TextInputContextMenuState::for_input(
+                            inp_for_sub.clone(),
+                            *pos,
+                            None,
+                            cx,
+                        ));
+                        cx.notify();
+                    }
+                    _ => {}
                 }
-                cx.notify();
-            }
-            TextInputEvent::RightClicked(pos) => {
-                if let Some(rm) = &mut view.rename_modal {
-                    rm.suggestions_dismissed = true;
-                }
-                view.text_context_menu = Some(TextInputContextMenuState::for_input(
-                    inp_for_sub.clone(),
-                    *pos,
-                    None,
-                    cx,
-                ));
-                cx.notify();
-            }
-            _ => {}
-        });
+            });
         self.rename_sub = Some(sub_rename);
 
         let focus_h = input.read(cx).focus_handle(cx);
@@ -391,11 +413,38 @@ impl ShelfView {
             error_message: None,
             suggestions_dismissed: false,
             selected_suggestion_idx: 0,
+            focused: RenameFocus::Input,
         });
         self.context_menu = None;
         self.search_dropdown_open = false;
         self.recent_dropdown_open = false;
         self.sort_dropdown_open = false;
+        cx.notify();
+    }
+
+    fn move_rename_focus_from_input(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cur_text) = self
+            .rename_modal
+            .as_ref()
+            .map(|rm| rm.input.read(cx).text().to_string())
+        else {
+            return;
+        };
+        let next = if let Some(rm) = &mut self.rename_modal {
+            let (can_clean, can_submit, _) = rm.evaluate_input(&cur_text);
+            rm.suggestions_dismissed = true;
+            rm.move_focus(delta, can_clean, can_submit)
+        } else {
+            RenameFocus::Input
+        };
+        if next != RenameFocus::Input {
+            self.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -428,6 +477,7 @@ impl ShelfView {
                         ti.set_text(&cleaned, cx);
                     });
                     rm.suggestions_dismissed = true;
+                    rm.focused = RenameFocus::Input;
                     let h = rm.input.read(cx).focus_handle(cx);
                     window.focus(&h, cx);
                 }
@@ -552,6 +602,7 @@ impl ShelfView {
             confirm_label: "削除する".into(),
             cancel_label: "キャンセル".into(),
             is_danger: true,
+            focused_button: ConfirmModalState::default_focus(true),
             on_confirm: Arc::new(move |window, cx| {
                 self_entity.update(cx, |view, cx| {
                     view.confirm_modal = None;
@@ -664,12 +715,16 @@ impl ShelfView {
             }
         }
 
-        self.drop_modal = Some(DropImportModalState {
+        let has_folder = self.folder.is_some();
+        let mut drop_state = DropImportModalState {
             dropped_files: external_files,
             target_folder: self.folder.clone(),
             conflicts,
             overwrite: false,
-        });
+            focused: DropImportModalState::default_focus(has_folder, false),
+        };
+        drop_state.focused = DropImportModalState::default_focus(has_folder, drop_state.all_skipped());
+        self.drop_modal = Some(drop_state);
         cx.notify();
     }
 
@@ -683,6 +738,7 @@ impl ShelfView {
             DropImportAction::ToggleOverwrite(ow) => {
                 if let Some(dm) = &mut self.drop_modal {
                     dm.overwrite = ow;
+                    dm.normalize_focus();
                     cx.notify();
                 }
                 return;

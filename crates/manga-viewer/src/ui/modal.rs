@@ -9,6 +9,22 @@ use crate::ui::theme::ThemeTokens;
 
 pub type WindowActionCallback = Arc<dyn Fn(&mut Window, &mut App) + 'static>;
 
+/// 確認ダイアログのフォーカス対象ボタン
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmButton {
+    Cancel,
+    Confirm,
+}
+
+/// 確認ダイアログのキー入力結果
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmKeyResult {
+    Cancel,
+    Confirm,
+    FocusChanged,
+    Ignored,
+}
+
 /// 確認ダイアログの定義
 #[derive(Clone)]
 pub struct ConfirmModalState {
@@ -17,7 +33,63 @@ pub struct ConfirmModalState {
     pub confirm_label: SharedString,
     pub cancel_label: SharedString,
     pub is_danger: bool,
+    pub focused_button: ConfirmButton,
     pub on_confirm: WindowActionCallback,
+}
+
+impl ConfirmModalState {
+    /// `is_danger` に応じた初期フォーカスボタンを返す
+    /// - 危険操作（削除など）: 安全のため `Cancel`
+    /// - 非危険操作: `Confirm`
+    pub fn default_focus(is_danger: bool) -> ConfirmButton {
+        if is_danger {
+            ConfirmButton::Cancel
+        } else {
+            ConfirmButton::Confirm
+        }
+    }
+
+    pub fn toggle_focus(&mut self) {
+        self.focused_button = match self.focused_button {
+            ConfirmButton::Cancel => ConfirmButton::Confirm,
+            ConfirmButton::Confirm => ConfirmButton::Cancel,
+        };
+    }
+
+    pub fn handle_key(&mut self, key: &str, has_cmd_mod: bool) -> ConfirmKeyResult {
+        if has_cmd_mod {
+            return ConfirmKeyResult::Ignored;
+        }
+        match key {
+            "escape" => ConfirmKeyResult::Cancel,
+            "left" | "right" | "tab" => {
+                self.toggle_focus();
+                ConfirmKeyResult::FocusChanged
+            }
+            "enter" | "space" => match self.focused_button {
+                ConfirmButton::Cancel => ConfirmKeyResult::Cancel,
+                ConfirmButton::Confirm => ConfirmKeyResult::Confirm,
+            },
+            _ => ConfirmKeyResult::Ignored,
+        }
+    }
+}
+
+/// キーボードフォーカス時のリングをボタン等の外枠に表示する（非フォーカス時もサイズを固定）
+pub fn focus_ring_wrap(focused: bool, theme: ThemeTokens, child: AnyElement) -> AnyElement {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .rounded(px(8.))
+        .p(px(2.))
+        .border_2()
+        .border_color(if focused {
+            Hsla::from(theme.accent)
+        } else {
+            hsla(0., 0., 0., 0.)
+        })
+        .child(child)
+        .into_any_element()
 }
 
 /// 共通モーダルオーバーレイ（背景ディム＋中央カード）を描画する
@@ -214,34 +286,42 @@ pub fn render_confirm_dialog(
     let footer = div()
         .flex()
         .items_center()
-        .gap(px(8.))
-        .child(ui_button(
-            "confirm-cancel-btn",
-            state.cancel_label.clone(),
-            None,
-            ButtonVariant::Secondary,
-            false,
+        .gap(px(6.))
+        .child(focus_ring_wrap(
+            state.focused_button == ConfirmButton::Cancel,
             theme,
-            move |_, window, cx| (cancel_cb_btn)(window, cx),
+            ui_button(
+                "confirm-cancel-btn",
+                state.cancel_label.clone(),
+                None,
+                ButtonVariant::Secondary,
+                false,
+                theme,
+                move |_, window, cx| (cancel_cb_btn)(window, cx),
+            ),
         ))
-        .child(ui_button(
-            "confirm-ok-btn",
-            state.confirm_label.clone(),
-            Some(if state.is_danger {
-                IconName::Trash
-            } else {
-                IconName::Check
-            }),
-            if state.is_danger {
-                ButtonVariant::Danger
-            } else {
-                ButtonVariant::Primary
-            },
-            false,
+        .child(focus_ring_wrap(
+            state.focused_button == ConfirmButton::Confirm,
             theme,
-            move |_, window, cx| {
-                (confirm_cb)(window, cx);
-            },
+            ui_button(
+                "confirm-ok-btn",
+                state.confirm_label.clone(),
+                Some(if state.is_danger {
+                    IconName::Trash
+                } else {
+                    IconName::Check
+                }),
+                if state.is_danger {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Primary
+                },
+                false,
+                theme,
+                move |_, window, cx| {
+                    (confirm_cb)(window, cx);
+                },
+            ),
         ))
         .into_any_element();
 
@@ -260,4 +340,67 @@ pub fn render_confirm_dialog(
         body,
         Some(footer),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{ConfirmButton, ConfirmKeyResult, ConfirmModalState};
+
+    fn make_state(is_danger: bool) -> ConfirmModalState {
+        ConfirmModalState {
+            title: "t".into(),
+            message: "m".into(),
+            confirm_label: "OK".into(),
+            cancel_label: "Cancel".into(),
+            is_danger,
+            focused_button: ConfirmModalState::default_focus(is_danger),
+            on_confirm: Arc::new(|_, _| {}),
+        }
+    }
+
+    #[test]
+    fn default_focus_depends_on_is_danger() {
+        assert_eq!(
+            ConfirmModalState::default_focus(true),
+            ConfirmButton::Cancel
+        );
+        assert_eq!(
+            ConfirmModalState::default_focus(false),
+            ConfirmButton::Confirm
+        );
+    }
+
+    #[test]
+    fn confirm_handle_key_toggles_and_executes() {
+        let mut s = make_state(true);
+        assert_eq!(s.focused_button, ConfirmButton::Cancel);
+        assert_eq!(s.handle_key("enter", false), ConfirmKeyResult::Cancel);
+        assert_eq!(s.handle_key("space", false), ConfirmKeyResult::Cancel);
+        assert_eq!(s.handle_key("up", false), ConfirmKeyResult::Ignored);
+        assert_eq!(s.handle_key("enter", true), ConfirmKeyResult::Ignored);
+        assert_eq!(s.handle_key("right", true), ConfirmKeyResult::Ignored);
+
+        assert_eq!(s.handle_key("right", false), ConfirmKeyResult::FocusChanged);
+        assert_eq!(s.focused_button, ConfirmButton::Confirm);
+        assert_eq!(s.handle_key("enter", false), ConfirmKeyResult::Confirm);
+        assert_eq!(s.handle_key("space", false), ConfirmKeyResult::Confirm);
+
+        assert_eq!(s.handle_key("left", false), ConfirmKeyResult::FocusChanged);
+        assert_eq!(s.focused_button, ConfirmButton::Cancel);
+
+        assert_eq!(s.handle_key("tab", false), ConfirmKeyResult::FocusChanged);
+        assert_eq!(s.focused_button, ConfirmButton::Confirm);
+        assert_eq!(s.handle_key("escape", false), ConfirmKeyResult::Cancel);
+    }
+
+    #[test]
+    fn non_danger_confirm_starts_on_confirm_button() {
+        let mut s = make_state(false);
+        assert_eq!(s.focused_button, ConfirmButton::Confirm);
+        assert_eq!(s.handle_key("enter", false), ConfirmKeyResult::Confirm);
+        assert_eq!(s.handle_key("tab", false), ConfirmKeyResult::FocusChanged);
+        assert_eq!(s.focused_button, ConfirmButton::Cancel);
+    }
 }

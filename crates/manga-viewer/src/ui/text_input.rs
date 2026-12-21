@@ -16,15 +16,13 @@ pub enum TextInputEvent {
     RightClicked(Point<Pixels>),
     KeyNavigate(isize),
     TabPressed,
+    BackTabPressed,
     FormatShortcut,
     Submitted,
     Escaped,
 }
 
 /// 日本語 IME・選択範囲・水平スクロール追従・Undo/Redo・クリップボード操作に対応したテキスト入力。
-type SubmitCallback = Box<dyn Fn(&str, &mut Window, &mut Context<TextInput>)>;
-type EscapeCallback = Box<dyn Fn(&mut Window, &mut Context<TextInput>)>;
-
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: String,
@@ -46,9 +44,6 @@ pub struct TextInput {
     height_px: f32,
     padding_x_px: f32,
     font_size_px: f32,
-
-    on_submit: Option<SubmitCallback>,
-    on_escape: Option<EscapeCallback>,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -75,8 +70,6 @@ impl TextInput {
             height_px: 34.0,
             padding_x_px: 10.0,
             font_size_px: 14.0,
-            on_submit: None,
-            on_escape: None,
         }
     }
 
@@ -102,19 +95,6 @@ impl TextInput {
 
     pub fn with_font_size(mut self, font_size_px: f32) -> Self {
         self.font_size_px = font_size_px;
-        self
-    }
-
-    pub fn on_submit(
-        mut self,
-        cb: impl Fn(&str, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Self {
-        self.on_submit = Some(Box::new(cb));
-        self
-    }
-
-    pub fn on_escape(mut self, cb: impl Fn(&mut Window, &mut Context<Self>) + 'static) -> Self {
-        self.on_escape = Some(Box::new(cb));
         self
     }
 
@@ -443,21 +423,11 @@ impl TextInput {
 
         match key {
             "enter" => {
-                if let Some(cb) = self.on_submit.take() {
-                    let txt = self.content.clone();
-                    cb(&txt, window, cx);
-                    self.on_submit = Some(cb);
-                }
                 cx.emit(TextInputEvent::Submitted);
                 cx.stop_propagation();
             }
             "escape" => {
-                if let Some(cb) = self.on_escape.take() {
-                    cb(window, cx);
-                    self.on_escape = Some(cb);
-                } else {
-                    cx.emit(TextInputEvent::Escaped);
-                }
+                cx.emit(TextInputEvent::Escaped);
                 cx.stop_propagation();
             }
             "up" => {
@@ -469,7 +439,11 @@ impl TextInput {
                 cx.stop_propagation();
             }
             "tab" => {
-                cx.emit(TextInputEvent::TabPressed);
+                if shift {
+                    cx.emit(TextInputEvent::BackTabPressed);
+                } else {
+                    cx.emit(TextInputEvent::TabPressed);
+                }
                 cx.stop_propagation();
             }
             "backspace" => {

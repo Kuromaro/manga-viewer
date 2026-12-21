@@ -11,7 +11,7 @@ use manga_core::{
 
 use crate::ui::components::{format_thousands, ui_button, ButtonVariant};
 use crate::ui::icon::{icon, IconName};
-use crate::ui::modal::{modal_shell, ModalShellProps};
+use crate::ui::modal::{focus_ring_wrap, modal_shell, ModalShellProps};
 use crate::ui::scrollbar::{
     render_vertical_scrollbar, ScrollbarMetrics, ScrollbarProps, COMPACT_TRACK_PAD_Y_PX,
 };
@@ -366,6 +366,65 @@ pub fn apply_bracket_suggestion(
     (next_text, next_cursor)
 }
 
+/// リネームモーダルのキーボードフォーカス対象
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameFocus {
+    Input,
+    CleanButton,
+    CancelButton,
+    ConfirmButton,
+}
+
+/// リネームモーダルのボタンフォーカス時のキー処理（単体テスト容易性のため純粋関数として分離）
+fn handle_rename_button_key(
+    focused: &mut RenameFocus,
+    key: &str,
+    shift: bool,
+    has_cmd_mod: bool,
+    can_clean: bool,
+    can_submit: bool,
+) -> (bool, bool, Option<RenameAction>) {
+    if has_cmd_mod {
+        return (false, false, None);
+    }
+    let move_focus = |cur_focus: &mut RenameFocus, delta: isize| {
+        let items = RenameModalState::focusable_items(can_clean, can_submit);
+        let cur = items
+            .iter()
+            .position(|&it| it == *cur_focus)
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(items.len() as isize) as usize;
+        *cur_focus = items[next];
+        items[next]
+    };
+    match key {
+        "escape" => (false, false, Some(RenameAction::Cancel)),
+        "tab" => {
+            let next = move_focus(focused, if shift { -1 } else { 1 });
+            (true, next == RenameFocus::Input, None)
+        }
+        "right" | "down" => {
+            let next = move_focus(focused, 1);
+            (true, next == RenameFocus::Input, None)
+        }
+        "left" | "up" => {
+            let next = move_focus(focused, -1);
+            (true, next == RenameFocus::Input, None)
+        }
+        "enter" | "space" => {
+            let action = match *focused {
+                RenameFocus::Input => None,
+                RenameFocus::CleanButton if can_clean => Some(RenameAction::CleanFormat),
+                RenameFocus::CancelButton => Some(RenameAction::Cancel),
+                RenameFocus::ConfirmButton if can_submit => Some(RenameAction::Confirm),
+                _ => None,
+            };
+            (false, false, action)
+        }
+        _ => (false, false, None),
+    }
+}
+
 /// カスタムリネームモーダルの状態
 pub struct RenameModalState {
     pub book_path: PathBuf,
@@ -377,9 +436,74 @@ pub struct RenameModalState {
     pub error_message: Option<String>,
     pub suggestions_dismissed: bool,
     pub selected_suggestion_idx: usize,
+    pub focused: RenameFocus,
 }
 
 impl RenameModalState {
+    /// 現在の入力文字列から `(can_clean, can_submit, effective_error)` を計算する
+    pub fn evaluate_input(&self, current_base: &str) -> (bool, bool, Option<String>) {
+        let cleaned_preview = format_clean_book_base_name(current_base);
+        let can_clean = !cleaned_preview.is_empty() && cleaned_preview != current_base;
+
+        let live_err =
+            if let Err(err) = validate_and_build_new_filename(current_base, &self.extension) {
+                Some(err)
+            } else {
+                let candidate_full =
+                    format!("{}{}", current_base.trim(), self.extension).to_lowercase();
+                if self.existing_lower_names.contains(&candidate_full) {
+                    Some("同名のファイルが既に存在します".to_string())
+                } else {
+                    None
+                }
+            };
+        let effective_error = live_err.or_else(|| self.error_message.clone());
+        let can_submit = effective_error.is_none() && !current_base.trim().is_empty();
+        (can_clean, can_submit, effective_error)
+    }
+
+    pub fn focusable_items(can_clean: bool, can_submit: bool) -> Vec<RenameFocus> {
+        let mut items = vec![RenameFocus::Input];
+        if can_clean {
+            items.push(RenameFocus::CleanButton);
+        }
+        items.push(RenameFocus::CancelButton);
+        if can_submit {
+            items.push(RenameFocus::ConfirmButton);
+        }
+        items
+    }
+
+    pub fn move_focus(&mut self, delta: isize, can_clean: bool, can_submit: bool) -> RenameFocus {
+        let items = Self::focusable_items(can_clean, can_submit);
+        let cur = items
+            .iter()
+            .position(|&it| it == self.focused)
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(items.len() as isize) as usize;
+        self.focused = items[next];
+        self.focused
+    }
+
+    /// ボタンフォーカス時のキー入力を処理し、`(再描画要否, 入力欄へフォーカス復帰するか, 実行アクション)` を返す
+    pub fn handle_key_on_button(
+        &mut self,
+        key: &str,
+        shift: bool,
+        has_cmd_mod: bool,
+        can_clean: bool,
+        can_submit: bool,
+    ) -> (bool, bool, Option<RenameAction>) {
+        handle_rename_button_key(
+            &mut self.focused,
+            key,
+            shift,
+            has_cmd_mod,
+            can_clean,
+            can_submit,
+        )
+    }
+
     /// 現在のカーソル位置で表示すべきインライン括弧補完候補を返す
     pub fn active_suggestions(
         &self,
@@ -402,6 +526,17 @@ impl RenameModalState {
     }
 }
 
+/// 外部 D&D 追加モーダルのキーボードフォーカス対象
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropImportFocus {
+    OverwriteRadio,
+    SkipRadio,
+    MoveButton,
+    CopyButton,
+    OpenButton,
+    CancelButton,
+}
+
 /// 外部 D&D 追加モーダルの状態
 #[derive(Clone)]
 pub struct DropImportModalState {
@@ -409,6 +544,132 @@ pub struct DropImportModalState {
     pub target_folder: Option<PathBuf>,
     pub conflicts: Vec<String>,
     pub overwrite: bool,
+    pub focused: DropImportFocus,
+}
+
+impl DropImportModalState {
+    pub fn all_skipped(&self) -> bool {
+        if self.target_folder.is_none() || self.conflicts.is_empty() || self.overwrite {
+            return false;
+        }
+        let conflict_set: HashSet<String> = self.conflicts.iter().map(|s| s.to_lowercase()).collect();
+        self.dropped_files.iter().all(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| conflict_set.contains(&n.to_lowercase()))
+        })
+    }
+
+    pub fn default_focus(has_folder: bool, all_skipped: bool) -> DropImportFocus {
+        if has_folder {
+            if all_skipped {
+                DropImportFocus::CancelButton
+            } else {
+                DropImportFocus::MoveButton
+            }
+        } else {
+            DropImportFocus::OpenButton
+        }
+    }
+
+    pub fn focusable_items(&self) -> Vec<DropImportFocus> {
+        let mut items = Vec::new();
+        let has_folder = self.target_folder.is_some();
+        let all_skipped = self.all_skipped();
+
+        if has_folder && !self.conflicts.is_empty() {
+            items.push(DropImportFocus::OverwriteRadio);
+            items.push(DropImportFocus::SkipRadio);
+        }
+        if has_folder {
+            if !all_skipped {
+                items.push(DropImportFocus::MoveButton);
+                items.push(DropImportFocus::CopyButton);
+            }
+        } else {
+            items.push(DropImportFocus::OpenButton);
+        }
+        items.push(DropImportFocus::CancelButton);
+        items
+    }
+
+    pub fn normalize_focus(&mut self) {
+        let items = self.focusable_items();
+        if !items.contains(&self.focused) {
+            self.focused = Self::default_focus(self.target_folder.is_some(), self.all_skipped());
+        }
+    }
+
+    pub fn move_focus(&mut self, delta: isize) {
+        let items = self.focusable_items();
+        if items.is_empty() {
+            return;
+        }
+        let cur = items
+            .iter()
+            .position(|&it| it == self.focused)
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(items.len() as isize) as usize;
+        self.focused = items[next];
+    }
+
+    /// キー入力を処理し、実行すべきアクション（またはフォーカス変更）を返す
+    pub fn handle_key(
+        &mut self,
+        key: &str,
+        shift: bool,
+        has_cmd_mod: bool,
+    ) -> (bool, Option<DropImportAction>) {
+        if has_cmd_mod {
+            return (false, None);
+        }
+        match key {
+            "escape" => (false, Some(DropImportAction::Cancel)),
+            "tab" => {
+                self.move_focus(if shift { -1 } else { 1 });
+                (true, None)
+            }
+            "right" | "down" => {
+                self.move_focus(1);
+                (true, None)
+            }
+            "left" | "up" => {
+                self.move_focus(-1);
+                (true, None)
+            }
+            "enter" | "space" => {
+                let action = match self.focused {
+                    DropImportFocus::OverwriteRadio => Some(DropImportAction::ToggleOverwrite(true)),
+                    DropImportFocus::SkipRadio => Some(DropImportAction::ToggleOverwrite(false)),
+                    DropImportFocus::MoveButton => {
+                        if self.all_skipped() {
+                            None
+                        } else {
+                            Some(DropImportAction::MoveToFolder)
+                        }
+                    }
+                    DropImportFocus::CopyButton => {
+                        if self.all_skipped() {
+                            None
+                        } else {
+                            Some(DropImportAction::CopyToFolder)
+                        }
+                    }
+                    DropImportFocus::OpenButton => Some(DropImportAction::OpenFirstDirectly),
+                    DropImportFocus::CancelButton => Some(DropImportAction::Cancel),
+                };
+                (false, action)
+            }
+            _ => (false, None),
+        }
+    }
+}
+
+/// 重複チェック前サムネイル生成モーダルのキーボードフォーカス対象
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicatePreGenFocus {
+    Cancel,
+    Start,
 }
 
 /// 重複チェック前サムネイル生成プログレスモーダルの状態
@@ -420,6 +681,49 @@ pub struct DuplicatePreGenModalState {
     pub failed_count: usize,
     pub is_generating: bool,
     pub is_cancelling: bool,
+    pub focused_button: DuplicatePreGenFocus,
+}
+
+impl DuplicatePreGenModalState {
+    pub fn toggle_focus(&mut self) {
+        self.focused_button = match self.focused_button {
+            DuplicatePreGenFocus::Cancel => DuplicatePreGenFocus::Start,
+            DuplicatePreGenFocus::Start => DuplicatePreGenFocus::Cancel,
+        };
+    }
+
+    pub fn handle_key(
+        &mut self,
+        key: &str,
+        has_cmd_mod: bool,
+    ) -> (bool, Option<DuplicatePreGenAction>) {
+        if has_cmd_mod {
+            return (false, None);
+        }
+        if self.is_generating {
+            return match key {
+                "escape" | "enter" | "space" if !self.is_cancelling => {
+                    (false, Some(DuplicatePreGenAction::CancelGeneration))
+                }
+                _ => (false, None),
+            };
+        }
+        match key {
+            "escape" => (false, Some(DuplicatePreGenAction::Close)),
+            "left" | "right" | "tab" => {
+                self.toggle_focus();
+                (true, None)
+            }
+            "enter" | "space" => {
+                let action = match self.focused_button {
+                    DuplicatePreGenFocus::Cancel => DuplicatePreGenAction::Close,
+                    DuplicatePreGenFocus::Start => DuplicatePreGenAction::StartGeneration,
+                };
+                (false, Some(action))
+            }
+            _ => (false, None),
+        }
+    }
 }
 
 /// 右クリックコンテキストメニューの状態
@@ -514,22 +818,7 @@ pub fn render_rename_modal(
     on_action: impl Fn(RenameAction, &mut Window, &mut App) + Clone + 'static,
 ) -> AnyElement {
     let current_base = state.input.read(cx).text().to_string();
-
-    let cleaned_preview = format_clean_book_base_name(&current_base);
-    let can_clean = !cleaned_preview.is_empty() && cleaned_preview != current_base;
-
-    let live_err = if let Err(err) = validate_and_build_new_filename(&current_base, &state.extension) {
-        Some(err)
-    } else {
-        let candidate_full = format!("{}{}", current_base.trim(), state.extension).to_lowercase();
-        if state.existing_lower_names.contains(&candidate_full) {
-            Some("同名のファイルが既に存在します".to_string())
-        } else {
-            None
-        }
-    };
-    let effective_error = live_err.or_else(|| state.error_message.clone());
-    let can_submit = effective_error.is_none() && !current_base.trim().is_empty();
+    let (can_clean, can_submit, effective_error) = state.evaluate_input(&current_base);
 
     let active_sug = if is_context_menu_open {
         None
@@ -741,14 +1030,18 @@ pub fn render_rename_modal(
                 .justify_between()
                 .gap(px(10.))
                 .pt(px(2.))
-                .child(ui_button(
-                    "rename-clean-btn",
-                    "表記を整形",
-                    Some(IconName::Check),
-                    ButtonVariant::Secondary,
-                    !can_clean,
+                .child(focus_ring_wrap(
+                    state.focused == RenameFocus::CleanButton && can_clean,
                     theme,
-                    move |_, w, cx| cb_clean(RenameAction::CleanFormat, w, cx),
+                    ui_button(
+                        "rename-clean-btn",
+                        "表記を整形",
+                        Some(IconName::Check),
+                        ButtonVariant::Secondary,
+                        !can_clean,
+                        theme,
+                        move |_, w, cx| cb_clean(RenameAction::CleanFormat, w, cx),
+                    ),
                 ))
                 .child(
                     div()
@@ -762,24 +1055,32 @@ pub fn render_rename_modal(
     let footer = div()
         .flex()
         .items_center()
-        .gap(px(8.))
-        .child(ui_button(
-            "rename-cancel-btn",
-            "キャンセル",
-            None,
-            ButtonVariant::Secondary,
-            false,
+        .gap(px(6.))
+        .child(focus_ring_wrap(
+            state.focused == RenameFocus::CancelButton,
             theme,
-            move |_, w, cx| cb_cancel(RenameAction::Cancel, w, cx),
+            ui_button(
+                "rename-cancel-btn",
+                "キャンセル",
+                None,
+                ButtonVariant::Secondary,
+                false,
+                theme,
+                move |_, w, cx| cb_cancel(RenameAction::Cancel, w, cx),
+            ),
         ))
-        .child(ui_button(
-            "rename-ok-btn",
-            "変更する",
-            None,
-            ButtonVariant::Primary,
-            !can_submit,
+        .child(focus_ring_wrap(
+            state.focused == RenameFocus::ConfirmButton && can_submit,
             theme,
-            move |_, w, cx| cb_confirm(RenameAction::Confirm, w, cx),
+            ui_button(
+                "rename-ok-btn",
+                "変更する",
+                None,
+                ButtonVariant::Primary,
+                !can_submit,
+                theme,
+                move |_, w, cx| cb_confirm(RenameAction::Confirm, w, cx),
+            ),
         ))
         .into_any_element();
 
@@ -979,22 +1280,32 @@ pub fn render_drop_import_modal(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(12.))
-                            .child(radio_choice(
-                                "drop-opt-overwrite",
-                                "既存ファイルを上書きする",
-                                state.overwrite,
+                            .gap(px(8.))
+                            .child(focus_ring_wrap(
+                                state.focused == DropImportFocus::OverwriteRadio,
                                 theme,
-                                move |w, cx| cb_ov_true(DropImportAction::ToggleOverwrite(true), w, cx),
+                                radio_choice(
+                                    "drop-opt-overwrite",
+                                    "既存ファイルを上書きする",
+                                    state.overwrite,
+                                    theme,
+                                    move |w, cx| {
+                                        cb_ov_true(DropImportAction::ToggleOverwrite(true), w, cx)
+                                    },
+                                ),
                             ))
-                            .child(radio_choice(
-                                "drop-opt-skip",
-                                "同名ファイルをスキップする",
-                                !state.overwrite,
+                            .child(focus_ring_wrap(
+                                state.focused == DropImportFocus::SkipRadio,
                                 theme,
-                                move |w, cx| {
-                                    cb_ov_false(DropImportAction::ToggleOverwrite(false), w, cx)
-                                },
+                                radio_choice(
+                                    "drop-opt-skip",
+                                    "同名ファイルをスキップする",
+                                    !state.overwrite,
+                                    theme,
+                                    move |w, cx| {
+                                        cb_ov_false(DropImportAction::ToggleOverwrite(false), w, cx)
+                                    },
+                                ),
                             )),
                     ),
             )
@@ -1004,46 +1315,62 @@ pub fn render_drop_import_modal(
     let footer = div()
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(6.))
         .when(has_folder, |el| {
-            el.child(ui_button(
-                "drop-move-btn",
-                "移動する",
-                None,
-                ButtonVariant::Primary,
-                all_skipped,
+            el.child(focus_ring_wrap(
+                state.focused == DropImportFocus::MoveButton && !all_skipped,
                 theme,
-                move |_, w, cx| cb_move(DropImportAction::MoveToFolder, w, cx),
+                ui_button(
+                    "drop-move-btn",
+                    "移動する",
+                    None,
+                    ButtonVariant::Primary,
+                    all_skipped,
+                    theme,
+                    move |_, w, cx| cb_move(DropImportAction::MoveToFolder, w, cx),
+                ),
             ))
-            .child(ui_button(
-                "drop-copy-btn",
-                "コピーする",
-                None,
-                ButtonVariant::Secondary,
-                all_skipped,
+            .child(focus_ring_wrap(
+                state.focused == DropImportFocus::CopyButton && !all_skipped,
                 theme,
-                move |_, w, cx| cb_copy(DropImportAction::CopyToFolder, w, cx),
+                ui_button(
+                    "drop-copy-btn",
+                    "コピーする",
+                    None,
+                    ButtonVariant::Secondary,
+                    all_skipped,
+                    theme,
+                    move |_, w, cx| cb_copy(DropImportAction::CopyToFolder, w, cx),
+                ),
             ))
         })
         .when(!has_folder, |el| {
-            el.child(ui_button(
-                "drop-open-btn",
-                "そのまま開く",
-                Some(IconName::BookOpen),
-                ButtonVariant::Primary,
-                false,
+            el.child(focus_ring_wrap(
+                state.focused == DropImportFocus::OpenButton,
                 theme,
-                move |_, w, cx| cb_open(DropImportAction::OpenFirstDirectly, w, cx),
+                ui_button(
+                    "drop-open-btn",
+                    "そのまま開く",
+                    Some(IconName::BookOpen),
+                    ButtonVariant::Primary,
+                    false,
+                    theme,
+                    move |_, w, cx| cb_open(DropImportAction::OpenFirstDirectly, w, cx),
+                ),
             ))
         })
-        .child(ui_button(
-            "drop-cancel-btn",
-            "キャンセル",
-            None,
-            ButtonVariant::Secondary,
-            false,
+        .child(focus_ring_wrap(
+            state.focused == DropImportFocus::CancelButton,
             theme,
-            move |_, w, cx| cb_cancel(DropImportAction::Cancel, w, cx),
+            ui_button(
+                "drop-cancel-btn",
+                "キャンセル",
+                None,
+                ButtonVariant::Secondary,
+                false,
+                theme,
+                move |_, w, cx| cb_cancel(DropImportAction::Cancel, w, cx),
+            ),
         ))
         .into_any_element();
 
@@ -1236,43 +1563,55 @@ pub fn render_duplicate_pregen_modal(
         div()
             .flex()
             .items_center()
-            .gap(px(8.))
-            .child(ui_button(
-                "pregen-cancel",
-                "キャンセル",
-                None,
-                ButtonVariant::Secondary,
-                false,
+            .gap(px(6.))
+            .child(focus_ring_wrap(
+                state.focused_button == DuplicatePreGenFocus::Cancel,
                 theme,
-                move |_, w, cx| cb_cancel(DuplicatePreGenAction::Close, w, cx),
+                ui_button(
+                    "pregen-cancel",
+                    "キャンセル",
+                    None,
+                    ButtonVariant::Secondary,
+                    false,
+                    theme,
+                    move |_, w, cx| cb_cancel(DuplicatePreGenAction::Close, w, cx),
+                ),
             ))
-            .child(ui_button(
-                "pregen-start",
-                "生成して重複チェック",
-                None,
-                ButtonVariant::Primary,
-                false,
+            .child(focus_ring_wrap(
+                state.focused_button == DuplicatePreGenFocus::Start,
                 theme,
-                move |_, w, cx| cb_start(DuplicatePreGenAction::StartGeneration, w, cx),
+                ui_button(
+                    "pregen-start",
+                    "生成して重複チェック",
+                    None,
+                    ButtonVariant::Primary,
+                    false,
+                    theme,
+                    move |_, w, cx| cb_start(DuplicatePreGenAction::StartGeneration, w, cx),
+                ),
             ))
             .into_any_element()
     } else {
         div()
             .flex()
             .items_center()
-            .gap(px(8.))
-            .child(ui_button(
-                "pregen-abort",
-                if state.is_cancelling {
-                    "中断中..."
-                } else {
-                    "中断"
-                },
-                None,
-                ButtonVariant::Secondary,
-                state.is_cancelling,
+            .gap(px(6.))
+            .child(focus_ring_wrap(
+                !state.is_cancelling,
                 theme,
-                move |_, w, cx| cb_cancel_gen(DuplicatePreGenAction::CancelGeneration, w, cx),
+                ui_button(
+                    "pregen-abort",
+                    if state.is_cancelling {
+                        "中断中..."
+                    } else {
+                        "中断"
+                    },
+                    None,
+                    ButtonVariant::Secondary,
+                    state.is_cancelling,
+                    theme,
+                    move |_, w, cx| cb_cancel_gen(DuplicatePreGenAction::CancelGeneration, w, cx),
+                ),
             ))
             .into_any_element()
     };
@@ -1740,7 +2079,10 @@ pub fn clean_rename_base(base_name: &str) -> String {
 mod tests {
     use super::{
         apply_bracket_suggestion, collect_rename_suggestion_items, detect_active_bracket_context,
-        filter_bracket_suggestions, format_smart_path, RenameBracketType, RenameSuggestionItem,
+        filter_bracket_suggestions, format_smart_path, handle_rename_button_key, DropImportAction,
+        DropImportFocus, DropImportModalState, DuplicatePreGenAction, DuplicatePreGenFocus,
+        DuplicatePreGenModalState, RenameAction, RenameBracketType, RenameFocus, RenameModalState,
+        RenameSuggestionItem,
     };
     use manga_core::{KeywordCategory, MangaBookItem, ParsedBookName};
     use std::path::PathBuf;
@@ -1829,5 +2171,173 @@ mod tests {
         ];
         let items = collect_rename_suggestion_items(&books, "現在選択.zip");
         assert!(items.iter().any(|i| i.formatted == "[サークル名]"));
+    }
+
+    #[test]
+    fn drop_import_keyboard_navigation_respects_skipped_state() {
+        let mut dm = DropImportModalState {
+            dropped_files: vec![PathBuf::from(r"C:\In\a.zip")],
+            target_folder: Some(PathBuf::from(r"C:\Manga")),
+            conflicts: vec!["a.zip".to_string()],
+            overwrite: false,
+            focused: DropImportModalState::default_focus(true, true),
+        };
+        assert!(dm.all_skipped());
+        assert_eq!(dm.focused, DropImportFocus::CancelButton);
+        assert_eq!(
+            dm.focusable_items(),
+            vec![
+                DropImportFocus::OverwriteRadio,
+                DropImportFocus::SkipRadio,
+                DropImportFocus::CancelButton,
+            ]
+        );
+
+        let (moved, act) = dm.handle_key("tab", false, false);
+        assert!(moved);
+        assert!(act.is_none());
+        assert_eq!(dm.focused, DropImportFocus::OverwriteRadio);
+
+        let (moved, act) = dm.handle_key("enter", false, false);
+        assert!(!moved);
+        assert!(matches!(act, Some(DropImportAction::ToggleOverwrite(true))));
+        dm.overwrite = true;
+        assert!(!dm.all_skipped());
+
+        let (moved, act) = dm.handle_key("right", false, false);
+        assert!(moved);
+        assert!(act.is_none());
+        assert_eq!(dm.focused, DropImportFocus::SkipRadio);
+
+        let (moved, act) = dm.handle_key("tab", false, false);
+        assert!(moved);
+        assert!(act.is_none());
+        assert_eq!(dm.focused, DropImportFocus::MoveButton);
+
+        let (moved, act) = dm.handle_key("enter", false, true);
+        assert!(!moved);
+        assert!(act.is_none());
+
+        let (_, act) = dm.handle_key("enter", false, false);
+        assert!(matches!(act, Some(DropImportAction::MoveToFolder)));
+    }
+
+    #[test]
+    fn drop_import_without_target_folder_focuses_open_and_cancel() {
+        let mut dm = DropImportModalState {
+            dropped_files: vec![PathBuf::from(r"C:\In\a.zip")],
+            target_folder: None,
+            conflicts: Vec::new(),
+            overwrite: false,
+            focused: DropImportModalState::default_focus(false, false),
+        };
+        assert_eq!(dm.focused, DropImportFocus::OpenButton);
+        assert_eq!(
+            dm.focusable_items(),
+            vec![DropImportFocus::OpenButton, DropImportFocus::CancelButton]
+        );
+        let (_, act) = dm.handle_key("enter", false, false);
+        assert!(matches!(act, Some(DropImportAction::OpenFirstDirectly)));
+
+        let (moved, _) = dm.handle_key("tab", true, false);
+        assert!(moved);
+        assert_eq!(dm.focused, DropImportFocus::CancelButton);
+        let (_, act) = dm.handle_key("space", false, false);
+        assert!(matches!(act, Some(DropImportAction::Cancel)));
+    }
+
+    #[test]
+    fn pregen_modal_keyboard_handles_before_and_during_generation() {
+        let mut pm = DuplicatePreGenModalState {
+            total_books: 10,
+            pending_count: 4,
+            processed_count: 0,
+            failed_count: 0,
+            is_generating: false,
+            is_cancelling: false,
+            focused_button: DuplicatePreGenFocus::Start,
+        };
+        let (_, act) = pm.handle_key("enter", true);
+        assert!(act.is_none());
+
+        let (_, act) = pm.handle_key("enter", false);
+        assert!(matches!(act, Some(DuplicatePreGenAction::StartGeneration)));
+
+        let (moved, act) = pm.handle_key("left", false);
+        assert!(moved);
+        assert!(act.is_none());
+        assert_eq!(pm.focused_button, DuplicatePreGenFocus::Cancel);
+
+        let (_, act) = pm.handle_key("space", false);
+        assert!(matches!(act, Some(DuplicatePreGenAction::Close)));
+
+        pm.is_generating = true;
+        let (_, act) = pm.handle_key("escape", false);
+        assert!(matches!(act, Some(DuplicatePreGenAction::CancelGeneration)));
+
+        pm.is_cancelling = true;
+        let (_, act) = pm.handle_key("enter", false);
+        assert!(act.is_none());
+    }
+
+    #[test]
+    fn rename_focus_items_skip_disabled_buttons() {
+        assert_eq!(
+            RenameModalState::focusable_items(false, true),
+            vec![
+                RenameFocus::Input,
+                RenameFocus::CancelButton,
+                RenameFocus::ConfirmButton,
+            ]
+        );
+        assert_eq!(
+            RenameModalState::focusable_items(true, false),
+            vec![
+                RenameFocus::Input,
+                RenameFocus::CleanButton,
+                RenameFocus::CancelButton,
+            ]
+        );
+        assert_eq!(
+            RenameModalState::focusable_items(true, true),
+            vec![
+                RenameFocus::Input,
+                RenameFocus::CleanButton,
+                RenameFocus::CancelButton,
+                RenameFocus::ConfirmButton,
+            ]
+        );
+    }
+
+    #[test]
+    fn rename_button_key_transitions_and_modifier_guard() {
+        let mut focus = RenameFocus::CancelButton;
+
+        let (moved, focus_input, act) =
+            handle_rename_button_key(&mut focus, "tab", false, true, true, true);
+        assert!(!moved && !focus_input && act.is_none());
+
+        let (moved, focus_input, _) =
+            handle_rename_button_key(&mut focus, "tab", false, false, true, true);
+        assert!(moved && !focus_input);
+        assert_eq!(focus, RenameFocus::ConfirmButton);
+        assert!(matches!(
+            handle_rename_button_key(&mut focus, "enter", false, false, true, true).2,
+            Some(RenameAction::Confirm)
+        ));
+
+        let (moved, focus_input, _) =
+            handle_rename_button_key(&mut focus, "tab", false, false, true, true);
+        assert!(moved && focus_input);
+        assert_eq!(focus, RenameFocus::Input);
+
+        let (moved, focus_input, _) =
+            handle_rename_button_key(&mut focus, "tab", true, false, true, true);
+        assert!(moved && !focus_input);
+        assert_eq!(focus, RenameFocus::ConfirmButton);
+        assert!(matches!(
+            handle_rename_button_key(&mut focus, "escape", false, false, true, true).2,
+            Some(RenameAction::Cancel)
+        ));
     }
 }

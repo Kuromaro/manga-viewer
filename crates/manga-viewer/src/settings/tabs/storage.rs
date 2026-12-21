@@ -70,16 +70,32 @@ impl SettingsModal {
                                             .child(self.preview_cache_dir.display().to_string()),
                                     ),
                             )
-                            .when(self.draft.custom_cache_dir.is_some(), |el| {
-                                el.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(theme.text_muted)
-                                        .child("※指定されたフォルダ内の MangaViewerCache サブフォルダに安全に隔離・保存されます"),
-                                )
-                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(theme.text_muted)
+                                            .child("※高速なサムネイル読み込み・表示のため、SSD 上のフォルダを推奨します"),
+                                    )
+                                    .when(self.draft.custom_cache_dir.is_some(), |el| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(theme.text_muted)
+                                                .child("※指定されたフォルダ内の MangaViewerCache サブフォルダに安全に隔離・保存されます"),
+                                        )
+                                    }),
+                            )
                             .child(
                                 div()
                                     .w_full()

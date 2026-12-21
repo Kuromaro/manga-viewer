@@ -102,6 +102,14 @@ Download either package from the GitHub **Releases** page:
 | `Delete` | Delete selected book |
 | `F5` | Rescan shelf (manual safety net; normally kept in sync automatically) |
 
+### Keyboard (Dialogs)
+
+| Key | Action |
+| :--- | :--- |
+| `Tab` / `Shift+Tab` / `Arrow keys` | Move focus across buttons, radio options, and text inputs (while rename suggestions are open, selects/applies a suggestion) |
+| `Enter` / `Space` | Activate focused button or toggle radio option (`Enter` submits while focused in a text input) |
+| `Esc` | Cancel / close modal (cancels generation during duplicate pre-generation) |
+
 ### Mouse (Default)
 
 | Input | Action |

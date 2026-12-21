@@ -20,7 +20,7 @@ use crate::settings::helpers::{
 };
 use crate::ui::components::{ui_button, ButtonVariant};
 use crate::ui::icon::{icon, IconName};
-use crate::ui::modal::{render_confirm_dialog, ConfirmModalState};
+use crate::ui::modal::{render_confirm_dialog, ConfirmKeyResult, ConfirmModalState};
 use crate::ui::scrollbar::{
     render_vertical_scrollbar, ScrollbarController, ScrollbarProps, DEFAULT_MIN_THUMB_HEIGHT_PX,
     DEFAULT_TRACK_PAD_Y_PX,
@@ -139,7 +139,6 @@ impl SettingsModal {
             &default_cache_dir,
         );
 
-        let self_entity = cx.entity().clone();
         let ng_input = cx.new(|cx| {
             let mut ti = TextInput::new(cx, "除外する単語または正規表現（例: DL版, /^C\\d+$/i）...")
                 .borderless(true)
@@ -148,10 +147,7 @@ impl SettingsModal {
                 .with_padding_x(4.0)
                 .with_font_size(13.0);
             ti.set_theme(theme);
-            let e = self_entity.clone();
-            ti.on_submit(move |_, _, cx| {
-                e.update(cx, |this, cx| this.submit_ng_keyword(cx));
-            })
+            ti
         });
 
         let license_search_input = cx.new(|cx| {
@@ -175,6 +171,9 @@ impl SettingsModal {
                 }
                 cx.notify();
             }
+            TextInputEvent::Submitted => {
+                this.submit_ng_keyword(cx);
+            }
             TextInputEvent::RightClicked(pos) => {
                 this.text_context_menu = Some(TextInputContextMenuState::for_input(
                     input_ent.clone(),
@@ -187,6 +186,9 @@ impl SettingsModal {
             TextInputEvent::Escaped => {
                 if this.text_context_menu.is_some() {
                     this.text_context_menu = None;
+                    cx.notify();
+                } else if this.confirm_dialog.is_some() {
+                    this.confirm_dialog = None;
                     cx.notify();
                 } else if this.editing_ng_index.is_some() {
                     this.cancel_ng_edit(cx);
@@ -213,6 +215,9 @@ impl SettingsModal {
                 TextInputEvent::Escaped => {
                     if this.text_context_menu.is_some() {
                         this.text_context_menu = None;
+                        cx.notify();
+                    } else if this.confirm_dialog.is_some() {
+                        this.confirm_dialog = None;
                         cx.notify();
                     } else if !input_ent.read(cx).text().is_empty() {
                         input_ent.update(cx, |ti, cx| ti.clear(cx));
@@ -304,6 +309,7 @@ impl SettingsModal {
             confirm_label: "削除する".into(),
             cancel_label: "キャンセル".into(),
             is_danger: true,
+            focused_button: ConfirmModalState::default_focus(true),
             on_confirm: Arc::new(move |window, cx| {
                 ent.update(cx, |this, cx| {
                     this.confirm_dialog = None;
@@ -549,13 +555,39 @@ impl SettingsModal {
             return;
         }
 
+        if self.confirm_dialog.is_some() {
+            cx.stop_propagation();
+            let mods = &event.keystroke.modifiers;
+            let has_cmd_mod = mods.control || mods.alt || mods.platform;
+            let result = self
+                .confirm_dialog
+                .as_mut()
+                .map(|cm| cm.handle_key(event.keystroke.key.as_str(), has_cmd_mod))
+                .unwrap_or(ConfirmKeyResult::Ignored);
+            match result {
+                ConfirmKeyResult::FocusChanged => {
+                    cx.notify();
+                }
+                ConfirmKeyResult::Cancel => {
+                    self.confirm_dialog = None;
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                }
+                ConfirmKeyResult::Confirm => {
+                    if let Some(cb) = self.confirm_dialog.as_ref().map(|cm| Arc::clone(&cm.on_confirm))
+                    {
+                        cb(window, cx);
+                    }
+                }
+                ConfirmKeyResult::Ignored => {}
+            }
+            return;
+        }
+
         if event.keystroke.key.as_str() == "escape" {
             cx.stop_propagation();
             if self.text_context_menu.is_some() {
                 self.text_context_menu = None;
-                cx.notify();
-            } else if self.confirm_dialog.is_some() {
-                self.confirm_dialog = None;
                 cx.notify();
             } else if self.editing_ng_index.is_some() {
                 self.cancel_ng_edit(cx);

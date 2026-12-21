@@ -27,15 +27,15 @@ use crate::input_bindings::{resolve_shelf_key_action, ShelfAction};
 use crate::shelf::card::{render_book_card, BookCardProps};
 use crate::shelf::dialogs::{
     render_context_menu, render_drop_import_modal, render_duplicate_pregen_modal,
-    render_rename_modal, BookContextMenuState, DropImportModalState, DuplicatePreGenAction,
-    DuplicatePreGenModalState, PopupScrollbarArg, RenameModalState,
+    render_rename_modal, BookContextMenuState, DropImportModalState, DuplicatePreGenModalState,
+    PopupScrollbarArg, RenameModalState,
 };
 use crate::shelf::header::ShelfHeaderState;
 use crate::shelf::thumbnail_worker::{PreGenProgressEvent, ThumbnailReadyEvent};
 use crate::ui::components::format_thousands;
 use crate::ui::icon::{icon, IconName};
 use crate::ui::image_cache::{ManagedImageCache, TextureGcQueue};
-use crate::ui::modal::{render_confirm_dialog, ConfirmModalState};
+use crate::ui::modal::{render_confirm_dialog, ConfirmKeyResult, ConfirmModalState};
 use crate::ui::scrollbar::{
     compute_scrollbar_metrics, render_vertical_scrollbar, ScrollbarController, ScrollbarProps,
     VerticalScrollbarState, COMPACT_MIN_THUMB_HEIGHT_PX, COMPACT_TRACK_PAD_Y_PX,
@@ -141,6 +141,7 @@ impl ShelfView {
         gc: TextureGcQueue,
         theme: ThemeTokens,
         initial_folder: Option<PathBuf>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let (thumb_tx, thumb_rx) = flume::unbounded::<ThumbnailReadyEvent>();
@@ -209,8 +210,6 @@ impl ShelfView {
         })
         .detach();
 
-        let search_esc_ent = cx.entity().clone();
-        let search_sub_ent = cx.entity().clone();
         let search_input = cx.new(|cx| {
             let mut input = TextInput::new(cx, "検索 (スペースAND / -除外)")
                 .borderless(true)
@@ -220,28 +219,6 @@ impl ShelfView {
                 .with_font_size(13.0);
             input.set_theme(theme);
             input
-                .on_submit(move |txt, window, cx| {
-                    let txt = txt.to_string();
-                    search_sub_ent.update(cx, |view, cx| {
-                        view.submit_search_query(&txt, window, cx);
-                    });
-                })
-                .on_escape(move |window, cx| {
-                    search_esc_ent.update(cx, |view, cx| {
-                        if view.text_context_menu.is_some() {
-                            view.text_context_menu = None;
-                            cx.notify();
-                        } else if view.search_dropdown_open {
-                            view.search_dropdown_open = false;
-                            view.search_dropdown_highlight = None;
-                            cx.notify();
-                        } else if !view.search_input.read(cx).text().is_empty() {
-                            view.clear_search(cx);
-                        } else {
-                            view.focus(window, cx);
-                        }
-                    });
-                })
         });
 
         let sub_observe = cx.observe(&search_input, |this, input_ent, cx| {
@@ -256,8 +233,8 @@ impl ShelfView {
             cx.notify();
         });
 
-        let sub_events = cx.subscribe(&search_input, |this, _, ev: &TextInputEvent, cx| {
-            this.handle_search_input_event(ev, cx);
+        let sub_events = cx.subscribe_in(&search_input, window, |this, _, ev: &TextInputEvent, window, cx| {
+            this.handle_search_input_event(ev, window, cx);
         });
 
         let mut view = Self {
@@ -456,7 +433,12 @@ impl ShelfView {
         items
     }
 
-    fn handle_search_input_event(&mut self, ev: &TextInputEvent, cx: &mut Context<Self>) {
+    fn handle_search_input_event(
+        &mut self,
+        ev: &TextInputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match ev {
             TextInputEvent::FocusChanged(focused) => {
                 if *focused {
@@ -529,15 +511,28 @@ impl ShelfView {
                 }
                 cx.notify();
             }
-            TextInputEvent::Submitted => {}
+            TextInputEvent::Submitted => {
+                let txt = self.search_input.read(cx).text().to_string();
+                self.submit_search_query(&txt, window, cx);
+            }
             TextInputEvent::Escaped => {
-                self.search_dropdown_open = false;
-                self.search_dropdown_highlight = None;
-                cx.notify();
+                if self.text_context_menu.is_some() {
+                    self.text_context_menu = None;
+                    cx.notify();
+                } else if self.search_dropdown_open {
+                    self.search_dropdown_open = false;
+                    self.search_dropdown_highlight = None;
+                    cx.notify();
+                } else if !self.search_input.read(cx).text().is_empty() {
+                    self.clear_search(cx);
+                } else {
+                    self.focus(window, cx);
+                }
             }
             TextInputEvent::Changed
             | TextInputEvent::CursorMoved
             | TextInputEvent::TabPressed
+            | TextInputEvent::BackTabPressed
             | TextInputEvent::FormatShortcut => {}
         }
     }
@@ -962,28 +957,71 @@ impl ShelfView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pre) = &self.pregen_modal {
-            if event.keystroke.key.as_str() == "escape" {
-                if pre.is_generating && !pre.is_cancelling {
-                    self.handle_pregen_action(DuplicatePreGenAction::CancelGeneration, window, cx);
-                } else if !pre.is_generating {
-                    self.handle_pregen_action(DuplicatePreGenAction::Close, window, cx);
-                }
+        let mods = &event.keystroke.modifiers;
+        let has_cmd_mod = mods.control || mods.alt || mods.platform;
+
+        if self.pregen_modal.is_some() {
+            let (moved, action) = self
+                .pregen_modal
+                .as_mut()
+                .map(|pm| pm.handle_key(event.keystroke.key.as_str(), has_cmd_mod))
+                .unwrap_or((false, None));
+            if moved {
+                cx.notify();
+            } else if let Some(act) = action {
+                self.handle_pregen_action(act, window, cx);
             }
             return;
         }
 
-        if self.confirm_modal.is_some()
-            || self.drop_modal.is_some()
-            || self.context_menu.is_some()
+        if self.confirm_modal.is_some() {
+            let result = self
+                .confirm_modal
+                .as_mut()
+                .map(|cm| cm.handle_key(event.keystroke.key.as_str(), has_cmd_mod))
+                .unwrap_or(ConfirmKeyResult::Ignored);
+            match result {
+                ConfirmKeyResult::FocusChanged => {
+                    cx.notify();
+                }
+                ConfirmKeyResult::Cancel => {
+                    self.confirm_modal = None;
+                    self.focus(window, cx);
+                    cx.notify();
+                }
+                ConfirmKeyResult::Confirm => {
+                    if let Some(cb) = self.confirm_modal.as_ref().map(|cm| Arc::clone(&cm.on_confirm))
+                    {
+                        cb(window, cx);
+                    }
+                }
+                ConfirmKeyResult::Ignored => {}
+            }
+            return;
+        }
+
+        if self.drop_modal.is_some() {
+            let shift = event.keystroke.modifiers.shift;
+            let (moved, action) = self
+                .drop_modal
+                .as_mut()
+                .map(|dm| dm.handle_key(event.keystroke.key.as_str(), shift, has_cmd_mod))
+                .unwrap_or((false, None));
+            if moved {
+                cx.notify();
+            } else if let Some(act) = action {
+                self.handle_drop_action(act, window, cx);
+            }
+            return;
+        }
+
+        if self.context_menu.is_some()
             || self.text_context_menu.is_some()
             || self.recent_dropdown_open
             || self.sort_dropdown_open
             || self.search_dropdown_open
         {
             if event.keystroke.key.as_str() == "escape" {
-                self.confirm_modal = None;
-                self.drop_modal = None;
                 self.context_menu = None;
                 self.text_context_menu = None;
                 self.recent_dropdown_open = false;
@@ -995,6 +1033,47 @@ impl ShelfView {
         }
 
         if self.rename_modal.is_some() {
+            let input_focused = self
+                .rename_modal
+                .as_ref()
+                .is_some_and(|rm| rm.input.read(cx).focus_handle(cx).is_focused(window));
+            if input_focused {
+                return;
+            }
+            let shift = event.keystroke.modifiers.shift;
+            let cur_text = self
+                .rename_modal
+                .as_ref()
+                .map(|rm| rm.input.read(cx).text().to_string())
+                .unwrap_or_default();
+            let input_handle = self
+                .rename_modal
+                .as_ref()
+                .map(|rm| rm.input.read(cx).focus_handle(cx));
+            let (moved, focus_input, action) = self
+                .rename_modal
+                .as_mut()
+                .map(|rm| {
+                    let (can_clean, can_submit, _) = rm.evaluate_input(&cur_text);
+                    rm.handle_key_on_button(
+                        event.keystroke.key.as_str(),
+                        shift,
+                        has_cmd_mod,
+                        can_clean,
+                        can_submit,
+                    )
+                })
+                .unwrap_or((false, false, None));
+            if focus_input {
+                if let Some(h) = input_handle {
+                    window.focus(&h, cx);
+                }
+            }
+            if moved {
+                cx.notify();
+            } else if let Some(act) = action {
+                self.handle_rename_action(act, window, cx);
+            }
             return;
         }
 
