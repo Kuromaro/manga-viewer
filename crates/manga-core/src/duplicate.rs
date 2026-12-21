@@ -4,10 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::library::MangaBookItem;
-use crate::naming::natural_compare;
+use crate::naming::{natural_compare, SEPARATOR_CHARS};
 use crate::search::{
     find_leading_classification_idx, find_top_level_brackets, format_file_size,
-    normalize_nfkc_compat, split_book_extension,
+    normalize_nfkc_compat, rebuild_text_excluding_brackets, split_book_extension,
 };
 
 /// 重複判定に一致した理由種別
@@ -244,12 +244,12 @@ pub fn extract_normalized_duplicate_key(file_name: &str) -> NormalizedDuplicateK
         })
         .collect();
 
-    let (brackets, outside) = find_top_level_brackets(&normalized_base);
+    let (brackets, _outside) = find_top_level_brackets(&normalized_base);
 
     let classification_idx = find_leading_classification_idx(&normalized_base, &brackets);
 
     let main_author_idx = brackets.iter().enumerate().find_map(|(idx, b)| {
-        if Some(idx) != classification_idx && matches!(b.open_char, '[' | '【') {
+        if Some(idx) != classification_idx && b.open_char == '[' {
             Some(idx)
         } else {
             None
@@ -258,23 +258,27 @@ pub fn extract_normalized_duplicate_key(file_name: &str) -> NormalizedDuplicateK
 
     let mut authors = Vec::new();
     let mut bracket_part_tokens = Vec::new();
+    let mut is_meta_bracket = vec![false; brackets.len()];
 
     for (idx, b) in brackets.iter().enumerate() {
         if Some(idx) == classification_idx {
+            is_meta_bracket[idx] = true;
             continue;
         }
         if Some(idx) != main_author_idx {
             if let Some(part_token) = extract_part_token_from_bracket(&b.content) {
                 bracket_part_tokens.push(part_token);
+                is_meta_bracket[idx] = true;
                 continue;
             }
         }
-        if Some(idx) == main_author_idx && matches!(b.open_char, '[' | '【') {
+        if Some(idx) == main_author_idx && b.open_char == '[' {
+            is_meta_bracket[idx] = true;
             let (inner_nodes, inner_outside) = find_top_level_brackets(&b.content);
             let pieces = std::iter::once(inner_outside)
                 .chain(inner_nodes.into_iter().map(|n| n.content));
             for piece in pieces {
-                for seg in piece.split([',', '，', '、', '/', '／', ';', '；']) {
+                for seg in piece.split(|c| SEPARATOR_CHARS.contains(&c)) {
                     let cleaned = clean_author_token(seg);
                     if !cleaned.is_empty() && !authors.contains(&cleaned) {
                         authors.push(cleaned);
@@ -284,7 +288,37 @@ pub fn extract_normalized_duplicate_key(file_name: &str) -> NormalizedDuplicateK
         }
     }
 
-    let raw_outside = normalize_nfkc_compat(&outside)
+    // タイトル本体の途中にある括弧（全角・半角問わず）および、
+    // 分類・作者・パート以外の丸括弧（(...) / （...））はタイトルの一部として保持する
+    let base_chars: Vec<char> = normalized_base.chars().collect();
+    let spans: Vec<(usize, usize)> = brackets
+        .iter()
+        .map(|b| (b.start_index, b.start_index + b.content.chars().count() + 2))
+        .collect();
+    let mut is_outside_char = vec![true; base_chars.len()];
+    for &(start, end) in &spans {
+        for flag in is_outside_char.iter_mut().take(end.min(base_chars.len())).skip(start) {
+            *flag = false;
+        }
+    }
+    let first_outside_non_ws = (0..base_chars.len()).find(|&i| is_outside_char[i] && !base_chars[i].is_whitespace());
+    let last_outside_non_ws = (0..base_chars.len()).rev().find(|&i| is_outside_char[i] && !base_chars[i].is_whitespace());
+
+    let title_text = rebuild_text_excluding_brackets(&normalized_base, &brackets, |idx, b| {
+        if is_meta_bracket[idx] {
+            return true;
+        }
+        let start = b.start_index;
+        let end = (start + b.content.chars().count() + 2).min(base_chars.len());
+        let is_title_bracket = b.open_char == '('
+            || matches!(
+                (first_outside_non_ws, last_outside_non_ws),
+                (Some(first), Some(last)) if first < start && end <= last
+            );
+        !is_title_bracket
+    });
+
+    let raw_outside = normalize_nfkc_compat(&title_text)
         .to_lowercase()
         .replace('篇', "編");
     let raw_title = if bracket_part_tokens.is_empty() {
@@ -724,6 +758,57 @@ mod tests {
         assert_eq!(res.group_count, 1);
         assert_eq!(res.duplicate_indices.len(), 2);
         assert!(!res.badge_by_path.contains_key(&books[2].path));
+    }
+
+    #[test]
+    fn test_inline_title_brackets_distinguish_titles() {
+        // タイトル途中の括弧（全角・半角問わず）はタイトルの一部として区別される
+        let zenkaku = vec![
+            make_book("[XXX] YYYYYYZZZZ.zip", 10_000, Some(20), None),
+            make_book("[XXX] YYYYYY（A）ZZZZ.zip", 12_000, Some(22), None),
+        ];
+        assert_eq!(detect_duplicate_books(&zenkaku, 5).group_count, 0);
+
+        let hankaku = vec![
+            make_book("[XXX] YYYYYYZZZZ.zip", 10_000, Some(20), None),
+            make_book("[XXX] YYYYYY(A)ZZZZ.zip", 12_000, Some(22), None),
+        ];
+        assert_eq!(detect_duplicate_books(&hankaku, 5).group_count, 0);
+
+        // 全角・半角の違いのみなら同じタイトルとして一致する
+        let same_width_diff = vec![
+            make_book("[XXX] YYYYYY（A）ZZZZ.zip", 10_000, Some(20), None),
+            make_book("[XXX] YYYYYY(A)ZZZZ.zip", 12_000, Some(22), None),
+        ];
+        assert_eq!(detect_duplicate_books(&same_width_diff, 5).group_count, 1);
+
+        // 末尾のタグ括弧 [DL版] は従来どおり除外されて一致する
+        let trailing_tag = vec![
+            make_book("[XXX] YYYYYY（A）ZZZZ.zip", 10_000, Some(20), None),
+            make_book("[XXX] YYYYYY(A)ZZZZ [DL版].cbz", 12_000, Some(22), None),
+        ];
+        assert_eq!(detect_duplicate_books(&trailing_tag, 5).group_count, 1);
+
+        // 全角角括弧の別作者・同名作品は誤一致しない
+        let zenkaku_authors = vec![
+            make_book("［作者A］ 作品名.zip", 10_000, Some(20), None),
+            make_book("［作者B］ 作品名.zip", 12_000, Some(22), None),
+        ];
+        assert_eq!(detect_duplicate_books(&zenkaku_authors, 5).group_count, 0);
+
+        // タイトル末尾に連続する丸括弧 (A) (C) vs (B) (C) も不一致として扱う
+        let trailing_round_diff = vec![
+            make_book("[XXX] YYYYYY (A) (C).zip", 10_000, Some(20), None),
+            make_book("[XXX] YYYYYY (B) (C).zip", 12_000, Some(22), None),
+        ];
+        assert_eq!(detect_duplicate_books(&trailing_round_diff, 5).group_count, 0);
+
+        // 末尾の丸括弧が同一かつ [DL版] の有無のみなら一致する
+        let trailing_round_same = vec![
+            make_book("[XXX] YYYYYY (A) (C).zip", 10_000, Some(20), None),
+            make_book("[XXX] YYYYYY （A） （C） [DL版].cbz", 12_000, Some(22), None),
+        ];
+        assert_eq!(detect_duplicate_books(&trailing_round_same, 5).group_count, 1);
     }
 
     #[test]

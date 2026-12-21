@@ -19,38 +19,35 @@ pub struct BookNameParser {
     pub ng_words: Vec<String>,
 }
 
+/// 括弧ペアの定義（開き括弧, 閉じ括弧）
+pub(crate) const BRACKET_PAIRS: &[(char, char)] = &[
+    ('[', ']'),
+    ('(', ')'),
+    ('{', '}'),
+    ('（', '）'),
+    ('［', '］'),
+];
+
+/// 括弧内キーワードの分割に使用する区切り文字一覧
+pub(crate) const SEPARATOR_CHARS: &[char] = &[',', '，', '、', '/', '／', ';', '；'];
+
 impl BookNameParser {
     /// 指定された NG ワードリストを用いて [`BookNameParser`] を生成する
     pub fn new(ng_words: Vec<String>) -> Self {
         Self { ng_words }
     }
 
-    /// 括弧ペアの定義（開き括弧, 閉じ括弧）
-    const BRACKET_PAIRS: &[(char, char)] = &[
-        ('[', ']'),
-        ('(', ')'),
-        ('【', '】'),
-        ('{', '}'),
-        ('（', '）'),
-        ('［', '］'),
-    ];
-
-    /// 区切り文字の定義
-    const SEPARATOR_CHARS: &[char] = &[
-        ',', '，', '、', '/', '／', ';', '；',
-    ];
-
     /// 文字列から第1階層の括弧内のテキスト群と、括弧を除去した外側テキストを抽出する（O(N) 単一パス）
     fn parse_brackets_shallow(text: &str) -> (Vec<String>, String) {
-        let mut open_stacks: [Vec<usize>; 6] = Default::default();
+        let mut open_stacks: [Vec<usize>; 5] = Default::default();
         let mut spans: Vec<(usize, usize, usize)> = Vec::new(); // (open_start, content_start, close_end)
 
         for (i, c) in text.char_indices() {
-            if let Some(pair_idx) = Self::BRACKET_PAIRS.iter().position(|(open_ch, _)| *open_ch == c) {
+            if let Some(pair_idx) = BRACKET_PAIRS.iter().position(|(open_ch, _)| *open_ch == c) {
                 open_stacks[pair_idx].push(i);
-            } else if let Some(pair_idx) = Self::BRACKET_PAIRS.iter().position(|(_, close_ch)| *close_ch == c) {
+            } else if let Some(pair_idx) = BRACKET_PAIRS.iter().position(|(_, close_ch)| *close_ch == c) {
                 if let Some(open_start) = open_stacks[pair_idx].pop() {
-                    let content_start = open_start + Self::BRACKET_PAIRS[pair_idx].0.len_utf8();
+                    let content_start = open_start + BRACKET_PAIRS[pair_idx].0.len_utf8();
                     let close_end = i + c.len_utf8();
                     // この括弧ペアより内側にあった既存スパン・未閉鎖開き括弧を取り込む
                     while let Some(&(prev_start, _, _)) = spans.last() {
@@ -134,7 +131,7 @@ impl BookNameParser {
         let mut seen = std::collections::HashSet::new();
 
         for content in bracket_contents {
-            let parts = content.split(|c| Self::SEPARATOR_CHARS.contains(&c));
+            let parts = content.split(|c| SEPARATOR_CHARS.contains(&c));
             for part in parts {
                 let trimmed = part.trim();
                 if trimmed.is_empty() {

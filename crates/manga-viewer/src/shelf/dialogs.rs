@@ -204,8 +204,8 @@ pub fn collect_rename_suggestion_items(
         let normalized: String = base
             .chars()
             .map(|c| match c {
-                '［' | '【' => '[',
-                '］' | '】' => ']',
+                '［' => '[',
+                '］' => ']',
                 '（' => '(',
                 '）' => ')',
                 other => other,
@@ -2139,7 +2139,7 @@ mod tests {
     }
 
     #[test]
-    fn collects_sumitsuki_brackets_as_square_suggestions() {
+    fn ignores_sumitsuki_brackets_in_suggestions() {
         let books = vec![
             MangaBookItem {
                 path: PathBuf::from(r"C:\Manga\【サークル名】作品1.zip"),
@@ -2171,7 +2171,7 @@ mod tests {
             },
         ];
         let items = collect_rename_suggestion_items(&books, "現在選択.zip");
-        assert!(items.iter().any(|i| i.formatted == "[サークル名]"));
+        assert!(!items.iter().any(|i| i.formatted == "[サークル名]"));
     }
 
     #[test]

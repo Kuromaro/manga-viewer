@@ -32,7 +32,7 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 - **Single-file KVS cache (`redb`) & portable-first storage**: Aggregates cache and metadata per folder into `<folder_hash>.redb`, with automatic cleanup of missing folders and protection for external drives. Defaults to portable mode (`settings.toml` / `cache/` beside the executable).
 - **AND / NOT search, favorites, history & keyword extraction**: Supports space-separated AND and `-word` exclusion queries, favorites & search history dropdown, right-click keyword extraction (auto-copied to clipboard), and regex-capable excluded keywords.
 - **Duplicate & similarity detection (`[Duplicate Check]`)**: Three-stage detection using file size, normalized title + author, and 64-bit cover dHash similarity, including a progress modal for batch thumbnail pre-generation.
-- **Convenient file operations**: Drag-and-drop import (move/copy) for all 9 supported formats, custom rename dialog (`F2`) with bracket suggestions (`[` / `【` / `(`), formatting helpers, and 64-step Undo/Redo, reveal in Explorer (`Ctrl+E`), and delete confirmation dialog.
+- **Convenient file operations**: Drag-and-drop import (move/copy) for all 9 supported formats, custom rename dialog (`F2`) with bracket suggestions (`[` / `(`), formatting helpers, and 64-step Undo/Redo, reveal in Explorer (`Ctrl+E`), and delete confirmation dialog.
 
 ### 4. Comfortable Reading UI & Layout
 - **Seamless center-gutter spread stage & front-matter detection**: Automatically displays covers and landscape pages singly, and pads narrow right-side pages on the right edge. Supports `S` (advance 1 page), `V` (toggle spread / single page), and `T` (set current page as cover), saved per book.

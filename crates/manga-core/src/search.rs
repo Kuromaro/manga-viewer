@@ -6,21 +6,8 @@ use std::collections::{HashMap, HashSet};
 use regex::RegexBuilder;
 
 use crate::library::MangaBookItem;
-use crate::naming::natural_compare;
+use crate::naming::{natural_compare, BRACKET_PAIRS, SEPARATOR_CHARS};
 use crate::validate_safe_regex_pattern;
-
-/// 括弧ペアの定義（開き括弧, 閉じ括弧）
-const BRACKET_PAIRS: &[(char, char)] = &[
-    ('[', ']'),
-    ('(', ')'),
-    ('【', '】'),
-    ('{', '}'),
-    ('（', '）'),
-    ('［', '］'),
-];
-
-/// 括弧内キーワードの分割に使用する区切り文字一覧
-const SEPARATOR_CHARS: &[char] = &[',', '，', '、', '/', '／', ';', '；'];
 
 /// 抽出されたキーワードのカテゴリ区分
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +106,32 @@ pub(crate) fn find_top_level_brackets(text: &str) -> (Vec<TopBracketNode>, Strin
     }
 
     (brackets, outside)
+}
+
+/// 括弧一覧のうち `is_excluded(idx, node)` が `true` の括弧のみを除いて文字列を再構築する
+pub(crate) fn rebuild_text_excluding_brackets(
+    text: &str,
+    brackets: &[TopBracketNode],
+    is_excluded: impl Fn(usize, &TopBracketNode) -> bool,
+) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (idx, b) in brackets.iter().enumerate() {
+        let start = b.start_index;
+        let end = (start + b.content.chars().count() + 2).min(chars.len());
+        if cursor < start {
+            out.extend(&chars[cursor..start]);
+        }
+        if !is_excluded(idx, b) {
+            out.extend(&chars[start..end]);
+        }
+        cursor = end;
+    }
+    if cursor < chars.len() {
+        out.extend(&chars[cursor..]);
+    }
+    out
 }
 
 /// 先頭にある丸括弧ブロック（分類ラベル等）のインデックスを返す
@@ -260,7 +273,7 @@ pub fn extract_categorized_keywords(
     ng_keywords: &[String],
 ) -> Vec<CategorizedKeyword> {
     let (base_name, _) = split_book_extension(file_name);
-    let (brackets, outside) = find_top_level_brackets(base_name);
+    let (brackets, _outside) = find_top_level_brackets(base_name);
 
     let mut raw_classifications = Vec::new();
     let mut raw_circle: Option<String> = None;
@@ -279,7 +292,7 @@ pub fn extract_categorized_keywords(
     }
 
     let mut main_bracket_idx = brackets.iter().enumerate().find_map(|(idx, b)| {
-        if Some(idx) != classification_idx && matches!(b.open_char, '[' | '［' | '【') {
+        if Some(idx) != classification_idx && matches!(b.open_char, '[' | '［') {
             Some(idx)
         } else {
             None
@@ -327,8 +340,32 @@ pub fn extract_categorized_keywords(
         }
     }
 
-    for (idx, b) in brackets.iter().enumerate() {
+    // 分類・メイン（サークル/作者）以外の括弧について、末尾の角括弧（例: `[DL版]`）と
+    // その直前（または末尾）の丸括弧1つ（例: `(EEE, FFF)`）をタグ扱いとし、
+    // それ以外（例: タイトル途中の `(D)`）はタイトル本体の一部として残す
+    let mut tag_bracket_indices = HashSet::new();
+    let mut seen_trailing_round = false;
+    for (idx, b) in brackets.iter().enumerate().rev() {
         if Some(idx) == classification_idx || Some(idx) == main_bracket_idx {
+            continue;
+        }
+        let is_round = matches!(b.open_char, '(' | '（');
+        let is_square = matches!(b.open_char, '[' | '［');
+        if is_square && !seen_trailing_round {
+            tag_bracket_indices.insert(idx);
+        } else if is_round && !seen_trailing_round {
+            tag_bracket_indices.insert(idx);
+            seen_trailing_round = true;
+        } else if tag_bracket_indices.is_empty() {
+            tag_bracket_indices.insert(idx);
+            break;
+        } else {
+            break;
+        }
+    }
+
+    for (idx, b) in brackets.iter().enumerate() {
+        if !tag_bracket_indices.contains(&idx) {
             continue;
         }
         let (inner_contents, inner_outside) = parse_brackets_recursive(&b.content, 0);
@@ -341,6 +378,12 @@ pub fn extract_categorized_keywords(
             }
         }
     }
+
+    let title_buf = rebuild_text_excluding_brackets(base_name, &brackets, |idx, _| {
+        Some(idx) == classification_idx
+            || Some(idx) == main_bracket_idx
+            || tag_bracket_indices.contains(&idx)
+    });
 
     let mut result = Vec::new();
     let mut seen = HashSet::new();
@@ -367,7 +410,7 @@ pub fn extract_categorized_keywords(
     for author in &raw_authors {
         add_if_valid(author, KeywordCategory::Author, "作　者");
     }
-    let title = outside.trim();
+    let title = title_buf.trim();
     if !title.is_empty() {
         add_if_valid(title, KeywordCategory::Title, "タイトル");
     }
@@ -536,7 +579,7 @@ pub fn format_clean_book_base_name(name: &str) -> String {
     let mut i = 0;
     while i < len {
         let c = chars[i];
-        if matches!(c, '[' | '(' | '【' | '{') {
+        if matches!(c, '[' | '(' | '{') {
             no_inner_space.push(c);
             i += 1;
             while i < len && chars[i].is_whitespace() {
@@ -549,7 +592,7 @@ pub fn format_clean_book_base_name(name: &str) -> String {
             while j < len && chars[j].is_whitespace() {
                 j += 1;
             }
-            if j < len && matches!(chars[j], ']' | ')' | '】' | '}') {
+            if j < len && matches!(chars[j], ']' | ')' | '}') {
                 i = j;
                 continue;
             }
@@ -565,20 +608,20 @@ pub fn format_clean_book_base_name(name: &str) -> String {
     let spaced_chars: Vec<char> = no_inner_space.chars().collect();
     let mut result = String::with_capacity(no_inner_space.len() + 8);
     for (idx, &c) in spaced_chars.iter().enumerate() {
-        if matches!(c, '[' | '(' | '【' | '{') {
+        if matches!(c, '[' | '(' | '{') {
             if let Some(prev) = result.chars().next_back() {
-                if !prev.is_whitespace() && !matches!(prev, '[' | '(' | '【' | '{') {
+                if !prev.is_whitespace() && !matches!(prev, '[' | '(' | '{') {
                     result.push(' ');
                 }
             }
         }
         result.push(c);
-        if matches!(c, ']' | ')' | '】' | '}') {
+        if matches!(c, ']' | ')' | '}') {
             if let Some(&next) = spaced_chars.get(idx + 1) {
                 if !next.is_whitespace()
                     && !matches!(
                         next,
-                        ']' | ')' | '】' | '}' | ',' | '，' | '、' | '.' | ';' | '；'
+                        ']' | ')' | '}' | ',' | '，' | '、' | '.' | ';' | '；'
                     )
                 {
                     result.push(' ');
@@ -622,7 +665,7 @@ pub fn collect_rename_bracket_suggestions(books: &[MangaBookItem]) -> Vec<String
                 continue;
             }
             let formatted = match b.open_char {
-                '[' | '【' => format!("[{}]", content),
+                '[' => format!("[{}]", content),
                 '(' => format!("({})", content),
                 _ => continue,
             };
@@ -677,6 +720,135 @@ mod tests {
             thumbnail_path: None,
             cover_dhash: None,
         }
+    }
+
+    #[test]
+    fn test_extract_categorized_keywords_keeps_title_parentheses() {
+        let kws1 = extract_categorized_keywords("[AAA (BBB, CCC)] XXXX (D) (EEE, FFF).zip", &[]);
+        assert_eq!(
+            kws1,
+            vec![
+                CategorizedKeyword {
+                    text: "AAA".to_string(),
+                    category: KeywordCategory::Circle,
+                    category_label: "サークル",
+                },
+                CategorizedKeyword {
+                    text: "BBB".to_string(),
+                    category: KeywordCategory::Author,
+                    category_label: "作　者",
+                },
+                CategorizedKeyword {
+                    text: "CCC".to_string(),
+                    category: KeywordCategory::Author,
+                    category_label: "作　者",
+                },
+                CategorizedKeyword {
+                    text: "XXXX (D)".to_string(),
+                    category: KeywordCategory::Title,
+                    category_label: "タイトル",
+                },
+                CategorizedKeyword {
+                    text: "EEE".to_string(),
+                    category: KeywordCategory::Tag,
+                    category_label: "タ　グ",
+                },
+                CategorizedKeyword {
+                    text: "FFF".to_string(),
+                    category: KeywordCategory::Tag,
+                    category_label: "タ　グ",
+                },
+            ]
+        );
+
+        let kws2 = extract_categorized_keywords("[BBB] XXXX (D) (EEE, FFF).zip", &[]);
+        assert_eq!(
+            kws2,
+            vec![
+                CategorizedKeyword {
+                    text: "BBB".to_string(),
+                    category: KeywordCategory::Author,
+                    category_label: "作　者",
+                },
+                CategorizedKeyword {
+                    text: "XXXX (D)".to_string(),
+                    category: KeywordCategory::Title,
+                    category_label: "タイトル",
+                },
+                CategorizedKeyword {
+                    text: "EEE".to_string(),
+                    category: KeywordCategory::Tag,
+                    category_label: "タ　グ",
+                },
+                CategorizedKeyword {
+                    text: "FFF".to_string(),
+                    category: KeywordCategory::Tag,
+                    category_label: "タ　グ",
+                },
+            ]
+        );
+
+        let kws3 = extract_categorized_keywords("(GGG) [BBB] XXXX (D) (EEE, FFF).zip", &[]);
+        assert_eq!(
+            kws3,
+            vec![
+                CategorizedKeyword {
+                    text: "GGG".to_string(),
+                    category: KeywordCategory::Classification,
+                    category_label: "分　類",
+                },
+                CategorizedKeyword {
+                    text: "BBB".to_string(),
+                    category: KeywordCategory::Author,
+                    category_label: "作　者",
+                },
+                CategorizedKeyword {
+                    text: "XXXX (D)".to_string(),
+                    category: KeywordCategory::Title,
+                    category_label: "タイトル",
+                },
+                CategorizedKeyword {
+                    text: "EEE".to_string(),
+                    category: KeywordCategory::Tag,
+                    category_label: "タ　グ",
+                },
+                CategorizedKeyword {
+                    text: "FFF".to_string(),
+                    category: KeywordCategory::Tag,
+                    category_label: "タ　グ",
+                },
+            ]
+        );
+
+        let kws4 = extract_categorized_keywords(
+            "[BBB] XXXX (D) (EEE, FFF) [DL版].zip",
+            &["DL版".to_string()],
+        );
+        assert_eq!(
+            kws4,
+            vec![
+                CategorizedKeyword {
+                    text: "BBB".to_string(),
+                    category: KeywordCategory::Author,
+                    category_label: "作　者",
+                },
+                CategorizedKeyword {
+                    text: "XXXX (D)".to_string(),
+                    category: KeywordCategory::Title,
+                    category_label: "タイトル",
+                },
+                CategorizedKeyword {
+                    text: "EEE".to_string(),
+                    category: KeywordCategory::Tag,
+                    category_label: "タ　グ",
+                },
+                CategorizedKeyword {
+                    text: "FFF".to_string(),
+                    category: KeywordCategory::Tag,
+                    category_label: "タ　グ",
+                },
+            ]
+        );
     }
 
     #[test]
