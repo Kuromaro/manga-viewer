@@ -59,6 +59,7 @@ impl SettingsModal {
                         move |_, cx| {
                             e_clr.update(cx, |this, cx| {
                                 clear_key_binding_slot(&mut this.draft.key_bindings, field, slot);
+                                this.commit_draft(cx);
                                 if this.capturing_key == Some((field, slot)) {
                                     this.capturing_key = None;
                                 }
@@ -108,6 +109,7 @@ impl SettingsModal {
                                         m_act,
                                         None,
                                     );
+                                    this.commit_draft(cx);
                                     if this.capturing_mouse == Some(m_act) {
                                         this.capturing_mouse = None;
                                     }
@@ -235,6 +237,7 @@ impl SettingsModal {
                             ent_reset.update(cx, |this, cx| {
                                 this.draft.key_bindings = KeyBindings::default();
                                 this.draft.mouse_bindings = MouseBindings::default();
+                                this.commit_draft(cx);
                                 this.capturing_key = None;
                                 this.capturing_mouse = None;
                                 cx.notify();

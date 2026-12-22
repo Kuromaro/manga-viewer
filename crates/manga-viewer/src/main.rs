@@ -45,6 +45,10 @@ fn main() {
         .window_state
         .as_ref()
         .map(clamp_window_state);
+    let initial_background = crate::ui::theme::to_gpui_background(
+        config_mgr.config().window_material,
+        crate::platform::windows::is_mica_supported(),
+    );
     let config_manager = Arc::new(Mutex::new(config_mgr));
 
     application()
@@ -100,8 +104,10 @@ fn main() {
                             px(MIN_WINDOW_WIDTH_PX),
                             px(MIN_WINDOW_HEIGHT_PX),
                         )),
+                        window_background: initial_background,
                         titlebar: Some(TitlebarOptions {
                             title: Some(MAIN_WINDOW_TITLE.into()),
+                            appears_transparent: true,
                             ..Default::default()
                         }),
                         ..Default::default()

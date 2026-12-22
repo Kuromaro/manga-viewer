@@ -1,13 +1,30 @@
-use gpui::{hsla, rgb, rgba, Hsla, Rgba};
-use manga_core::ThemeMode;
+use gpui::{hsla, rgb, rgba, Hsla, Rgba, WindowBackgroundAppearance};
+use manga_core::{ThemeMode, WindowMaterial};
 
-use crate::platform::windows::detect_system_dark_mode;
+use crate::platform::windows::{detect_system_dark_mode, is_mica_supported};
+
+/// `WindowMaterial` を GPUI の `WindowBackgroundAppearance` へ変換する
+pub fn to_gpui_background(material: WindowMaterial, supported: bool) -> WindowBackgroundAppearance {
+    if !supported {
+        return WindowBackgroundAppearance::Opaque;
+    }
+    match material {
+        WindowMaterial::Mica => WindowBackgroundAppearance::MicaBackdrop,
+        WindowMaterial::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
+        WindowMaterial::Solid => WindowBackgroundAppearance::Opaque,
+    }
+}
 
 /// アプリ全体で共有するカラーテーマトークン
 #[allow(dead_code)] // 将来拡張用の予約トークンを含む
 #[derive(Clone, Copy)]
 pub struct ThemeTokens {
     pub is_dark: bool,
+    pub is_backdrop_active: bool,
+
+    // ウィンドウ背景・ヘッダー透過階層
+    pub window_bg: Hsla,
+    pub header_bg: Hsla,
 
     // 基本背景階層 (--bg-primary .. --bg-hover)
     pub bg: Rgba,
@@ -68,24 +85,76 @@ pub struct ThemeTokens {
 }
 
 impl ThemeTokens {
+    #[allow(dead_code)]
     pub fn resolve(mode: ThemeMode) -> Self {
+        Self::resolve_with_material_support(mode, WindowMaterial::Solid, false)
+    }
+
+    pub fn resolve_with_material(mode: ThemeMode, material: WindowMaterial) -> Self {
+        Self::resolve_with_material_support(mode, material, is_mica_supported())
+    }
+
+    pub fn resolve_with_material_support(
+        mode: ThemeMode,
+        material: WindowMaterial,
+        mica_supported: bool,
+    ) -> Self {
         let is_dark = match mode {
             ThemeMode::System => detect_system_dark_mode(),
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
         };
-        if is_dark {
+        let mut tokens = if is_dark {
             Self::dark()
         } else {
             Self::light()
+        };
+        tokens.apply_material(material, mica_supported);
+        tokens
+    }
+
+    pub fn apply_material(&mut self, material: WindowMaterial, mica_supported: bool) {
+        let active = mica_supported && material != WindowMaterial::Solid;
+        self.is_backdrop_active = active;
+        if !active {
+            self.window_bg = self.bg.into();
+            self.header_bg = self.surface.into();
+            return;
+        }
+        match (self.is_dark, material) {
+            (true, WindowMaterial::Mica) => {
+                self.window_bg = rgba(0x0f101300).into();
+                self.header_bg = rgba(0x17181c66).into();
+            }
+            (true, WindowMaterial::MicaAlt) => {
+                self.window_bg = rgba(0x0f101300).into();
+                self.header_bg = rgba(0x17181c55).into();
+            }
+            (false, WindowMaterial::Mica) => {
+                self.window_bg = rgba(0xf8fafc00).into();
+                self.header_bg = rgba(0xffffff66).into();
+            }
+            (false, WindowMaterial::MicaAlt) => {
+                self.window_bg = rgba(0xf8fafc00).into();
+                self.header_bg = rgba(0xffffff55).into();
+            }
+            (_, WindowMaterial::Solid) => {
+                self.window_bg = self.bg.into();
+                self.header_bg = self.surface.into();
+            }
         }
     }
 
     pub fn dark() -> Self {
+        let bg = rgb(0x0f1013);
+        let surface = rgb(0x17181c);
         Self {
             is_dark: true,
-            bg: rgb(0x0f1013),
-            surface: rgb(0x17181c),
+            is_backdrop_active: false,
+            window_bg: bg.into(),
+            header_bg: surface.into(),
+            bg,
+            surface,
             bg_tertiary: rgb(0x202227),
             surface_elevated: rgb(0x282a30),
             surface_hover: rgb(0x2e3138),
@@ -137,10 +206,15 @@ impl ThemeTokens {
     }
 
     pub fn light() -> Self {
+        let bg = rgb(0xf8fafc);
+        let surface = rgb(0xf1f5f9);
         Self {
             is_dark: false,
-            bg: rgb(0xf8fafc),
-            surface: rgb(0xf1f5f9),
+            is_backdrop_active: false,
+            window_bg: bg.into(),
+            header_bg: surface.into(),
+            bg,
+            surface,
             bg_tertiary: rgb(0xe2e8f0),
             surface_elevated: rgb(0xffffff),
             surface_hover: rgb(0xe2e8f0),
@@ -188,6 +262,68 @@ impl ThemeTokens {
             dup_visual_bg: rgba(0x0d192be0).into(),
             dup_visual_border: rgba(0x60a5fa99).into(),
             dup_visual_text: rgb(0xbfdbfe),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::WindowBackgroundAppearance;
+    use manga_core::{ThemeMode, WindowMaterial};
+
+    use super::{to_gpui_background, ThemeTokens};
+
+    #[test]
+    fn maps_window_material_to_gpui_background() {
+        assert_eq!(
+            to_gpui_background(WindowMaterial::Mica, true),
+            WindowBackgroundAppearance::MicaBackdrop
+        );
+        assert_eq!(
+            to_gpui_background(WindowMaterial::MicaAlt, true),
+            WindowBackgroundAppearance::MicaAltBackdrop
+        );
+        assert_eq!(
+            to_gpui_background(WindowMaterial::Solid, true),
+            WindowBackgroundAppearance::Opaque
+        );
+        // 非対応OSでは常に Opaque にフォールバック
+        assert_eq!(
+            to_gpui_background(WindowMaterial::Mica, false),
+            WindowBackgroundAppearance::Opaque
+        );
+        assert_eq!(
+            to_gpui_background(WindowMaterial::MicaAlt, false),
+            WindowBackgroundAppearance::Opaque
+        );
+    }
+
+    #[test]
+    fn resolves_transparent_tokens_only_when_backdrop_active() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let mica =
+                ThemeTokens::resolve_with_material_support(mode, WindowMaterial::Mica, true);
+            assert!(mica.is_backdrop_active);
+            assert_eq!(mica.window_bg.a, 0.0);
+            assert!(mica.header_bg.a < 1.0 && mica.header_bg.a > 0.0);
+
+            let mica_alt =
+                ThemeTokens::resolve_with_material_support(mode, WindowMaterial::MicaAlt, true);
+            assert!(mica_alt.is_backdrop_active);
+            assert_eq!(mica_alt.window_bg.a, 0.0);
+            assert!(mica_alt.header_bg.a < mica.header_bg.a);
+
+            let solid =
+                ThemeTokens::resolve_with_material_support(mode, WindowMaterial::Solid, true);
+            assert!(!solid.is_backdrop_active);
+            assert_eq!(solid.window_bg.a, 1.0);
+            assert_eq!(solid.header_bg.a, 1.0);
+
+            let fallback =
+                ThemeTokens::resolve_with_material_support(mode, WindowMaterial::Mica, false);
+            assert!(!fallback.is_backdrop_active);
+            assert_eq!(fallback.window_bg.a, 1.0);
+            assert_eq!(fallback.header_bg.a, 1.0);
         }
     }
 }

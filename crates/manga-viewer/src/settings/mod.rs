@@ -9,7 +9,7 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use manga_core::{
-    AppConfig, ConfigManager, LibraryManager, MouseAction, StoragePaths, ThemeMode,
+    AppConfig, ConfigManager, LibraryManager, MouseAction, StoragePaths, ThemeMode, WindowMaterial,
 };
 use parking_lot::Mutex;
 
@@ -18,7 +18,6 @@ use crate::settings::helpers::{
     is_unc_path, resolve_preview_cache_dir, set_key_binding_slot, set_mouse_input_for_action,
     validate_ng_keyword_input, KeyActionField, MouseInputKey,
 };
-use crate::ui::components::{ui_button, ButtonVariant};
 use crate::ui::icon::{icon, IconName};
 use crate::ui::modal::{render_confirm_dialog, ConfirmKeyResult, ConfirmModalState};
 use crate::ui::scrollbar::{
@@ -76,11 +75,8 @@ enum LicenseTab {
 
 pub enum SettingsModalEvent {
     BeforeCacheOp,
-    Saved {
-        theme_changed: bool,
-        ng_changed: bool,
-        cache_dir_changed: bool,
-    },
+    AppearanceChanged,
+    NgKeywordsChanged,
     CacheCleared,
     Closed,
     ShowToast {
@@ -93,9 +89,6 @@ pub struct SettingsModal {
     focus_handle: FocusHandle,
     config_manager: Arc<Mutex<ConfigManager>>,
     draft: AppConfig,
-    original_theme: ThemeMode,
-    original_ng: Vec<String>,
-    original_cache_dir: Option<PathBuf>,
     default_cache_dir: PathBuf,
     active_cache_dir: PathBuf,
     preview_cache_dir: PathBuf,
@@ -232,9 +225,6 @@ impl SettingsModal {
         let mut modal = Self {
             focus_handle: cx.focus_handle(),
             config_manager,
-            original_theme: draft.theme,
-            original_ng: draft.ng_keywords.clone(),
-            original_cache_dir: draft.custom_cache_dir.clone(),
             draft,
             default_cache_dir,
             active_cache_dir,
@@ -259,8 +249,47 @@ impl SettingsModal {
     }
 
     fn apply_preview_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        let next = ThemeTokens::resolve(mode);
+        let next = ThemeTokens::resolve_with_material(mode, self.draft.window_material);
         self.set_theme_tokens(next, cx);
+        if self.commit_draft(cx) {
+            cx.emit(SettingsModalEvent::AppearanceChanged);
+        }
+    }
+
+    fn apply_preview_material(&mut self, material: WindowMaterial, cx: &mut Context<Self>) {
+        let next = ThemeTokens::resolve_with_material(self.draft.theme, material);
+        self.set_theme_tokens(next, cx);
+        if self.commit_draft(cx) {
+            cx.emit(SettingsModalEvent::AppearanceChanged);
+        }
+    }
+
+    /// ストレージ保存先以外の現在設定を即時永続化する（成功時は無音、失敗時のみエラートースト）
+    fn commit_draft(&self, cx: &mut Context<Self>) -> bool {
+        if self.is_clearing_cache {
+            return false;
+        }
+        let mut mgr = self.config_manager.lock();
+        let prev = mgr.config().clone();
+        {
+            let cfg = mgr.config_mut();
+            cfg.theme = self.draft.theme;
+            cfg.window_material = self.draft.window_material;
+            cfg.spread_mode = self.draft.spread_mode;
+            cfg.auto_left_second_page = self.draft.auto_left_second_page;
+            cfg.key_bindings = self.draft.key_bindings.clone();
+            cfg.mouse_bindings = self.draft.mouse_bindings.clone();
+            cfg.ng_keywords = self.draft.ng_keywords.clone();
+        }
+        if let Err(e) = mgr.save() {
+            *mgr.config_mut() = prev;
+            cx.emit(SettingsModalEvent::ShowToast {
+                message: format!("設定保存に失敗: {}", e),
+                is_error: true,
+            });
+            return false;
+        }
+        true
     }
 
     /// システムテーマ連動中に OS のダーク/ライト切替を即時反映する
@@ -387,16 +416,111 @@ impl SettingsModal {
                             });
                             return;
                         }
-                        view.draft.custom_cache_dir = Some(dir);
-                        view.preview_cache_dir = resolve_preview_cache_dir(
-                            view.draft.custom_cache_dir.as_deref(),
-                            &view.default_cache_dir,
-                        );
-                        view.refresh_cache_size(cx);
-                        cx.notify();
+                        view.request_cache_dir_change(Some(dir), cx);
                     });
                 }
             }
+        })
+        .detach();
+    }
+
+    fn request_cache_dir_change(&mut self, next_dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.is_clearing_cache || next_dir == self.draft.custom_cache_dir {
+            return;
+        }
+        let target_preview = resolve_preview_cache_dir(next_dir.as_deref(), &self.default_cache_dir);
+        let message = format!(
+            "キャッシュ保存先を次のフォルダに変更しますか？\n{}\n（既存のキャッシュは削除され、必要に応じて自動再生成されます）",
+            target_preview.display()
+        );
+        let ent = cx.entity().clone();
+        let next_for_confirm = next_dir;
+        self.confirm_dialog = Some(ConfirmModalState {
+            title: "キャッシュ保存先の変更".into(),
+            message: message.into(),
+            confirm_label: "変更する".into(),
+            cancel_label: "キャンセル".into(),
+            is_danger: false,
+            focused_button: ConfirmModalState::default_focus(false),
+            on_confirm: Arc::new(move |window, cx| {
+                let target = next_for_confirm.clone();
+                ent.update(cx, |this, cx| {
+                    this.confirm_dialog = None;
+                    window.focus(&this.focus_handle, cx);
+                    this.execute_cache_dir_change(target, cx);
+                });
+            }),
+        });
+        cx.notify();
+    }
+
+    fn execute_cache_dir_change(&mut self, next_dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.is_clearing_cache {
+            return;
+        }
+        self.is_clearing_cache = true;
+        cx.emit(SettingsModalEvent::BeforeCacheOp);
+        cx.notify();
+
+        let default_cache_dir = self.default_cache_dir.clone();
+        let active_cache_dir = self.active_cache_dir.clone();
+        let config_manager = Arc::clone(&self.config_manager);
+        let next_dir_worker = next_dir.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(ref custom) = next_dir_worker {
+                        let target = resolve_preview_cache_dir(Some(custom), &default_cache_dir);
+                        if !StoragePaths::can_write_to_dir(&target) {
+                            return Err(
+                                "指定されたキャッシュフォルダに書き込み権限がありません"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    let _io_guard = crate::shelf::thumbnail_worker::lock_thumbnail_io();
+                    let new_effective_dir = {
+                        let mut mgr = config_manager.lock();
+                        let prev_custom_cache_dir = mgr.config().custom_cache_dir.clone();
+                        mgr.config_mut().custom_cache_dir = next_dir_worker.clone();
+                        mgr.update_effective_cache_dir();
+                        if let Err(e) = mgr.save() {
+                            mgr.config_mut().custom_cache_dir = prev_custom_cache_dir;
+                            mgr.update_effective_cache_dir();
+                            return Err(format!("設定保存に失敗: {}", e));
+                        }
+                        mgr.effective_cache_dir()
+                    };
+                    let _ = manga_core::store::clear_cache_stores(&active_cache_dir);
+                    Ok(new_effective_dir)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_clearing_cache = false;
+                match res {
+                    Ok(new_effective_dir) => {
+                        view.draft.custom_cache_dir = next_dir;
+                        view.active_cache_dir = new_effective_dir.clone();
+                        view.preview_cache_dir = new_effective_dir;
+                        view.refresh_cache_size(cx);
+                        cx.emit(SettingsModalEvent::CacheCleared);
+                        cx.emit(SettingsModalEvent::ShowToast {
+                            message: "キャッシュ保存先を変更しました".to_string(),
+                            is_error: false,
+                        });
+                    }
+                    Err(message) => {
+                        cx.emit(SettingsModalEvent::ShowToast {
+                            message,
+                            is_error: true,
+                        });
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -420,6 +544,9 @@ impl SettingsModal {
             self.draft.ng_keywords.push(raw);
         }
         self.ng_input.update(cx, |ti, cx| ti.reset_text("", cx));
+        if self.commit_draft(cx) {
+            cx.emit(SettingsModalEvent::NgKeywordsChanged);
+        }
         cx.notify();
     }
 
@@ -440,6 +567,9 @@ impl SettingsModal {
     fn cancel_ng_edit(&mut self, cx: &mut Context<Self>) {
         self.editing_ng_index = None;
         self.ng_input.update(cx, |ti, cx| ti.reset_text("", cx));
+        if self.commit_draft(cx) {
+            cx.emit(SettingsModalEvent::NgKeywordsChanged);
+        }
         cx.notify();
     }
 
@@ -456,111 +586,10 @@ impl SettingsModal {
             }
         }
         self.draft.ng_keywords.remove(index);
+        if self.commit_draft(cx) {
+            cx.emit(SettingsModalEvent::NgKeywordsChanged);
+        }
         cx.notify();
-    }
-
-    fn save_and_close(&mut self, cx: &mut Context<Self>) {
-        if self.is_clearing_cache {
-            return;
-        }
-        self.capturing_key = None;
-        self.capturing_mouse = None;
-
-        let theme_changed = self.draft.theme != self.original_theme;
-        let ng_changed = self.draft.ng_keywords != self.original_ng;
-        let cache_dir_changed = self.draft.custom_cache_dir != self.original_cache_dir;
-
-        let apply_and_save = |config_manager: &Arc<Mutex<ConfigManager>>, draft: &AppConfig| -> Result<(), String> {
-            let mut mgr = config_manager.lock();
-            let prev = mgr.config().clone();
-            {
-                let cfg = mgr.config_mut();
-                cfg.theme = draft.theme;
-                cfg.spread_mode = draft.spread_mode;
-                cfg.auto_left_second_page = draft.auto_left_second_page;
-                cfg.key_bindings = draft.key_bindings.clone();
-                cfg.mouse_bindings = draft.mouse_bindings.clone();
-                cfg.custom_cache_dir = draft.custom_cache_dir.clone();
-                cfg.ng_keywords = draft.ng_keywords.clone();
-            }
-            mgr.update_effective_cache_dir();
-            if let Err(e) = mgr.save() {
-                *mgr.config_mut() = prev;
-                mgr.update_effective_cache_dir();
-                return Err(e.to_string());
-            }
-            Ok(())
-        };
-
-        if cache_dir_changed {
-            self.is_clearing_cache = true;
-            cx.emit(SettingsModalEvent::BeforeCacheOp);
-            cx.notify();
-
-            let custom_cache_dir = self.draft.custom_cache_dir.clone();
-            let default_cache_dir = self.default_cache_dir.clone();
-            let active_cache_dir = self.active_cache_dir.clone();
-            let config_manager = Arc::clone(&self.config_manager);
-            let draft_snapshot = self.draft.clone();
-
-            cx.spawn(async move |this, cx| {
-                let res = cx
-                    .background_executor()
-                    .spawn(async move {
-                        if let Some(ref custom) = custom_cache_dir {
-                            let target =
-                                resolve_preview_cache_dir(Some(custom), &default_cache_dir);
-                            if !StoragePaths::can_write_to_dir(&target) {
-                                return Err(
-                                    "指定されたキャッシュフォルダに書き込み権限がありません"
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        let _io_guard = crate::shelf::thumbnail_worker::lock_thumbnail_io();
-                        let _ = manga_core::store::clear_cache_stores(&active_cache_dir);
-                        apply_and_save(&config_manager, &draft_snapshot)
-                            .map_err(|e| format!("設定保存に失敗: {}", e))
-                    })
-                    .await;
-
-                let _ = this.update(cx, |view, cx| {
-                    view.is_clearing_cache = false;
-                    match res {
-                        Ok(()) => {
-                            cx.emit(SettingsModalEvent::Saved {
-                                theme_changed,
-                                ng_changed,
-                                cache_dir_changed,
-                            });
-                        }
-                        Err(message) => {
-                            cx.emit(SettingsModalEvent::ShowToast {
-                                message,
-                                is_error: true,
-                            });
-                            cx.notify();
-                        }
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
-
-        if let Err(e) = apply_and_save(&self.config_manager, &self.draft) {
-            cx.emit(SettingsModalEvent::ShowToast {
-                message: format!("設定保存に失敗: {}", e),
-                is_error: true,
-            });
-            return;
-        }
-
-        cx.emit(SettingsModalEvent::Saved {
-            theme_changed,
-            ng_changed,
-            cache_dir_changed,
-        });
     }
 
     fn close_modal(&mut self, cx: &mut Context<Self>) {
@@ -594,6 +623,7 @@ impl SettingsModal {
             }
             set_key_binding_slot(&mut self.draft.key_bindings, field, slot, norm);
             self.capturing_key = None;
+            self.commit_draft(cx);
             cx.notify();
             return;
         }
@@ -702,6 +732,7 @@ impl SettingsModal {
             cx.stop_propagation();
             set_mouse_input_for_action(&mut self.draft.mouse_bindings, action, Some(inp));
             self.capturing_mouse = None;
+            self.commit_draft(cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
             return true;
@@ -730,6 +761,7 @@ impl SettingsModal {
         };
         set_mouse_input_for_action(&mut self.draft.mouse_bindings, action, Some(inp));
         self.capturing_mouse = None;
+        self.commit_draft(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -752,8 +784,6 @@ impl Render for SettingsModal {
 
         let self_ent = cx.entity().clone();
         let ent_header_close = self_ent.clone();
-        let ent_cancel = self_ent.clone();
-        let ent_save = self_ent.clone();
         let ent_bg_down = self_ent.clone();
         let ent_bg_wheel = self_ent.clone();
         let ent_card_down = self_ent.clone();
@@ -981,41 +1011,6 @@ impl Render for SettingsModal {
                                 ))
                             }),
                     ),
-            )
-            // フッター
-            .child(
-                div()
-                    .px(px(20.))
-                    .py(px(12.))
-                    .bg(theme.surface)
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(ui_button(
-                        "settings-cancel",
-                        "キャンセル",
-                        None,
-                        ButtonVariant::Secondary,
-                        self.is_clearing_cache,
-                        theme,
-                        move |_, _, cx| {
-                            ent_cancel.update(cx, |this, cx| this.close_modal(cx));
-                        },
-                    ))
-                    .child(ui_button(
-                        "settings-save",
-                        "変更を保存して閉じる",
-                        None,
-                        ButtonVariant::Primary,
-                        self.is_clearing_cache,
-                        theme,
-                        move |_, _, cx| {
-                            ent_save.update(cx, |this, cx| this.save_and_close(cx));
-                        },
-                    )),
             );
 
         div()

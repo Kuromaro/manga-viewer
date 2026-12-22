@@ -125,11 +125,7 @@ impl SettingsModal {
                                             theme,
                                             move |_, _, cx| {
                                                 ent_reset.update(cx, |this, cx| {
-                                                    this.draft.custom_cache_dir = None;
-                                                    this.preview_cache_dir =
-                                                        this.default_cache_dir.clone();
-                                                    this.refresh_cache_size(cx);
-                                                    cx.notify();
+                                                    this.request_cache_dir_change(None, cx);
                                                 });
                                             },
                                         ))

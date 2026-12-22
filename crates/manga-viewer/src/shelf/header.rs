@@ -6,12 +6,85 @@ use manga_core::{normalize_folder_path, AppConfig, RecentFolderEntry, SortOrder,
 
 use super::{ShelfEvent, ShelfView};
 use crate::shelf::dialogs::format_smart_path;
-use crate::ui::components::{count_pill_badge, format_thousands, kbd_hint, ui_button, ButtonVariant};
+use crate::ui::components::{
+    count_pill_badge, format_thousands, kbd_hint, tooltip_view,
+};
 use crate::ui::icon::{icon, spinning_icon, IconName};
 use crate::ui::scrollbar::{
     render_vertical_scrollbar, ScrollbarProps, COMPACT_MIN_THUMB_HEIGHT_PX, COMPACT_TRACK_PAD_Y_PX,
 };
 use crate::ui::theme::ThemeTokens;
+use crate::ui::titlebar::{render_window_controls, CONTROL_BTN_HEIGHT, CONTROL_BTN_WIDTH};
+
+const HEADER_HEIGHT_PX: f32 = CONTROL_BTN_HEIGHT;
+const HEADER_PAD_LEFT_PX: f32 = 14.0;
+const HEADER_GAP_PX: f32 = 8.0;
+const ICON_BTN_SIZE_PX: f32 = 32.0;
+const SEPARATOR_WIDTH_PX: f32 = 1.0;
+const SEP_SPAN_PX: f32 = HEADER_GAP_PX + SEPARATOR_WIDTH_PX + HEADER_GAP_PX;
+const SEARCH_BOX_WIDTH_PX: f32 = 250.0;
+const WIN_CONTROLS_WIDTH_PX: f32 = CONTROL_BTN_WIDTH * 3.0;
+const DROPDOWN_TOP_PX: f32 = HEADER_HEIGHT_PX + 2.0;
+const RECENT_DROPDOWN_LEFT_PX: f32 = HEADER_PAD_LEFT_PX + ICON_BTN_SIZE_PX + HEADER_GAP_PX;
+const SORT_DROPDOWN_RIGHT_PX: f32 =
+    WIN_CONTROLS_WIDTH_PX + SEP_SPAN_PX + ICON_BTN_SIZE_PX + SEP_SPAN_PX;
+
+fn header_separator(theme: ThemeTokens) -> AnyElement {
+    div()
+        .w(px(SEPARATOR_WIDTH_PX))
+        .h(px(18.))
+        .flex_shrink_0()
+        .bg(if theme.is_backdrop_active {
+            theme.border_highlight
+        } else {
+            theme.border.into()
+        })
+        .into_any_element()
+}
+
+fn header_icon_button(
+    id: impl Into<ElementId>,
+    icon_el: AnyElement,
+    tooltip: impl Into<SharedString>,
+    active: bool,
+    theme: ThemeTokens,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let tip: SharedString = tooltip.into();
+    let (bg, bg_hover, border_col, border_hover_col) = if active {
+        (
+            theme.accent_subtle,
+            theme.accent_subtle,
+            Hsla::from(theme.accent),
+            Hsla::from(theme.accent_hover),
+        )
+    } else {
+        (
+            Hsla::from(theme.bg_tertiary),
+            Hsla::from(theme.surface_hover),
+            Hsla::from(theme.border),
+            Hsla::from(theme.border_hover),
+        )
+    };
+    div()
+        .id(id)
+        .w(px(ICON_BTN_SIZE_PX))
+        .h(px(ICON_BTN_SIZE_PX))
+        .flex_shrink_0()
+        .rounded(px(6.))
+        .bg(bg)
+        .border_1()
+        .border_color(border_col)
+        .cursor_pointer()
+        .hover(move |s| s.bg(bg_hover).border_color(border_hover_col))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(move |_, cx| tooltip_view(tip.clone(), theme, cx))
+        .on_click(move |ev, window, cx| on_click(ev, window, cx))
+        .child(icon_el)
+        .into_any_element()
+}
 
 pub(super) struct ShelfHeaderState<'a> {
     pub(super) search_query: &'a str,
@@ -85,15 +158,19 @@ impl ShelfView {
 
         div()
             .w_full()
-            .px(px(16.))
-            .py(px(10.))
-            .bg(theme.surface)
+            .h(px(HEADER_HEIGHT_PX))
+            .pl(px(HEADER_PAD_LEFT_PX))
+            .bg(theme.header_bg)
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(if theme.is_backdrop_active {
+                theme.border_highlight
+            } else {
+                theme.border.into()
+            })
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(12.))
+            .gap(px(HEADER_GAP_PX))
             // 左セクション: フォルダ選択・履歴ドロップダウン・表示モード・冊数バッジ
             .child(
                 div()
@@ -101,22 +178,17 @@ impl ShelfView {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .child(ui_button(
-                                "btn-open-folder",
-                                "",
-                                Some(IconName::FolderOpen),
-                                ButtonVariant::Icon,
-                                false,
-                                theme,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_folder_picker(window, cx);
-                                }),
-                            )),
-                    )
+                    .gap(px(HEADER_GAP_PX))
+                    .child(header_icon_button(
+                        "btn-open-folder",
+                        icon(IconName::FolderOpen, px(15.), theme.text).into_any_element(),
+                        "フォルダを開く",
+                        false,
+                        theme,
+                        cx.listener(|this, _, window, cx| {
+                            this.open_folder_picker(window, cx);
+                        }),
+                    ))
                     .when(self.folder.is_some() || other_recents_count > 0, |el| {
                         let label = if current_folder_str.is_empty() {
                             "最近開いたフォルダを選択...".to_string()
@@ -128,10 +200,10 @@ impl ShelfView {
                             div()
                                 .id("btn-recent-folders")
                                 .flex_1()
-                                .min_w(px(120.))
-                                .max_w(px(560.))
+                                .min_w(px(110.))
+                                .max_w(px(480.))
+                                .h(px(ICON_BTN_SIZE_PX))
                                 .px(px(10.))
-                                .py(px(6.))
                                 .rounded(px(6.))
                                 .bg(theme.bg_tertiary)
                                 .border_1()
@@ -176,106 +248,32 @@ impl ShelfView {
                                 }),
                         )
                     })
-                    .when(self.folder.is_some() && all_count > 0, |el| {
-                        let (vm_icon, vm_label) = match current_folder_mode {
-                            ViewMode::Single => (IconName::File, "単頁"),
-                            ViewMode::Spread => (IconName::BookOpen, "見開き"),
-                        };
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .child(ui_button(
-                                    "btn-folder-view-mode",
-                                    vm_label,
-                                    Some(vm_icon),
-                                    ButtonVariant::Secondary,
-                                    false,
-                                    theme,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.toggle_current_folder_view_mode(window, cx);
-                                    }),
-                                )),
-                        )
-                    })
                     .when(all_count > 0, |el| {
                         el.child(div().flex_shrink_0().child(count_pill_badge(count_text, theme)))
-                    }),
+                    })
+                    // カスタムタイトルバー用のドラッグ可能余白（コントロール群と非競合）
+                    .child(
+                        div()
+                            .id("titlebar-drag-spacer")
+                            .flex_1()
+                            .min_w(px(24.))
+                            .h(px(HEADER_HEIGHT_PX))
+                            .window_control_area(WindowControlArea::Drag),
+                    ),
             )
-            // 右セクション: 重複チェック・検索バー・ソート・設定
+            // 右セクション: 検索バー・表示モード・重複チェック・ソート │ 設定 │ ウィンドウコントロール
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(HEADER_GAP_PX))
                     .flex_shrink_0()
-                    .when(all_count > 0, |el| {
-                        el.child(
-                            div()
-                                .id("btn-dup-check")
-                                .px(px(11.))
-                                .py(px(6.))
-                                .rounded(px(6.))
-                                .bg(if self.duplicate_mode {
-                                    theme.accent_subtle
-                                } else {
-                                    Hsla::from(theme.bg_tertiary)
-                                })
-                                .border_1()
-                                .border_color(if self.duplicate_mode {
-                                    theme.accent
-                                } else {
-                                    theme.border
-                                })
-                                .hover(|s| {
-                                    if self.duplicate_mode {
-                                        s
-                                    } else {
-                                        s.bg(theme.surface_hover)
-                                            .border_color(theme.border_hover)
-                                    }
-                                })
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if self.duplicate_mode {
-                                    theme.accent
-                                } else {
-                                    theme.text
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_duplicate_mode(cx);
-                                }))
-                                .child(if self.is_checking_duplicates {
-                                    spinning_icon(IconName::RefreshCw, px(14.), theme.accent)
-                                        .into_any_element()
-                                } else {
-                                    icon(
-                                        IconName::Copy,
-                                        px(14.),
-                                        if self.duplicate_mode {
-                                            theme.accent
-                                        } else {
-                                            theme.text_secondary
-                                        },
-                                    )
-                                    .into_any_element()
-                                })
-                                .child(if self.is_checking_duplicates {
-                                    "判定中..."
-                                } else {
-                                    "重複チェック"
-                                }),
-                        )
-                    })
                     // 検索ボックス
                     .child(
                         div()
                             .id("search-box-shell")
-                            .w(px(230.))
-                            .h(px(34.))
+                            .w(px(SEARCH_BOX_WIDTH_PX))
+                            .h(px(ICON_BTN_SIZE_PX))
                             .px(px(9.))
                             .rounded(px(6.))
                             .bg(theme.bg_tertiary)
@@ -349,50 +347,91 @@ impl ShelfView {
                                 )
                             }),
                     )
-                    // ソート選択カスタムドロップダウン
-                    .child(
-                        div()
-                            .id("btn-sort-dropdown")
-                            .px(px(10.))
-                            .py(px(6.))
-                            .rounded(px(6.))
-                            .bg(theme.bg_tertiary)
-                            .border_1()
-                            .border_color(if self.sort_dropdown_open {
+                    // 表示モード切替（見開き ↔ 単頁）
+                    .when(self.folder.is_some() && all_count > 0, |el| {
+                        let (vm_icon, vm_tip) = match current_folder_mode {
+                            ViewMode::Single => {
+                                (IconName::File, "現在: 単頁表示（クリックで見開き）")
+                            }
+                            ViewMode::Spread => {
+                                (IconName::BookOpen, "現在: 見開き表示（クリックで単頁）")
+                            }
+                        };
+                        el.child(header_icon_button(
+                            "btn-folder-view-mode",
+                            icon(vm_icon, px(15.), theme.text).into_any_element(),
+                            vm_tip,
+                            false,
+                            theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_current_folder_view_mode(window, cx);
+                            }),
+                        ))
+                    })
+                    // 重複チェック
+                    .when(all_count > 0, |el| {
+                        let dup_icon = if self.is_checking_duplicates {
+                            spinning_icon(IconName::RefreshCw, px(15.), theme.accent)
+                                .into_any_element()
+                        } else {
+                            icon(
+                                IconName::Copy,
+                                px(15.),
+                                if self.duplicate_mode {
+                                    theme.accent
+                                } else {
+                                    theme.text_secondary
+                                },
+                            )
+                            .into_any_element()
+                        };
+                        let dup_tip = if self.is_checking_duplicates {
+                            "重複チェック判定中..."
+                        } else if self.duplicate_mode {
+                            "重複チェックを解除"
+                        } else {
+                            "重複チェック"
+                        };
+                        el.child(header_icon_button(
+                            "btn-dup-check",
+                            dup_icon,
+                            dup_tip,
+                            self.duplicate_mode,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_duplicate_mode(cx);
+                            }),
+                        ))
+                    })
+                    // ソート選択（アイコンのみ）
+                    .child(header_icon_button(
+                        "btn-sort-dropdown",
+                        icon(
+                            IconName::ArrowUpDown,
+                            px(15.),
+                            if self.sort_dropdown_open {
                                 theme.accent
                             } else {
-                                theme.border
-                            })
-                            .hover(|s| {
-                                s.bg(theme.surface_hover)
-                                    .border_color(theme.border_hover)
-                            })
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sort_dropdown_open = !this.sort_dropdown_open;
-                                this.recent_dropdown_open = false;
-                                this.search_dropdown_open = false;
-                                cx.notify();
-                            }))
-                            .child(icon(IconName::ArrowUpDown, px(13.), theme.text_muted))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(sort_label),
-                            )
-                            .child(icon(IconName::ChevronDown, px(12.), theme.text_muted)),
-                    )
+                                theme.text_secondary
+                            },
+                        )
+                        .into_any_element(),
+                        format!("並び替え: {}", sort_label),
+                        self.sort_dropdown_open,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.sort_dropdown_open = !this.sort_dropdown_open;
+                            this.recent_dropdown_open = false;
+                            this.search_dropdown_open = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(header_separator(theme))
                     // 設定ボタン
-                    .child(ui_button(
+                    .child(header_icon_button(
                         "btn-settings",
-                        "",
-                        Some(IconName::Settings),
-                        ButtonVariant::Icon,
+                        icon(IconName::Settings, px(15.), theme.text).into_any_element(),
+                        "設定",
                         false,
                         theme,
                         cx.listener(|this, _, window, cx| {
@@ -401,7 +440,10 @@ impl ShelfView {
                             this.search_dropdown_open = false;
                             this.emit_event(ShelfEvent::OpenSettings, window, cx);
                         }),
-                    )),
+                    ))
+                    .child(header_separator(theme))
+                    // タイトルバー統合ウィンドウコントロール（最小化・最大化/復元・閉じる）
+                    .child(render_window_controls(window.is_maximized(), theme)),
             )
             .into_any_element()
     }
@@ -450,8 +492,8 @@ impl ShelfView {
             .child(
                 div()
                     .absolute()
-                    .left(px(58.))
-                    .top(px(52.))
+                    .left(px(RECENT_DROPDOWN_LEFT_PX))
+                    .top(px(DROPDOWN_TOP_PX))
                     .w(px(560.))
                     .max_w(px(640.))
                     .max_h(px(420.))
@@ -647,12 +689,27 @@ impl ShelfView {
             .collect();
 
         let mut flat_idx = 0usize;
+        let has_books = !self.all_books.is_empty();
+        let has_view_toggle = self.folder.is_some() && has_books;
+        let search_right_px = SORT_DROPDOWN_RIGHT_PX
+            + ICON_BTN_SIZE_PX
+            + HEADER_GAP_PX
+            + if has_books {
+                ICON_BTN_SIZE_PX + HEADER_GAP_PX
+            } else {
+                0.0
+            }
+            + if has_view_toggle {
+                ICON_BTN_SIZE_PX + HEADER_GAP_PX
+            } else {
+                0.0
+            };
 
         div()
             .id("search-history-menu")
             .absolute()
-            .right(px(196.))
-            .top(px(52.))
+            .right(px(search_right_px))
+            .top(px(DROPDOWN_TOP_PX))
             .w(px(290.))
             .max_h(px(460.))
             .p(px(6.))
@@ -944,8 +1001,8 @@ impl ShelfView {
             .child(
                 div()
                     .absolute()
-                    .right(px(58.))
-                    .top(px(52.))
+                    .right(px(SORT_DROPDOWN_RIGHT_PX))
+                    .top(px(DROPDOWN_TOP_PX))
                     .w(px(195.))
                     .p(px(5.))
                     .rounded(px(8.))

@@ -157,6 +157,38 @@ pub fn kbd_hint(label: impl Into<SharedString>, theme: ThemeTokens) -> AnyElemen
         .into_any_element()
 }
 
+/// ホバー時に表示するシンプルなテキストツールチップビュー
+struct SimpleTooltip {
+    text: SharedString,
+    theme: ThemeTokens,
+}
+
+impl Render for SimpleTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(self.theme.surface_elevated)
+            .border_1()
+            .border_color(self.theme.border)
+            .shadow_md()
+            .text_xs()
+            .text_color(self.theme.text)
+            .child(self.text.clone())
+    }
+}
+
+/// GPUI `.tooltip(...)` に渡す共通ツールチップビューを生成する
+pub fn tooltip_view(
+    text: impl Into<SharedString>,
+    theme: ThemeTokens,
+    cx: &mut App,
+) -> AnyView {
+    let text = text.into();
+    cx.new(|_| SimpleTooltip { text, theme }).into()
+}
+
 /// ピル型トグルスイッチ（`38x22px`、`app.css` `.switch-slider` 準拠）
 #[allow(dead_code)]
 pub fn toggle_switch(

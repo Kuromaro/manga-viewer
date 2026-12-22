@@ -1,9 +1,10 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use manga_core::{ThemeMode, ViewMode};
+use manga_core::{ThemeMode, ViewMode, WindowMaterial};
 
 use super::super::ui_helpers::{group_divider, section_header, settings_group_card};
 use super::super::SettingsModal;
+use crate::platform::windows::is_mica_supported;
 use crate::ui::components::toggle_switch;
 use crate::ui::icon::{icon, IconName};
 use crate::ui::theme::ThemeTokens;
@@ -19,6 +20,29 @@ impl SettingsModal {
             (ThemeMode::Dark, IconName::Moon, "ダーク"),
             (ThemeMode::Light, IconName::Sun, "ライト"),
         ];
+        let material_cards = [
+            (
+                WindowMaterial::Mica,
+                "Mica",
+                "壁紙を淡く滲ませる標準背景",
+            ),
+            (
+                WindowMaterial::MicaAlt,
+                "Mica Alt",
+                "コントラスト強めの洗練された背景",
+            ),
+            (
+                WindowMaterial::Solid,
+                "ソリッド",
+                "従来の不透明背景",
+            ),
+        ];
+        let mica_supported = is_mica_supported();
+        let material_desc = if mica_supported {
+            "本棚画面のウィンドウ背景マテリアルを選択します（リーダー画面は純黒固定）"
+        } else {
+            "※お使いの Windows バージョンは非対応のため、ソリッド表示になります"
+        };
 
         div()
             .w_full()
@@ -162,6 +186,95 @@ impl SettingsModal {
                             )),
                     ),
             )
+            // ウィンドウ背景
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(section_header("ウィンドウ背景", material_desc, theme))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .gap(px(12.))
+                            .children(material_cards.into_iter().enumerate().map(
+                                |(i, (material, title, desc))| {
+                                    let selected = self.draft.window_material == material;
+                                    let e = ent.clone();
+                                    div()
+                                        .id(("material-card", i))
+                                        .relative()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .p(px(12.))
+                                        .rounded(px(10.))
+                                        .bg(theme.surface)
+                                        .border_2()
+                                        .border_color(if selected {
+                                            theme.accent
+                                        } else {
+                                            theme.border
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme.surface_hover)
+                                                .border_color(if selected {
+                                                    theme.accent_hover
+                                                } else {
+                                                    theme.border_hover
+                                                })
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .on_click(move |_, _, cx| {
+                                            e.update(cx, |this, cx| {
+                                                this.draft.window_material = material;
+                                                this.apply_preview_material(material, cx);
+                                            });
+                                        })
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text)
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_secondary)
+                                                .child(desc),
+                                        )
+                                        .when(selected, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(8.))
+                                                    .right(px(8.))
+                                                    .w(px(18.))
+                                                    .h(px(18.))
+                                                    .rounded_full()
+                                                    .bg(theme.accent)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(icon(
+                                                        IconName::Check,
+                                                        px(11.),
+                                                        theme.accent_text,
+                                                    )),
+                                            )
+                                        })
+                                },
+                            )),
+                    ),
+            )
             // ビューアー表示設定
             .child(
                 div()
@@ -220,6 +333,7 @@ impl SettingsModal {
                                                     } else {
                                                         ViewMode::Spread
                                                     };
+                                                this.commit_draft(cx);
                                                 cx.notify();
                                             });
                                         },
@@ -265,6 +379,7 @@ impl SettingsModal {
                                             ent_auto.update(cx, |this, cx| {
                                                 this.draft.auto_left_second_page =
                                                     !this.draft.auto_left_second_page;
+                                                this.commit_draft(cx);
                                                 cx.notify();
                                             });
                                         },

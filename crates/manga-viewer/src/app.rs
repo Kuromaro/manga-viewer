@@ -5,18 +5,21 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use manga_core::{ConfigManager, SupportedFormat, ThemeMode, WindowState};
+use manga_core::{ConfigManager, SupportedFormat, ThemeMode, WindowMaterial, WindowState};
 use parking_lot::Mutex;
 
 use crate::platform::windows::{
     detect_system_dark_mode, find_missing_recent_folders,
-    install_second_instance_listener, is_own_window_minimized, logical_to_physical_window_state,
+    install_second_instance_listener, is_mica_supported, is_own_window_minimized,
+    logical_to_physical_window_state, set_window_dark_mode,
 };
 use crate::reader::{ReaderEvent, ReaderView};
 use crate::settings::{SettingsModal, SettingsModalEvent};
-use crate::shelf::{ShelfEvent, ShelfView};
+use crate::shelf::{ShelfEvent, ShelfView, ThumbnailProgressSnapshot};
 use crate::ui::image_cache::TextureGcQueue;
-use crate::ui::theme::ThemeTokens;
+use crate::ui::theme::{to_gpui_background, ThemeTokens};
+use crate::ui::components::format_thousands;
+use crate::ui::icon::{spinning_icon, IconName};
 use crate::ui::toast::{render_toast, ToastState};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +33,7 @@ pub struct MangaApp {
     config_manager: Arc<Mutex<ConfigManager>>,
     gc: TextureGcQueue,
     theme: ThemeTokens,
+    window_material: WindowMaterial,
     active_view: ActiveView,
     current_book_path: Option<PathBuf>,
 
@@ -48,7 +52,11 @@ impl MangaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let theme = ThemeTokens::resolve(config_manager.lock().config().theme);
+        let (initial_theme_mode, initial_material) = {
+            let mgr = config_manager.lock();
+            (mgr.config().theme, mgr.config().window_material)
+        };
+        let theme = ThemeTokens::resolve_with_material(initial_theme_mode, initial_material);
         let gc = TextureGcQueue::new();
         let is_reader_active = Arc::new(AtomicBool::new(false));
 
@@ -99,6 +107,7 @@ impl MangaApp {
                     app.active_view = ActiveView::Shelf;
                     let last_book = app.current_book_path.take();
                     cx.set_cursor_hide_mode(CursorHideMode::OnTyping);
+                    app.apply_window_appearance(window);
                     app.shelf.update(cx, |s, cx| {
                         s.on_return_from_reader(last_book.as_deref(), cx);
                     });
@@ -114,6 +123,7 @@ impl MangaApp {
                     app.active_view = ActiveView::Shelf;
                     app.current_book_path = None;
                     cx.set_cursor_hide_mode(CursorHideMode::OnTyping);
+                    app.apply_window_appearance(window);
                     app.shelf.update(cx, |s, cx| s.on_return_from_reader(None, cx));
                     let h = app.shelf.read(cx).focus_handle(cx);
                     window.focus(&h, cx);
@@ -297,8 +307,11 @@ impl MangaApp {
                     .update(cx, |app, cx| {
                         let mode = app.config_manager.lock().config().theme;
                         if mode == ThemeMode::System {
-                            let next_theme = ThemeTokens::resolve(ThemeMode::System);
+                            let material = app.window_material;
+                            let next_theme =
+                                ThemeTokens::resolve_with_material(ThemeMode::System, material);
                             app.theme = next_theme;
+                            set_window_dark_mode(next_theme.is_dark);
                             app.shelf.update(cx, |s, cx| s.set_theme(next_theme, cx));
                             app.reader.update(cx, |r, cx| r.set_theme(next_theme, cx));
                             if let Some(modal) = &app.settings_modal {
@@ -320,6 +333,7 @@ impl MangaApp {
             config_manager,
             gc,
             theme,
+            window_material: initial_material,
             active_view: ActiveView::Shelf,
             current_book_path: None,
             shelf,
@@ -333,6 +347,7 @@ impl MangaApp {
         if let Some(book_path) = initial_book {
             app.open_book(book_path, window, cx);
         } else {
+            app.apply_window_appearance(window);
             let h = app.shelf.read(cx).focus_handle(cx);
             window.focus(&h, cx);
         }
@@ -340,10 +355,21 @@ impl MangaApp {
         app
     }
 
+    fn apply_window_appearance(&self, window: &Window) {
+        let appearance = match self.active_view {
+            // リーダー表示中は没入感を損なわないよう常に不透明純黒を維持する
+            ActiveView::Reader => WindowBackgroundAppearance::Opaque,
+            ActiveView::Shelf => to_gpui_background(self.window_material, is_mica_supported()),
+        };
+        window.set_background_appearance(appearance);
+        set_window_dark_mode(self.theme.is_dark);
+    }
+
     fn open_book(&mut self, book_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.active_view = ActiveView::Reader;
         self.current_book_path = Some(book_path.clone());
         cx.set_cursor_hide_mode(CursorHideMode::OnTypingAndAction);
+        self.apply_window_appearance(window);
         self.reader.update(cx, |r, cx| {
             r.open_book(book_path, cx);
             r.focus(window, cx);
@@ -397,26 +423,21 @@ impl MangaApp {
                 SettingsModalEvent::ShowToast { message, is_error } => {
                     app.show_toast(message.clone(), *is_error, cx);
                 }
-                SettingsModalEvent::Saved {
-                    theme_changed,
-                    ng_changed,
-                    cache_dir_changed,
-                } => {
-                    if *theme_changed {
-                        let mode = app.config_manager.lock().config().theme;
-                        let next_theme = ThemeTokens::resolve(mode);
-                        app.theme = next_theme;
-                        app.shelf.update(cx, |s, cx| s.set_theme(next_theme, cx));
-                        app.reader.update(cx, |r, cx| r.set_theme(next_theme, cx));
-                    }
-                    if *ng_changed || *cache_dir_changed {
-                        app.shelf.update(cx, |s, cx| s.reload_current_folder(cx));
-                    }
-                    app.settings_modal = None;
-                    app.settings_sub = None;
-                    app.restore_active_focus(window, cx);
-                    app.show_toast("設定を保存しました".to_string(), false, cx);
+                SettingsModalEvent::AppearanceChanged => {
+                    let (mode, material) = {
+                        let mgr = app.config_manager.lock();
+                        (mgr.config().theme, mgr.config().window_material)
+                    };
+                    app.window_material = material;
+                    let next_theme = ThemeTokens::resolve_with_material(mode, material);
+                    app.theme = next_theme;
+                    app.shelf.update(cx, |s, cx| s.set_theme(next_theme, cx));
+                    app.reader.update(cx, |r, cx| r.set_theme(next_theme, cx));
+                    app.apply_window_appearance(window);
                     cx.notify();
+                }
+                SettingsModalEvent::NgKeywordsChanged => {
+                    app.shelf.update(cx, |s, cx| s.reload_current_folder(cx));
                 }
             }
         });
@@ -492,6 +513,7 @@ impl MangaApp {
                     self.active_view = ActiveView::Shelf;
                     self.current_book_path = None;
                     cx.set_cursor_hide_mode(CursorHideMode::OnTyping);
+                    self.apply_window_appearance(window);
                     self.shelf.update(cx, |s, cx| {
                         s.load_folder(dir, cx);
                         s.focus(window, cx);
@@ -525,6 +547,7 @@ impl MangaApp {
             self.active_view = ActiveView::Shelf;
             self.current_book_path = None;
             cx.set_cursor_hide_mode(CursorHideMode::OnTyping);
+            self.apply_window_appearance(window);
             self.shelf.update(cx, |s, cx| s.load_folder(path, cx));
             let h = self.shelf.read(cx).focus_handle(cx);
             window.focus(&h, cx);
@@ -552,6 +575,12 @@ impl Render for MangaApp {
 
         let theme = self.theme;
         let toast_opt = self.toast.as_ref().filter(|t| t.is_active()).cloned();
+        let thumb_progress = if self.active_view == ActiveView::Shelf {
+            self.shelf.read(cx).thumbnail_progress()
+        } else {
+            None
+        };
+        let has_overlay = toast_opt.is_some() || thumb_progress.is_some();
 
         div()
             .id("manga-app-root")
@@ -564,6 +593,89 @@ impl Render for MangaApp {
                 ActiveView::Reader => self.reader.clone().into_any_element(),
             })
             .when_some(self.settings_modal.clone(), |el, modal| el.child(modal))
-            .when_some(toast_opt, |el, t| el.child(render_toast(&t, theme)))
+            .when(has_overlay, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .right(px(22.))
+                        .bottom(px(18.))
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(8.))
+                        .when_some(toast_opt, |col, t| col.child(render_toast(&t, theme)))
+                        .when_some(thumb_progress, |col, progress| {
+                            col.child(render_thumbnail_progress_pill(progress, theme))
+                        }),
+                )
+            })
     }
+}
+
+fn render_thumbnail_progress_pill(
+    progress: ThumbnailProgressSnapshot,
+    theme: ThemeTokens,
+) -> AnyElement {
+    let ratio = progress.ratio();
+    div()
+        .id("thumbnail-progress-pill")
+        .w(px(240.))
+        .px(px(12.))
+        .py(px(9.))
+        .rounded(px(10.))
+        .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.border_hover)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(spinning_icon(IconName::RefreshCw, px(13.), theme.accent))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child("サムネイル生成中"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child(format!(
+                            "{} / {}",
+                            format_thousands(progress.ready),
+                            format_thousands(progress.total)
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(3.))
+                .rounded_full()
+                .bg(theme.bg_tertiary)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(ratio))
+                        .rounded_full()
+                        .bg(theme.accent),
+                ),
+        )
+        .into_any_element()
 }

@@ -7,4 +7,5 @@ pub mod scrollbar;
 pub mod text_context_menu;
 pub mod text_input;
 pub mod theme;
+pub mod titlebar;
 pub mod toast;

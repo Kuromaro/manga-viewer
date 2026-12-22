@@ -40,7 +40,7 @@ pub use archive::{
 };
 pub use config::{
     normalize_folder_path, AppConfig, ConfigManager, KeyBindings, MouseAction, MouseBindings,
-    RecentFolderEntry, StoragePaths, ThemeMode, WindowState,
+    RecentFolderEntry, StoragePaths, ThemeMode, WindowMaterial, WindowState,
 };
 pub use duplicate::{
     compute_dhash_hamming_distance, detect_duplicate_books, extract_normalized_duplicate_key,

@@ -12,6 +12,51 @@ use crate::shelf::thumbnail_worker::{
     UncachedThumbnailJob,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThumbnailProgressSnapshot {
+    pub ready: usize,
+    pub total: usize,
+}
+
+impl ThumbnailProgressSnapshot {
+    pub fn ratio(self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.ready as f32 / self.total as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+pub(super) fn compute_thumbnail_progress(
+    books: &[MangaBookItem],
+    filtered_indices: &[usize],
+    failed_thumbs: &std::collections::HashSet<PathBuf>,
+    is_active: bool,
+) -> Option<ThumbnailProgressSnapshot> {
+    if !is_active || filtered_indices.is_empty() {
+        return None;
+    }
+    let mut total = 0usize;
+    let mut unresolved = 0usize;
+    for &idx in filtered_indices {
+        let Some(book) = books.get(idx) else {
+            continue;
+        };
+        total += 1;
+        if non_empty_thumbnail_token(book).is_none() && !failed_thumbs.contains(&book.path) {
+            unresolved += 1;
+        }
+    }
+    if total == 0 || unresolved == 0 {
+        return None;
+    }
+    Some(ThumbnailProgressSnapshot {
+        ready: total.saturating_sub(unresolved),
+        total,
+    })
+}
+
 #[inline]
 pub(super) fn non_empty_thumbnail_token(book: &MangaBookItem) -> Option<&str> {
     book.thumbnail_path
@@ -33,6 +78,17 @@ pub(super) fn prioritize_selected_path(targets: &mut [PathBuf], selected: Option
 }
 
 impl ShelfView {
+    pub fn thumbnail_progress(&self) -> Option<ThumbnailProgressSnapshot> {
+        let is_active =
+            !self.is_scanning && self.pregen_modal.is_none() && !self.queued_uncached.is_empty();
+        compute_thumbnail_progress(
+            &self.all_books,
+            &self.filtered_indices,
+            &self.failed_thumbs,
+            is_active,
+        )
+    }
+
     pub(super) fn is_book_near_visible(&self, book_path: &Path) -> bool {
         let range = self.visible_pos_range.clone();
         let end = range.end.min(self.filtered_indices.len());
@@ -328,9 +384,13 @@ impl ShelfView {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
-    use super::{non_empty_thumbnail_token, prioritize_selected_path};
+    use super::{
+        compute_thumbnail_progress, non_empty_thumbnail_token, prioritize_selected_path,
+        ThumbnailProgressSnapshot,
+    };
     use manga_core::{MangaBookItem, ParsedBookName};
 
     fn dummy_book(token: Option<&str>) -> MangaBookItem {
@@ -384,5 +444,51 @@ mod tests {
         prioritize_selected_path(&mut list, Some(Path::new("missing.zip")));
         prioritize_selected_path(&mut list, None);
         assert_eq!(list[0], PathBuf::from("c.zip"));
+    }
+
+    #[test]
+    fn compute_thumbnail_progress_tracks_unresolved_books_and_hides_when_idle_or_done() {
+        let mut b1 = dummy_book(Some("tok1"));
+        b1.path = PathBuf::from("1.zip");
+        let mut b2 = dummy_book(None);
+        b2.path = PathBuf::from("2.zip");
+        let mut b3 = dummy_book(None);
+        b3.path = PathBuf::from("3.zip");
+        let mut b4 = dummy_book(None);
+        b4.path = PathBuf::from("4.zip");
+        let books = vec![b1, b2, b3, b4];
+        let indices = vec![0, 1, 2, 3];
+        let mut failed = HashSet::new();
+        failed.insert(PathBuf::from("3.zip"));
+
+        // 非アクティブ時は非表示
+        assert_eq!(
+            compute_thumbnail_progress(&books, &indices, &failed, false),
+            None
+        );
+
+        // 生成中: tok1(済) + 3.zip(失敗) = 2/4、残り2冊
+        assert_eq!(
+            compute_thumbnail_progress(&books, &indices, &failed, true),
+            Some(ThumbnailProgressSnapshot { ready: 2, total: 4 })
+        );
+
+        // すべて確定済みなら非表示
+        failed.insert(PathBuf::from("2.zip"));
+        failed.insert(PathBuf::from("4.zip"));
+        assert_eq!(
+            compute_thumbnail_progress(&books, &indices, &failed, true),
+            None
+        );
+
+        // ratio() の境界値
+        assert_eq!(
+            ThumbnailProgressSnapshot { ready: 1, total: 4 }.ratio(),
+            0.25
+        );
+        assert_eq!(
+            ThumbnailProgressSnapshot { ready: 0, total: 0 }.ratio(),
+            0.0
+        );
     }
 }

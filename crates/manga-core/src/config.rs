@@ -22,6 +22,18 @@ pub enum ThemeMode {
     Light,
 }
 
+/// ウィンドウ背景マテリアル（Windows 11 22H2 以降で有効）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WindowMaterial {
+    /// Mica（壁紙を淡く滲ませる標準マテリアル）
+    #[default]
+    Mica,
+    /// Mica Alt（よりコントラストの強いタブウィンドウ向けマテリアル）
+    MicaAlt,
+    /// ソリッド（不透明の従来背景）
+    Solid,
+}
+
 /// ウィンドウ表示状態
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowState {
@@ -190,6 +202,8 @@ pub struct AppConfig {
     pub sort_order: SortOrder,
     /// 外観テーマ
     pub theme: ThemeMode,
+    /// ウィンドウ背景マテリアル
+    pub window_material: WindowMaterial,
     /// 見開き表示モード
     pub spread_mode: ViewMode,
     /// 2ページ目が本文の場合に左側単独で開始するか（袖・見返し自動判別 / 見開き左右ズレ自動防止）
@@ -333,6 +347,7 @@ impl Default for AppConfig {
             recent_folders: Vec::new(),
             sort_order: SortOrder::NameNatural,
             theme: ThemeMode::default(),
+            window_material: WindowMaterial::default(),
             spread_mode: ViewMode::Spread,
             auto_left_second_page: true,
             ng_keywords: vec![
@@ -807,6 +822,28 @@ mod tests {
         assert!(!cfg.toggle_search_bookmark("favorite"));
         assert!(!cfg.is_search_bookmarked("favorite"));
         assert_eq!(cfg.search_history.first().map(String::as_str), Some("favorite"));
+    }
+
+    #[test]
+    fn test_window_material_default_and_legacy_toml() {
+        let default_cfg = AppConfig::default();
+        assert_eq!(default_cfg.window_material, WindowMaterial::Mica);
+
+        // 旧設定TOML（window_material 未記載）からのデシリアライズ互換
+        let legacy: AppConfig = toml::from_str("").unwrap();
+        assert_eq!(legacy.window_material, WindowMaterial::Mica);
+
+        for (raw, expected) in [
+            ("window_material = \"Mica\"", WindowMaterial::Mica),
+            ("window_material = \"MicaAlt\"", WindowMaterial::MicaAlt),
+            ("window_material = \"Solid\"", WindowMaterial::Solid),
+        ] {
+            let parsed: AppConfig = toml::from_str(raw).unwrap();
+            assert_eq!(parsed.window_material, expected);
+            let serialized = toml::to_string(&parsed).unwrap();
+            let roundtrip: AppConfig = toml::from_str(&serialized).unwrap();
+            assert_eq!(roundtrip.window_material, expected);
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod dialogs;
 mod header;
 pub mod thumbnail_worker;
 mod thumbnails;
+pub use thumbnails::ThumbnailProgressSnapshot;
 mod watcher;
 
 use std::collections::{HashMap, HashSet};
@@ -184,9 +185,7 @@ impl ShelfView {
                         let mut should_notify = false;
                         if let Some(batch_item) = &ev.item {
                             view.apply_batch_item_to_book(&ev.book_path, batch_item);
-                            if view.is_book_near_visible(&ev.book_path) {
-                                should_notify = true;
-                            }
+                            should_notify = true;
                         }
                         if let Some(render_image) = ev.render_image {
                             // バックグラウンド一括生成(item.is_some())で画面外にある本は
@@ -1389,7 +1388,7 @@ impl Render for ShelfView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.bg)
+            .bg(theme.window_bg)
             .text_color(theme.text)
             // ヘッダーツールバー
             .child(self.render_header(
@@ -1470,13 +1469,20 @@ impl Render for ShelfView {
                                 let mut row_cards = Vec::with_capacity(cols);
 
                                 for pos in start..end {
-                                    let (book, thumb, is_selected) =
+                                    let (book, thumb, is_thumb_failed, is_selected) =
                                         view_entity.update(cx, |this, _| {
                                             let book_idx = this.filtered_indices[pos];
                                             let book = this.all_books[book_idx].clone();
                                             // get() で LRU を更新し、現在表示中のカードが追い出されないよう保護する
                                             let thumb = this.thumbnails.get(&book.path);
-                                            (book, thumb, this.selected_index == Some(pos))
+                                            let is_thumb_failed =
+                                                this.failed_thumbs.contains(&book.path);
+                                            (
+                                                book,
+                                                thumb,
+                                                is_thumb_failed,
+                                                this.selected_index == Some(pos),
+                                            )
                                         });
 
                                     let dup_badge =
@@ -1487,6 +1493,7 @@ impl Render for ShelfView {
                                             pos,
                                             book,
                                             thumb,
+                                            is_thumb_failed,
                                             is_selected,
                                             dup_badge,
                                             card_width,

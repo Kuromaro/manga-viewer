@@ -15,6 +15,7 @@ pub(super) struct BookCardProps<'a> {
     pub(super) pos: usize,
     pub(super) book: MangaBookItem,
     pub(super) thumb: Option<Arc<RenderImage>>,
+    pub(super) is_thumb_failed: bool,
     pub(super) is_selected: bool,
     pub(super) dup_badge: Option<&'a DuplicateBadgeInfo>,
     pub(super) card_width: f32,
@@ -31,6 +32,7 @@ pub(super) fn render_book_card(
         pos,
         book,
         thumb,
+        is_thumb_failed,
         is_selected,
         dup_badge,
         card_width,
@@ -204,6 +206,25 @@ pub(super) fn render_book_card(
                     img(t)
                         .size_full()
                         .object_fit(ObjectFit::Cover)
+                        .into_any_element()
+                } else if is_thumb_failed {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .child(icon(
+                            IconName::AlertTriangle,
+                            px(26.),
+                            Hsla::from(theme.text_muted).opacity(0.65),
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(Hsla::from(theme.text_muted).opacity(0.75))
+                                .child("サムネイルなし"),
+                        )
                         .into_any_element()
                 } else {
                     icon(

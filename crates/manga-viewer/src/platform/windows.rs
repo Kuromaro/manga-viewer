@@ -10,6 +10,7 @@ use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetDC, GetDeviceCaps, GetMonitorInfoW, ReleaseDC, HDC, HMONITOR,
     LOGPIXELSX, MONITORINFO,
@@ -226,33 +227,26 @@ pub fn install_second_instance_listener(tx: flume::Sender<PathBuf>) -> bool {
     true
 }
 
-pub fn is_own_window_minimized() -> bool {
+fn cached_own_main_window() -> Option<HWND> {
     static CACHED_OWN_HWND: std::sync::atomic::AtomicIsize =
         std::sync::atomic::AtomicIsize::new(0);
     let cached = CACHED_OWN_HWND.load(Ordering::Relaxed);
-    let hwnd = if cached != 0 {
+    if cached != 0 {
         let candidate = HWND(cached as *mut _);
         // SAFETY: キャッシュ済み HWND がまだ有効なウィンドウかを IsWindow で確認する。
         if unsafe { IsWindow(Some(candidate)).as_bool() } {
-            candidate
-        } else {
-            CACHED_OWN_HWND.store(0, Ordering::Relaxed);
-            match find_own_main_window() {
-                Some(h) => {
-                    CACHED_OWN_HWND.store(h.0 as isize, Ordering::Relaxed);
-                    h
-                }
-                None => return false,
-            }
+            return Some(candidate);
         }
-    } else {
-        match find_own_main_window() {
-            Some(h) => {
-                CACHED_OWN_HWND.store(h.0 as isize, Ordering::Relaxed);
-                h
-            }
-            None => return false,
-        }
+        CACHED_OWN_HWND.store(0, Ordering::Relaxed);
+    }
+    let found = find_own_main_window()?;
+    CACHED_OWN_HWND.store(found.0 as isize, Ordering::Relaxed);
+    Some(found)
+}
+
+pub fn is_own_window_minimized() -> bool {
+    let Some(hwnd) = cached_own_main_window() else {
+        return false;
     };
     // SAFETY: 自プロセス所有の有効 HWND に対して最小化状態を参照する。
     unsafe { IsIconic(hwnd).as_bool() }
@@ -400,6 +394,60 @@ pub fn detect_system_dark_mode() -> bool {
         data == 0
     } else {
         true
+    }
+}
+
+/// Windows の OS ビルド番号を取得する（例: Windows 11 22H2 = 22621）
+pub fn windows_build_number() -> u32 {
+    static CACHED_BUILD: OnceLock<u32> = OnceLock::new();
+    *CACHED_BUILD.get_or_init(|| {
+        let subkey = to_wide_null(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+        let value = to_wide_null("CurrentBuildNumber");
+        let mut buf = [0u16; 32];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: HKEY_LOCAL_MACHINE の CurrentBuildNumber (REG_SZ) をローカルバッファへ読み取る。
+        let status = unsafe {
+            RegGetValueW(
+                windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(value.as_ptr()),
+                windows::Win32::System::Registry::RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if status.is_ok() {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    })
+}
+
+/// Mica / Mica Alt（`DWMWA_SYSTEMBACKDROP_TYPE`）がサポートされる Windows 11 22H2 以降か判定する
+pub fn is_mica_supported() -> bool {
+    windows_build_number() >= 22621
+}
+
+/// アプリのテーマ設定に合わせて DWM ウィンドウ枠のダークモード属性を同期する
+pub fn set_window_dark_mode(is_dark: bool) {
+    let Some(hwnd) = cached_own_main_window() else {
+        return;
+    };
+    let dark_mode_enabled: BOOL = is_dark.into();
+    // SAFETY: 自プロセス所有の有効 HWND に対して DWMWA_USE_IMMERSIVE_DARK_MODE を設定する。
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_mode_enabled as *const _ as *const c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        );
     }
 }
 
