@@ -793,6 +793,7 @@ impl Render for SettingsModal {
             .h_full()
             .flex_shrink_0()
             .p(px(10.))
+            .rounded_bl(px(11.))
             .bg(theme.surface)
             .border_r_1()
             .border_color(theme.border)
@@ -905,6 +906,7 @@ impl Render for SettingsModal {
             // ヘッダー
             .child(
                 div()
+                    .rounded_t(px(11.))
                     .px(px(20.))
                     .py(px(14.))
                     .bg(theme.surface)
@@ -966,6 +968,7 @@ impl Render for SettingsModal {
                                     .track_scroll(&scroll_handle)
                                     .size_full()
                                     .min_w_0()
+                                    .rounded_br(px(11.))
                                     .overflow_x_hidden()
                                     .overflow_y_scroll()
                                     .bg(theme.bg)

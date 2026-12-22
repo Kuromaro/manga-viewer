@@ -75,6 +75,8 @@ pub(super) fn render_book_card(
     };
 
     let dup_overlay = dup_badge.map(|db| render_duplicate_badges(db, theme));
+    // GPUI の overflow_hidden() は角丸でクリップしないため、ボーダー幅を引いた内側半径を子要素にも適用する
+    let thumb_radius = px(if is_selected { 8. } else { 9. });
 
     let hover_contact_shadow = BoxShadow {
         color: hsla(0., 0., 0., if theme.is_dark { 0.35 } else { 0.14 }),
@@ -197,6 +199,7 @@ pub(super) fn render_book_card(
                 .relative()
                 .w_full()
                 .h(px(thumb_height))
+                .rounded_t(thumb_radius)
                 .bg(theme.bg_tertiary)
                 .overflow_hidden()
                 .flex()
@@ -205,6 +208,7 @@ pub(super) fn render_book_card(
                 .child(if let Some(t) = thumb {
                     img(t)
                         .size_full()
+                        .rounded_t(thumb_radius)
                         .object_fit(ObjectFit::Cover)
                         .into_any_element()
                 } else if is_thumb_failed {
