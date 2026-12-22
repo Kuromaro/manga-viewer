@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [v2.9.1] - 2026-12-22
+
+### 📝 ドキュメント・ライセンス表記 (`manga-core` `v5.3.0` 据え置き)
+- **UI アイコン（Lucide / Feather）の出典・ライセンス表記を追加**:
+  - `README.md` / `README.en.md`、`src/ui/assets.rs`、および設定画面「アプリ情報」タブにサードパーティ製アセットとして Lucide Icons（ISC License / 一部 Feather 由来 MIT License）の著作権・ライセンス表記を追加しました。
+- **README のライセンス URL を HTTPS 化**:
+  - `README.md` / `README.en.md` のライセンス URL（`opensource.org/licenses/...`）を `https://` へ統一しました。
+- **GitHub Issue テンプレートを追加**:
+  - `.github/ISSUE_TEMPLATE/` にバグ報告用フォーム（`bug_report.yml`）および空白 Issue 無効化設定（`config.yml`）を追加しました。
+
 ## [v2.9.0] - 2026-12-22
 
 ### ✨ 新機能・UI 刷新 (`manga-core` `v5.3.0`)

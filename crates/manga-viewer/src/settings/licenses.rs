@@ -222,6 +222,20 @@ pub const RUST_THIRD_PARTY_LICENSES: &[RustCrateLicense] = &[
     },
 ];
 
+pub struct ThirdPartyAssetLicense {
+    pub name: &'static str,
+    pub license: &'static str,
+    pub description: &'static str,
+    pub copyright: &'static str,
+}
+
+pub const THIRD_PARTY_ASSET_LICENSES: &[ThirdPartyAssetLicense] = &[ThirdPartyAssetLicense {
+    name: "Lucide Icons",
+    license: "ISC / MIT",
+    description: "UI ベクターアイコンセット（一部 Feather Icons 由来: https://lucide.dev/）",
+    copyright: "Copyright (c) Lucide Contributors 2026; portions Copyright (c) Cole Bemis 2013-2023 (Feather, MIT)",
+}];
+
 pub fn format_app_version_summary() -> String {
     format!(
         "{} v{}\nCore Engine (manga-core): v{}\nStack: {}\nLicense: {}\n{}",

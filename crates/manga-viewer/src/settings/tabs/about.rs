@@ -4,7 +4,7 @@ use gpui::*;
 use super::super::helpers::filter_third_party_licenses;
 use super::super::licenses::{
     format_app_version_summary, APP_NAME, APP_VERSION, COPYRIGHT, CORE_VERSION,
-    LICENSE_APACHE_TEXT, LICENSE_MIT_TEXT, LICENSE_SUMMARY, TECH_STACK,
+    LICENSE_APACHE_TEXT, LICENSE_MIT_TEXT, LICENSE_SUMMARY, TECH_STACK, THIRD_PARTY_ASSET_LICENSES,
 };
 use super::super::ui_helpers::{
     about_meta_item, group_divider, license_spdx_badge, section_header, settings_group_card,
@@ -492,6 +492,81 @@ impl SettingsModal {
                                     })),
                             ),
                     ),
+            )
+            // サードパーティ製アセット
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(section_header(
+                        "サードパーティ製アセット",
+                        "本ソフトウェアに同梱されているアイコン等のライセンス表記",
+                        theme,
+                    ))
+                    .child(settings_group_card(theme).children(
+                        THIRD_PARTY_ASSET_LICENSES.iter().map(|entry| {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(12.))
+                                .py(px(9.))
+                                .rounded(px(8.))
+                                .bg(theme.bg_tertiary)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.text)
+                                                        .child(entry.name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(theme.accent_subtle)
+                                                        .text_xs()
+                                                        .text_color(theme.accent)
+                                                        .child("Asset"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_secondary)
+                                                .child(entry.description),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_muted)
+                                                .child(entry.copyright),
+                                        ),
+                                )
+                                .child(license_spdx_badge(entry.license, theme))
+                        }),
+                    )),
             )
             .into_any_element()
     }

@@ -177,7 +177,12 @@ After the build completes, the standalone executable with embedded icon is gener
 
 This project is dual-licensed under either of:
 
-- **MIT License** ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
-- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) or http://opensource.org/licenses/LICENSE-2.0)
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT) or https://opensource.org/licenses/MIT)
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) or https://opensource.org/licenses/LICENSE-2.0)
 
 Copyright (c) 2026 Kuromaro
+
+### Third-Party Assets
+- **UI Icons**: [Lucide](https://lucide.dev/) (ISC License; portions derived from [Feather](https://feathericons.com/), MIT License)
+  - Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2023 as part of Feather (MIT).
+  - All other copyright (c) for Lucide are held by Lucide Contributors 2026.

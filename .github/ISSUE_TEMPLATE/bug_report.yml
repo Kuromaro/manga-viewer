@@ -1,0 +1,37 @@
+name: バグ報告 / Bug Report
+description: 不具合・クラッシュ・表示崩れを報告する / Report a bug
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Manga Viewer バージョン / Version
+      placeholder: "例: v2.9.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows バージョン / OS Version
+      placeholder: "例: Windows 11 23H2"
+    validations:
+      required: true
+  - type: input
+    id: format
+    attributes:
+      label: 対象ファイル形式 / File Format
+      placeholder: "例: ZIP / CBZ / 7z / EPUB / PDF / MP4 / M4V / WebM"
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現手順 / Steps to Reproduce
+      placeholder: "1. 〜を開く\n2. 〜を操作する"
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 実際の動作・期待する動作 / Actual & Expected Behavior
+    validations:
+      required: true

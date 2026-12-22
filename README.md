@@ -176,7 +176,12 @@ cargo build --release -p manga-viewer --locked
 ## 📄 ライセンス
 本プロジェクトは、以下のいずれかのライセンスの下で提供されます（デュアルライセンス）：
 
-- **MIT License** ([LICENSE-MIT](LICENSE-MIT) または http://opensource.org/licenses/MIT )
-- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) または http://opensource.org/licenses/LICENSE-2.0 )
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT) または https://opensource.org/licenses/MIT)
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) または https://opensource.org/licenses/LICENSE-2.0)
 
 Copyright (c) 2026 Kuromaro
+
+### サードパーティ製アセット
+- **UI アイコン**: [Lucide](https://lucide.dev/)（ISC License / 一部は [Feather](https://feathericons.com/) 由来、MIT License）
+  - Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2023 as part of Feather (MIT).
+  - All other copyright (c) for Lucide are held by Lucide Contributors 2026.

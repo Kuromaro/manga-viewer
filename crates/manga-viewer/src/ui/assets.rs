@@ -24,6 +24,13 @@ macro_rules! filled_svg {
     };
 }
 
+/// バイナリ内蔵 SVG アイコンアセット（Lucide Icons 準拠）
+///
+/// UI アイコン出典・ライセンス:
+/// - Lucide (https://lucide.dev/) - ISC License
+/// - Portions derived from Feather (https://feathericons.com/) - MIT License
+/// - Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2023 as part of Feather (MIT).
+/// - All other copyright (c) for Lucide are held by Lucide Contributors 2026.
 pub(crate) const ICON_ASSETS: &[(&str, &[u8])] = &[
     (
         "icons/folder.svg",
