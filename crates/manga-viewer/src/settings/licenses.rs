@@ -36,7 +36,7 @@ pub const RUST_THIRD_PARTY_LICENSES: &[RustCrateLicense] = &[
     },
     RustCrateLicense {
         name: "redb",
-        version: "2.6.4",
+        version: "5.0.1",
         license: "MIT OR Apache-2.0",
         description: "Pure Rust 組み込みキーバリューストア",
     },
@@ -60,13 +60,13 @@ pub const RUST_THIRD_PARTY_LICENSES: &[RustCrateLicense] = &[
     },
     RustCrateLicense {
         name: "sevenz-rust2",
-        version: "0.25.0",
+        version: "0.27.0",
         license: "Apache-2.0",
         description: "Pure Rust 7z / CB7 アーカイブ解析・展開",
     },
     RustCrateLicense {
         name: "lzma-rust2",
-        version: "0.25.0",
+        version: "0.26.1",
         license: "Apache-2.0",
         description: "LZMA / LZMA2 圧縮・展開実装",
     },
@@ -84,7 +84,7 @@ pub const RUST_THIRD_PARTY_LICENSES: &[RustCrateLicense] = &[
     },
     RustCrateLicense {
         name: "lopdf",
-        version: "0.46.0",
+        version: "0.48.0",
         license: "MIT",
         description: "Pure Rust PDF 埋め込み画像抽出",
     },
@@ -102,7 +102,7 @@ pub const RUST_THIRD_PARTY_LICENSES: &[RustCrateLicense] = &[
     },
     RustCrateLicense {
         name: "fast_image_resize",
-        version: "5.5.0",
+        version: "6.2.0",
         license: "MIT OR Apache-2.0",
         description: "SIMD 最適化高速画像リサイズ（サムネイル生成）",
     },
@@ -114,7 +114,7 @@ pub const RUST_THIRD_PARTY_LICENSES: &[RustCrateLicense] = &[
     },
     RustCrateLicense {
         name: "rust_h264",
-        version: "0.2.0",
+        version: "0.6.1",
         license: "MIT OR Apache-2.0",
         description: "Pure Rust H.264 動画フレームデコーダー",
     },
@@ -198,7 +198,7 @@ pub const RUST_THIRD_PARTY_LICENSES: &[RustCrateLicense] = &[
     },
     RustCrateLicense {
         name: "quick-xml",
-        version: "0.37.5",
+        version: "0.42.0",
         license: "MIT",
         description: "高速 XML パーサー（EPUB 解析用）",
     },

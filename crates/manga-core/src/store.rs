@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use redb::{Builder, Database, ReadableTable, TableDefinition};
+use redb::{Builder, Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
@@ -13,12 +13,43 @@ use crate::layout::{FrontMatterSpec, ViewMode};
 /// 各本棚 KVS の内部ページキャッシュ上限（デフォルト 1GB から 32MB に適正化しメモリ肥大化を防止）
 const DEFAULT_REDB_CACHE_SIZE: usize = 32 * 1024 * 1024; // 32MB
 
-/// 指定パスに 32MB キャッシュ上限を設定して redb Database を作成・オープンする共通ヘルパー
+/// 既存 DB ファイルを削除し、ロック等で削除できない場合はバックアップ名へ退避する
+fn remove_or_backup_db_file(db_path: &Path, label: &str) -> std::io::Result<()> {
+    if let Err(remove_err) = fs::remove_file(db_path) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let backup = db_path.with_extension(format!("redb.{label}.{ts}.bak"));
+        if let Err(rename_err) = fs::rename(db_path, backup) {
+            return Err(std::io::Error::new(
+                remove_err.kind(),
+                format!(
+                    "failed to reset DB ({db_path:?}): remove={remove_err}, rename={rename_err}"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 指定パスに 32MB キャッシュ上限を設定して redb Database を作成・オープンする共通ヘルパー。
+/// 旧形式（`redb 2.x` など）で `UpgradeRequired` が返った場合は自動リセットして新規作成する（案 A-1）。
 fn open_or_create_db(db_path: &Path) -> CoreResult<Database> {
-    Builder::new()
+    match Builder::new()
         .set_cache_size(DEFAULT_REDB_CACHE_SIZE)
         .create(db_path)
-        .map_err(to_io_err)
+    {
+        Ok(db) => Ok(db),
+        Err(redb::DatabaseError::UpgradeRequired(_)) => {
+            remove_or_backup_db_file(db_path, "legacy")?;
+            Builder::new()
+                .set_cache_size(DEFAULT_REDB_CACHE_SIZE)
+                .create(db_path)
+                .map_err(to_io_err)
+        }
+        Err(err) => Err(to_io_err(err)),
+    }
 }
 
 /// JPEG サムネイル画像バイナリ本体を格納するテーブル (key -> thumb_bytes)
@@ -216,14 +247,7 @@ impl FolderRedbStore {
                 }
             }
             drop(db);
-            if fs::remove_file(db_path).is_err() {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let backup = db_path.with_extension(format!("redb.corrupt.{ts}.bak"));
-                let _ = fs::rename(db_path, backup);
-            }
+            remove_or_backup_db_file(db_path, "corrupt")?;
             db = open_or_create_db(db_path)?;
             if !rescued_settings.is_empty() {
                 if let Ok(write_txn) = db.begin_write() {

@@ -2,9 +2,16 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use manga_core::{FrontMatterSpec, ImageDimension, PageSpread, ViewMode};
 
-use crate::ui::components::kbd_hint;
+use crate::ui::components::{kbd_hint, tooltip_view};
 use crate::ui::icon::{icon, IconName};
 use crate::ui::theme::ThemeTokens;
+use crate::ui::titlebar::{
+    render_fullscreen_close_control, render_window_controls, CONTROL_BTN_HEIGHT,
+};
+
+const TOP_BAR_PAD_LEFT_PX: f32 = 14.0;
+const TOP_BAR_GAP_PX: f32 = 8.0;
+const TOP_BAR_BTN_HEIGHT_PX: f32 = 32.0;
 
 /// 見開き 2 枚表示時に右ページを細幅とみなす比率しきい値（`layoutUtils.ts` 準拠）
 pub const NARROW_RIGHT_PAGE_RATIO_THRESHOLD: f32 = 0.85;
@@ -14,7 +21,6 @@ pub const NARROW_RIGHT_PAGE_RATIO_THRESHOLD: f32 = 0.85;
 pub enum HudButtonId {
     StepNext,
     Settings,
-    Fullscreen,
 }
 
 /// 設定フライアウト内の表紙設定オプション
@@ -274,15 +280,46 @@ pub fn resolve_step_next_page_state(
     Some((current_first + 1, next_fm, changed))
 }
 
-/// 上部ガラス調バー（左: 本棚へ戻るボタン、中央: 書籍タイトル）を描画する
+/// 上部ガラス調バーの表示パラメータ
+pub struct TopBarProps {
+    pub book_title: SharedString,
+    pub back_key_hint: Option<String>,
+    pub fullscreen_key: Option<String>,
+    pub is_fullscreen: bool,
+    pub is_maximized: bool,
+}
+
+/// 上部ガラス調バー（左: 本棚へ戻る、中央: 書籍タイトル、右: 全画面切替・ウィンドウ制御）を描画する。
+///
+/// 高さ・余白・ボタンスタイルを本棚画面ヘッダー（`shelf/header.rs`）と統一している。
 pub fn render_top_bar(
-    book_title: SharedString,
-    back_key_hint: Option<String>,
-    viewport_w: Pixels,
+    props: TopBarProps,
     theme: ThemeTokens,
     on_back: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_fullscreen: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let title_max_w = (viewport_w - px(260.)).max(px(160.));
+    let TopBarProps {
+        book_title,
+        back_key_hint,
+        fullscreen_key,
+        is_fullscreen,
+        is_maximized,
+    } = props;
+
+    let fs_icon = if is_fullscreen {
+        IconName::Minimize
+    } else {
+        IconName::Maximize
+    };
+    let fs_label = if is_fullscreen {
+        "全画面解除"
+    } else {
+        "全画面表示"
+    };
+    let fs_tooltip: SharedString = match fullscreen_key {
+        Some(k) => format!("{} ({})", fs_label, k).into(),
+        None => fs_label.into(),
+    };
 
     div()
         .id("reader-top-bar")
@@ -290,27 +327,71 @@ pub fn render_top_bar(
         .top_0()
         .left_0()
         .right_0()
-        .px(px(20.))
-        .py(px(10.))
+        .h(px(CONTROL_BTN_HEIGHT))
+        .pl(px(TOP_BAR_PAD_LEFT_PX))
         .bg(theme.glass_bg)
         .border_b_1()
         .border_color(theme.border)
         .shadow_lg()
         .flex()
         .items_center()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        // 中央: 書籍タイトル（下層に配置し、左の「本棚」ボタンのクリック判定を妨げない）
+        .gap(px(TOP_BAR_GAP_PX))
+        // 左: 戻るボタン
         .child(
             div()
-                .absolute()
-                .inset_0()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id("hud-back-btn")
+                        .group("hud-back-btn")
+                        .h(px(TOP_BAR_BTN_HEIGHT_PX))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .bg(theme.bg_tertiary)
+                        .border_1()
+                        .border_color(theme.border)
+                        .hover(|s| {
+                            s.bg(theme.accent)
+                                .border_color(theme.accent)
+                                .text_color(theme.accent_text)
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .on_click(move |_, w, cx| on_back(w, cx))
+                        .child(
+                            icon(IconName::ChevronLeft, px(15.), theme.text).group_hover(
+                                "hud-back-btn",
+                                move |s| s.text_color(theme.accent_text),
+                            ),
+                        )
+                        .child("本棚")
+                        .when_some(back_key_hint, |el, hint| el.child(kbd_hint(hint, theme))),
+                ),
+        )
+        // 中央: 書籍タイトル（通常ウィンドウ時はドラッグ可能領域を兼ねる）
+        .child(
+            div()
+                .id("reader-titlebar-drag-center")
+                .flex_1()
+                .min_w_0()
+                .h(px(CONTROL_BTN_HEIGHT))
+                .px(px(12.))
                 .flex()
                 .items_center()
                 .justify_center()
+                .when(!is_fullscreen, |el| {
+                    el.window_control_area(WindowControlArea::Drag)
+                })
                 .child(
                     div()
-                        .max_w(title_max_w)
+                        .max_w_full()
                         .truncate()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -318,33 +399,42 @@ pub fn render_top_bar(
                         .child(book_title),
                 ),
         )
-        // 左: 戻るボタン
+        // 右: 全画面切替ボタン │ ウィンドウコントロール
         .child(
             div()
-                .id("hud-back-btn")
-                .relative()
-                .px(px(10.))
-                .py(px(6.))
-                .rounded(px(6.))
-                .bg(theme.bg_tertiary)
-                .border_1()
-                .border_color(theme.border)
-                .hover(|s| {
-                    s.bg(theme.accent)
-                        .border_color(theme.accent)
-                        .text_color(theme.accent_text)
-                })
-                .cursor_pointer()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(5.))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text)
-                .on_click(move |_, w, cx| on_back(w, cx))
-                .child(icon(IconName::ChevronLeft, px(15.), theme.text))
-                .child("本棚")
-                .when_some(back_key_hint, |el, hint| el.child(kbd_hint(hint, theme))),
+                .gap(px(TOP_BAR_GAP_PX))
+                .child(
+                    div()
+                        .id("hud-btn-fullscreen")
+                        .w(px(TOP_BAR_BTN_HEIGHT_PX))
+                        .h(px(TOP_BAR_BTN_HEIGHT_PX))
+                        .flex_shrink_0()
+                        .rounded(px(6.))
+                        .bg(theme.bg_tertiary)
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(theme.surface_hover).border_color(theme.border_hover)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(move |_, cx| tooltip_view(fs_tooltip.clone(), theme, cx))
+                        .on_click(move |_, w, cx| on_toggle_fullscreen(w, cx))
+                        .child(icon(fs_icon, px(15.), theme.text)),
+                )
+                .child(div().w(px(1.)).h(px(18.)).flex_shrink_0().bg(theme.border))
+                .child(if is_fullscreen {
+                    render_fullscreen_close_control(theme, |_, _| {
+                        crate::platform::windows::close_own_window();
+                    })
+                } else {
+                    render_window_controls(is_maximized, theme)
+                }),
         )
         .into_any_element()
 }
@@ -355,7 +445,6 @@ pub enum HudAction {
     ToggleSettingsMenu,
     CycleViewMode,
     SetCoverPage(usize),
-    ToggleFullscreen,
     HoverButton(Option<HudButtonId>),
     HoverScrubber(bool),
     ScrubStart(Pixels),
@@ -370,13 +459,11 @@ pub struct BottomHudProps {
     pub ugoira_status_text: Option<String>,
     pub progress_ratio: f32,
     pub view_mode: ViewMode,
-    pub is_fullscreen: bool,
     pub is_settings_open: bool,
     pub hovered_btn: Option<HudButtonId>,
     pub scrubber_hovered: bool,
     pub step_next_key: Option<String>,
     pub view_mode_key: Option<String>,
-    pub fullscreen_key: Option<String>,
     pub cover_options: Vec<CoverMenuOption>,
 }
 
@@ -400,8 +487,6 @@ pub fn render_bottom_island_hud(
     let cb_settings = on_action.clone();
     let cb_settings_hover = on_action.clone();
     let cb_mode = on_action.clone();
-    let cb_fs = on_action.clone();
-    let cb_fs_hover = on_action.clone();
 
     let track_h_px = if props.scrubber_hovered { 8.0 } else { 6.0 };
     let progress_ratio = props.progress_ratio.clamp(0.0, 1.0);
@@ -632,38 +717,6 @@ pub fn render_bottom_island_hud(
                                 );
                             },
                             move |w, cx| cb_settings(HudAction::ToggleSettingsMenu, w, cx),
-                        ))
-                        // 全画面切替ボタン
-                        .child(render_hud_icon_button(
-                            HudIconButtonProps {
-                                id: "hud-btn-fullscreen".into(),
-                                ic: if props.is_fullscreen {
-                                    IconName::Minimize
-                                } else {
-                                    IconName::Maximize
-                                },
-                                active: false,
-                                show_tooltip: props.hovered_btn == Some(HudButtonId::Fullscreen),
-                                tooltip_label: if props.is_fullscreen {
-                                    "全画面解除"
-                                } else {
-                                    "全画面表示"
-                                },
-                                tooltip_key: props.fullscreen_key.clone(),
-                                theme,
-                            },
-                            move |hovered, w, cx| {
-                                cb_fs_hover(
-                                    HudAction::HoverButton(if hovered {
-                                        Some(HudButtonId::Fullscreen)
-                                    } else {
-                                        None
-                                    }),
-                                    w,
-                                    cx,
-                                );
-                            },
-                            move |w, cx| cb_fs(HudAction::ToggleFullscreen, w, cx),
                         )),
                 )
                 // 4. 設定フライアウトメニュー（アイランド直上に右寄せ展開）

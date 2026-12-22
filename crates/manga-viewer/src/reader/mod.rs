@@ -25,9 +25,10 @@ use crate::input_bindings::{
 use crate::media::ugoira_player::{AdvanceOutcome, UgoiraEvent, UgoiraPlayerState};
 use crate::media::wmf_player::{VideoFrameEvent, WmfVideoPlayer};
 use crate::reader::hud::{
-    compute_dummy_blank_size, compute_narrow_right_page_frame, fit_size_in_stage, format_spread_current_page_text, render_bottom_island_hud, render_top_bar,
+    compute_dummy_blank_size, compute_narrow_right_page_frame, fit_size_in_stage,
+    format_spread_current_page_text, render_bottom_island_hud, render_top_bar,
     resolve_cover_menu_options, resolve_step_next_page_state, rtl_scrubber_target_page,
-    BottomHudProps, HudAction, HudButtonId,
+    BottomHudProps, HudAction, HudButtonId, TopBarProps,
 };
 use crate::reader::loader::load_book_settings_from_store;
 use crate::ui::image_cache::{ManagedImageCache, TextureGcQueue};
@@ -1066,9 +1067,6 @@ impl ReaderView {
                 self.set_page_as_cover(page_idx, cx);
                 cx.notify();
             }
-            HudAction::ToggleFullscreen => {
-                self.execute_action(ReaderAction::ToggleFullscreen, window, cx);
-            }
             HudAction::HoverButton(btn) => {
                 if self.hovered_hud_btn != btn {
                     self.hovered_hud_btn = btn;
@@ -1475,12 +1473,14 @@ impl Render for ReaderView {
         let show_top = self.show_top_hud && self.book_path.is_some();
         let show_bottom = (self.show_bottom_hud || self.should_pin_hud()) && self.total_pages > 0;
         let is_fullscreen = window.is_fullscreen();
+        let is_maximized = window.is_maximized();
 
         let ent = cx.entity().clone();
         let ent_move = ent.clone();
         let ent_scrub_up = ent.clone();
         let ent_scrub_up_out = ent.clone();
         let ent_back = ent.clone();
+        let ent_fs = ent.clone();
         let ent_hud = ent.clone();
 
         if let Some(player) = &self.video_player {
@@ -1497,6 +1497,12 @@ impl Render for ReaderView {
                     && !this.should_pin_hud()
                     && (this.show_top_hud || this.show_bottom_hud)
                 {
+                    // タイトルバーの WindowControlArea 上に移動すると Windows から WM_MOUSELEAVE が送られるため、
+                    // カーソルがまだウィンドウ領域内にある場合は上部 HUD を消さない
+                    if this.show_top_hud && crate::platform::windows::is_cursor_inside_own_window()
+                    {
+                        return;
+                    }
                     this.show_top_hud = false;
                     this.show_bottom_hud = false;
                     cx.notify();
@@ -1573,10 +1579,18 @@ impl Render for ReaderView {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     if this.is_settings_open {
                         this.is_settings_open = false;
                         cx.notify();
+                        return;
+                    }
+                    if ev.position.y <= px(HUD_EDGE_ZONE_PX) && this.show_top_hud {
+                        return;
+                    }
+                    if ev.position.y >= win_h - px(HUD_EDGE_ZONE_PX)
+                        && (this.show_bottom_hud || this.should_pin_hud())
+                    {
                         return;
                     }
                     if let Some(act) = resolve_mouse_button_action(MouseButton::Right, &mb) {
@@ -1641,13 +1655,22 @@ impl Render for ReaderView {
             // 上部フローティングバー
             .when(show_top, |el| {
                 el.child(render_top_bar(
-                    book_title.into(),
-                    back_key_hint,
-                    win_w,
+                    TopBarProps {
+                        book_title: book_title.into(),
+                        back_key_hint,
+                        fullscreen_key,
+                        is_fullscreen,
+                        is_maximized,
+                    },
                     theme,
                     move |window, cx| {
                         ent_back.update(cx, |this, cx| {
                             this.execute_action(ReaderAction::BackToShelf, window, cx);
+                        });
+                    },
+                    move |window, cx| {
+                        ent_fs.update(cx, |this, cx| {
+                            this.execute_action(ReaderAction::ToggleFullscreen, window, cx);
                         });
                     },
                 ))
@@ -1662,13 +1685,11 @@ impl Render for ReaderView {
                         ugoira_status_text,
                         progress_ratio,
                         view_mode: self.view_mode,
-                        is_fullscreen,
                         is_settings_open: self.is_settings_open,
                         hovered_btn: self.hovered_hud_btn,
                         scrubber_hovered: self.scrubber_hovered,
                         step_next_key,
                         view_mode_key,
-                        fullscreen_key,
                         cover_options,
                     },
                     win_w,

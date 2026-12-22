@@ -36,7 +36,7 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 
 ### 4. Comfortable Reading UI & Layout
 - **Seamless center-gutter spread stage & front-matter detection**: Automatically displays covers and landscape pages singly, and pads narrow right-side pages on the right edge. Supports `S` (advance 1 page), `V` (toggle spread / single page), and `T` (set current page as cover), saved per book.
-- **Floating island pill HUD**: Top header bar and bottom floating pill HUD (monospace page counter, RTL seek bar, settings flyout, tooltips with shortcuts), auto-hiding cursor while reading, and fast 85ms key-repeat page turning.
+- **Floating island pill HUD**: Top header bar unified with the shelf header (with fullscreen and close buttons) and bottom floating pill HUD (monospace page counter, RTL seek bar, settings flyout, tooltips with shortcuts), auto-hiding cursor while reading, and fast 85ms key-repeat page turning.
 - **High-quality Mitchell physical-size downsampling**: Downsamples still images, ugoira, and video frames to the stage's physical pixel dimensions using Mitchell resampling to reduce moiré on high-resolution pages.
 
 ### 5. Customization, About & Security

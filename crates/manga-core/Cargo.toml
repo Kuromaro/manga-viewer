@@ -1,6 +1,6 @@
 [package]
 name = "manga-core"
-version = "5.3.0"
+version = "5.4.0"
 edition = "2021"
 description = "Core engine for manga viewer (ZIP/CBZ/7z/CB7/EPUB/PDF parsing, spread layout, thumbnail caching, natural sorting)"
 authors = ["Kuromaro"]
@@ -12,22 +12,22 @@ license = "MIT OR Apache-2.0"
 memmap2 = "0.9"
 
 # ZIPアーカイブ展開（展開前エントリサイズチェック・flate2 高速展開対応）
-zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 
 # 7z/CB7アーカイブ展開 (Pure Rust)
-sevenz-rust2 = { version = "0.25", default-features = false, features = ["aes256", "bzip2", "ppmd"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["aes256", "bzip2", "ppmd"] }
 
 # PDF埋め込み画像ストリーム解析・展開 (Pure Rust)
-lopdf = "0.46"
+lopdf = "0.48"
 
 # 画像デコード & 高速リサイズ
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif"] }
 zune-jpeg = "0.5"
-fast_image_resize = "5"
+fast_image_resize = "6.2"
 
 # Pure Rust 動画デコード・サムネイル生成
 media = "0.9"
-rust_h264 = "0.2"
+rust_h264 = "0.6"
 rvp9-decoder = "0.2.0-alpha.4"
 
 
@@ -39,7 +39,7 @@ directories = "5.0"
 
 # キャッシュハッシュ生成 & 組み込みKVS
 sha2 = "0.10"
-redb = "2.4"
+redb = "5.0"
 
 # ファイルシステム監視 (デバウンス集約)
 notify = "6.1"
@@ -49,7 +49,7 @@ notify-debouncer-mini = "0.4"
 thiserror = "2.0"
 
 # XML / 正規表現検証 / PDFストリーミング展開
-quick-xml = "0.37"
+quick-xml = "0.42"
 regex = "1"
 flate2 = "1"
 
@@ -57,4 +57,4 @@ flate2 = "1"
 # 単体テスト用サンドボックス
 tempfile = "3.17"
 # 7z テストフィクスチャ動的生成用
-sevenz-rust2 = { version = "0.25", default-features = false, features = ["aes256", "bzip2", "ppmd", "compress"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["aes256", "bzip2", "ppmd", "compress"] }

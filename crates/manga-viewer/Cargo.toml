@@ -1,6 +1,6 @@
 [package]
 name = "manga-viewer"
-version = "2.9.2"
+version = "2.10.0"
 edition = "2021"
 description = "Fast, lightweight native Windows manga and comic viewer built with Rust and GPUI"
 authors = ["Kuromaro"]
@@ -13,7 +13,7 @@ manga-core = { path = "../manga-core" }
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif"] }
-fast_image_resize = "5"
+fast_image_resize = "6.2"
 flume = "0.11"
 smallvec = "1"
 parking_lot = "0.12"

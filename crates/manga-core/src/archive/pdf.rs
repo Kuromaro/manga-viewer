@@ -473,7 +473,7 @@ pub fn is_pdf_1bit_decode_inverted(doc: &lopdf::Document, dict: &lopdf::Dictiona
     let to_f32 = |o: &lopdf::Object| -> Option<f32> {
         match resolve_pdf_obj(doc, o)? {
             lopdf::Object::Integer(n) => Some(*n as f32),
-            lopdf::Object::Real(f) => Some(*f),
+            lopdf::Object::Real(f) => Some(*f as f32),
             _ => None,
         }
     };

@@ -8,22 +8,23 @@ use std::time::Duration;
 use manga_core::{normalize_folder_path, ConfigManager, LibraryManager, WindowState};
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetDC, GetDeviceCaps, GetMonitorInfoW, ReleaseDC, HDC, HMONITOR,
-    LOGPIXELSX, MONITORINFO,
+    EnumDisplayMonitors, GetDC, GetDeviceCaps, GetMonitorInfoW, ReleaseDC, ScreenToClient, HDC,
+    HMONITOR, LOGPIXELSX, MONITORINFO,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, EnumWindows, GetPropW, GetSystemMetrics, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, RemovePropW, SendMessageTimeoutW, SetCursor,
-    SetForegroundWindow, SetPropW, SetWindowLongPtrW, ShowWindow, GWLP_WNDPROC,
-    SMTO_ABORTIFHUNG, SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_RESTORE, WM_COPYDATA, WM_NCDESTROY, WNDPROC,
+    CallWindowProcW, DefWindowProcW, EnumWindows, GetClientRect, GetCursorPos, GetPropW,
+    GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW,
+    RemovePropW, SendMessageTimeoutW, SetCursor, SetForegroundWindow, SetPropW, SetWindowLongPtrW,
+    ShowWindow, GWLP_WNDPROC, SMTO_ABORTIFHUNG, SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, WM_CLOSE, WM_COPYDATA, WM_NCDESTROY, WNDPROC,
 };
 
 pub const MAIN_WINDOW_TITLE: &str = "Manga Viewer";
@@ -250,6 +251,43 @@ pub fn is_own_window_minimized() -> bool {
     };
     // SAFETY: 自プロセス所有の有効 HWND に対して最小化状態を参照する。
     unsafe { IsIconic(hwnd).as_bool() }
+}
+
+/// 自メインウィンドウへ `WM_CLOSE` を送信し、通常の閉じるボタンと同じ終了経路（`on_window_should_close`）を実行する。
+///
+/// 全画面表示中は GPUI Windows バックエンドが `WM_NCHITTEST` で `None` を返すため、
+/// `WindowControlArea::Close` の代わりに `on_click` から呼び出す用途で使用する。
+pub fn close_own_window() {
+    let Some(hwnd) = cached_own_main_window() else {
+        return;
+    };
+    // SAFETY: 自プロセス所有の有効 HWND に対して WM_CLOSE を非同期ポストするのみ。
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// 現在のマウスカーソルが自メインウィンドウのクライアント領域内にあるかを判定する。
+///
+/// タイトルバーの `WindowControlArea`（Drag / Min / Max / Close）上に移動した際、
+/// Windows は非クライアント領域とみなして `WM_MOUSELEAVE` を送信するため、
+/// `on_hover(false)` で上部 HUD が誤って消えるのを防ぐ判定に利用する。
+pub fn is_cursor_inside_own_window() -> bool {
+    let Some(hwnd) = cached_own_main_window() else {
+        return false;
+    };
+    let mut pt = POINT::default();
+    let mut rect = RECT::default();
+    // SAFETY: 自プロセス所有の有効 HWND とスタック上の有効な POINT / RECT を参照するのみ。
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() || GetClientRect(hwnd, &mut rect).is_err() {
+            return false;
+        }
+        if !ScreenToClient(hwnd, &mut pt).as_bool() {
+            return false;
+        }
+    }
+    pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
 }
 
 fn notify_existing_instance(initial_arg: Option<&PathBuf>) {

@@ -172,7 +172,7 @@ pub fn extract_images_from_xhtml(xhtml_path: &str, xhtml_text: &str) -> Vec<Stri
             Ok(quick_xml::events::Event::Start(e)) => {
                 let local = e.local_name();
                 let name = local.as_ref();
-                if name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style") {
+                if name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style") {
                     ignore_depth += 1;
                     continue;
                 }
@@ -184,7 +184,7 @@ pub fn extract_images_from_xhtml(xhtml_path: &str, xhtml_text: &str) -> Vec<Stri
             Ok(quick_xml::events::Event::End(e)) => {
                 let local = e.local_name();
                 let name = local.as_ref();
-                if (name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style"))
+                if (name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style"))
                     && ignore_depth > 0
                 {
                     ignore_depth -= 1;
@@ -211,10 +211,10 @@ fn extract_image_from_xml_element(
 ) {
     let local = e.local_name();
     let name = local.as_ref();
-    if name.eq_ignore_ascii_case(b"img") {
+    if name.eq_ignore_ascii_case("img") {
         for attr in e.attributes().flatten() {
-            if attr.key.local_name().as_ref().eq_ignore_ascii_case(b"src") {
-                if let Ok(val) = attr.unescape_value() {
+            if attr.key.local_name().as_ref().eq_ignore_ascii_case("src") {
+                if let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                     let trimmed = val.trim();
                     if !trimmed.is_empty() {
                         results.push(resolve_zip_relative_path(xhtml_path, trimmed));
@@ -223,18 +223,18 @@ fn extract_image_from_xml_element(
                 break;
             }
         }
-    } else if name.eq_ignore_ascii_case(b"image") {
+    } else if name.eq_ignore_ascii_case("image") {
         let mut href_val: Option<String> = None;
         let mut xlink_val: Option<String> = None;
         for attr in e.attributes().flatten() {
             let full_key = attr.key.as_ref();
             let local_key = attr.key.local_name();
-            if full_key.eq_ignore_ascii_case(b"xlink:href") {
-                if let Ok(val) = attr.unescape_value() {
+            if full_key.eq_ignore_ascii_case("xlink:href") {
+                if let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                     xlink_val = Some(val.trim().to_string());
                 }
-            } else if local_key.as_ref().eq_ignore_ascii_case(b"href") && href_val.is_none() {
-                if let Ok(val) = attr.unescape_value() {
+            } else if local_key.as_ref().eq_ignore_ascii_case("href") && href_val.is_none() {
+                if let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                     href_val = Some(val.trim().to_string());
                 }
             }
@@ -282,15 +282,15 @@ fn parse_epub_opf_internal<R: Read + std::io::Seek>(
                 match reader.read_event() {
                     Ok(quick_xml::events::Event::Start(e))
                     | Ok(quick_xml::events::Event::Empty(e)) => {
-                        if e.local_name().as_ref().eq_ignore_ascii_case(b"rootfile") {
+                        if e.local_name().as_ref().eq_ignore_ascii_case("rootfile") {
                             for attr in e.attributes().flatten() {
                                 if attr
                                     .key
                                     .local_name()
                                     .as_ref()
-                                    .eq_ignore_ascii_case(b"full-path")
+                                    .eq_ignore_ascii_case("full-path")
                                 {
-                                    if let Ok(fp) = attr.unescape_value() {
+                                    if let Ok(fp) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                                         let resolved = resolve_zip_relative_path("", fp.trim());
                                         if !resolved.is_empty() {
                                             return Some(resolved);
@@ -335,7 +335,7 @@ fn parse_epub_opf_internal<R: Read + std::io::Seek>(
             | Ok(quick_xml::events::Event::Empty(e)) => {
                 let local = e.local_name();
                 let name = local.as_ref();
-                if name.eq_ignore_ascii_case(b"item") {
+                if name.eq_ignore_ascii_case("item") {
                     let mut id_opt = None;
                     let mut href_opt = None;
                     let mut media_type = String::new();
@@ -343,14 +343,14 @@ fn parse_epub_opf_internal<R: Read + std::io::Seek>(
                     for attr in e.attributes().flatten() {
                         let lk = attr.key.local_name();
                         let k = lk.as_ref();
-                        if let Ok(val) = attr.unescape_value() {
-                            if k.eq_ignore_ascii_case(b"id") {
+                        if let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                            if k.eq_ignore_ascii_case("id") {
                                 id_opt = Some(val.into_owned());
-                            } else if k.eq_ignore_ascii_case(b"href") {
+                            } else if k.eq_ignore_ascii_case("href") {
                                 href_opt = Some(val.into_owned());
-                            } else if k.eq_ignore_ascii_case(b"media-type") {
+                            } else if k.eq_ignore_ascii_case("media-type") {
                                 media_type = val.into_owned();
-                            } else if k.eq_ignore_ascii_case(b"properties")
+                            } else if k.eq_ignore_ascii_case("properties")
                                 && val
                                     .split_whitespace()
                                     .any(|p| p.eq_ignore_ascii_case("cover-image"))
@@ -371,32 +371,32 @@ fn parse_epub_opf_internal<R: Read + std::io::Seek>(
                             },
                         );
                     }
-                } else if name.eq_ignore_ascii_case(b"itemref") {
+                } else if name.eq_ignore_ascii_case("itemref") {
                     if spine_idrefs.len() < MAX_EPUB_SPINE_ITEMS {
                         for attr in e.attributes().flatten() {
                             if attr
                                 .key
                                 .local_name()
                                 .as_ref()
-                                .eq_ignore_ascii_case(b"idref")
+                                .eq_ignore_ascii_case("idref")
                             {
-                                if let Ok(idref) = attr.unescape_value() {
+                                if let Ok(idref) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                                     spine_idrefs.push(idref.into_owned());
                                 }
                                 break;
                             }
                         }
                     }
-                } else if name.eq_ignore_ascii_case(b"meta") {
+                } else if name.eq_ignore_ascii_case("meta") {
                     let mut is_cover_meta = false;
                     let mut content_opt = None;
                     for attr in e.attributes().flatten() {
                         let lk = attr.key.local_name();
                         let k = lk.as_ref();
-                        if let Ok(val) = attr.unescape_value() {
-                            if k.eq_ignore_ascii_case(b"name") && val.eq_ignore_ascii_case("cover") {
+                        if let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                            if k.eq_ignore_ascii_case("name") && val.eq_ignore_ascii_case("cover") {
                                 is_cover_meta = true;
-                            } else if k.eq_ignore_ascii_case(b"content") {
+                            } else if k.eq_ignore_ascii_case("content") {
                                 content_opt = Some(val.into_owned());
                             }
                         }

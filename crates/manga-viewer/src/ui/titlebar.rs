@@ -19,8 +19,6 @@ pub fn render_window_controls(is_maximized: bool, theme: ThemeTokens) -> AnyElem
     } else {
         hsla(0., 0., 0., 0.06)
     };
-    let close_hover_bg = rgb(0xc42b1c);
-    let close_hover_fg = rgb(0xffffff);
 
     div()
         .flex()
@@ -105,24 +103,67 @@ pub fn render_window_controls(is_maximized: bool, theme: ThemeTokens) -> AnyElem
                 }),
         )
         // 閉じる
+        .child(render_close_window_control(theme))
+        .into_any_element()
+}
+
+/// ウィンドウを閉じるキャプションボタン単体を描画する（通常ウィンドウ用 `WindowControlArea::Close`）。
+pub fn render_close_window_control(theme: ThemeTokens) -> AnyElement {
+    let icon_color = theme.text_secondary;
+    let close_hover_bg = rgb(0xc42b1c);
+    let close_hover_fg = rgb(0xffffff);
+
+    div()
+        .id("win-ctrl-close")
+        .group("win-ctrl-close")
+        .window_control_area(WindowControlArea::Close)
+        .w(px(CONTROL_BTN_WIDTH))
+        .h(px(CONTROL_BTN_HEIGHT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(close_hover_bg))
         .child(
-            div()
-                .id("win-ctrl-close")
-                .group("win-ctrl-close")
-                .window_control_area(WindowControlArea::Close)
-                .w(px(CONTROL_BTN_WIDTH))
-                .h(px(CONTROL_BTN_HEIGHT))
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(move |s| s.bg(close_hover_bg))
-                .child(
-                    svg()
-                        .path("icons/x.svg")
-                        .size(px(13.))
-                        .text_color(icon_color)
-                        .group_hover("win-ctrl-close", move |s| s.text_color(close_hover_fg)),
-                ),
+            svg()
+                .path("icons/x.svg")
+                .size(px(13.))
+                .text_color(icon_color)
+                .group_hover("win-ctrl-close", move |s| s.text_color(close_hover_fg)),
+        )
+        .into_any_element()
+}
+
+/// 全画面表示用の閉じるボタン単体を描画する。
+///
+/// GPUI の Windows バックエンドは全画面中に `WM_NCHITTEST` を処理しないため、
+/// `WindowControlArea::Close` ではなく `on_click` で明示的に終了経路を呼び出す。
+pub fn render_fullscreen_close_control(
+    theme: ThemeTokens,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let icon_color = theme.text_secondary;
+    let close_hover_bg = rgb(0xc42b1c);
+    let close_hover_fg = rgb(0xffffff);
+
+    div()
+        .id("win-ctrl-close-fullscreen")
+        .group("win-ctrl-close-fullscreen")
+        .w(px(CONTROL_BTN_WIDTH))
+        .h(px(CONTROL_BTN_HEIGHT))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(close_hover_bg))
+        .on_click(move |_, w, cx| on_close(w, cx))
+        .child(
+            svg()
+                .path("icons/x.svg")
+                .size(px(13.))
+                .text_color(icon_color)
+                .group_hover("win-ctrl-close-fullscreen", move |s| {
+                    s.text_color(close_hover_fg)
+                }),
         )
         .into_any_element()
 }
