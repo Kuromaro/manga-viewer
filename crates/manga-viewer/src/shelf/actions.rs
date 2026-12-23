@@ -672,9 +672,20 @@ impl ShelfView {
                             view.failed_thumbs.remove(&target_path);
                             view.queued_thumbs.remove(&target_path);
                             view.queued_uncached.remove(&target_path);
+                            let prev_index = view.selected_index;
+                            let deleted_selected = view
+                                .selected_book()
+                                .is_some_and(|b| b.path == target_path);
                             view.all_books.retain(|b| b.path != target_path);
                             view.refresh_duplicates_if_active();
                             view.rebuild_filtered_indices(cx);
+                            if deleted_selected {
+                                view.selected_index = if view.filtered_indices.is_empty() {
+                                    None
+                                } else {
+                                    prev_index.map(|i| i.min(view.filtered_indices.len() - 1))
+                                };
+                            }
                             view.status_text = i18n::fmt_book_count(
                                 view.all_books.len(),
                                 &format_thousands(view.all_books.len()),
@@ -990,6 +1001,7 @@ impl ShelfView {
                 let applied = self.search_input.read(cx).text().to_string();
                 self.record_search_history(&applied, cx);
                 self.rebuild_filtered_indices(cx);
+                self.scroll_to_selected_nearest();
             }
         }
         cx.notify();

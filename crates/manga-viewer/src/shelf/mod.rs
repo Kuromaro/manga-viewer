@@ -241,13 +241,25 @@ impl ShelfView {
 
         let sub_observe = cx.observe(&search_input, |this, input_ent, cx| {
             let text_now = input_ent.read(cx).text().to_string();
-            if text_now.trim().is_empty() {
-                // 空時は clear_search 等で復元できるようここでは消さない
-            } else if this.pre_search_book_path.is_none() {
-                this.pre_search_book_path = this.selected_book().map(|b| b.path.clone());
-            }
             this.search_dropdown_highlight = None;
-            this.rebuild_filtered_indices(cx);
+            let prev_pos = this.selected_index;
+            let prev_path = this.selected_book().map(|b| b.path.clone());
+            if text_now.trim().is_empty() {
+                if let Some(pre_search) = this.pre_search_book_path.take() {
+                    let restore_target = prev_path.clone().or(Some(pre_search));
+                    this.rebuild_filtered_indices_with_preferred(restore_target.as_deref(), cx);
+                } else {
+                    this.rebuild_filtered_indices(cx);
+                }
+            } else {
+                if this.pre_search_book_path.is_none() {
+                    this.pre_search_book_path = prev_path.clone();
+                }
+                this.rebuild_filtered_indices(cx);
+            }
+            if this.selected_index != prev_pos {
+                this.scroll_to_selected_nearest();
+            }
             cx.notify();
         });
 
@@ -599,10 +611,8 @@ impl ShelfView {
         self.search_dropdown_highlight = None;
         self.suppress_blur_history_once = true;
         self.focus(window, cx);
-        if !self.filtered_indices.is_empty() {
-            self.selected_index = Some(0);
-            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Nearest);
-        }
+        self.rebuild_filtered_indices(cx);
+        self.scroll_to_selected_nearest();
         cx.notify();
     }
 
@@ -612,22 +622,20 @@ impl ShelfView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let cur_selected = self.selected_book().map(|b| b.path.clone());
         if self.pre_search_book_path.is_none() {
-            self.pre_search_book_path = self.selected_book().map(|b| b.path.clone());
+            self.pre_search_book_path = cur_selected.clone();
         }
         self.search_dropdown_open = false;
         self.search_dropdown_highlight = None;
         self.search_input.update(cx, |ti, cx| ti.set_text(query, cx));
         self.record_search_history(query, cx);
-        self.rebuild_filtered_indices(cx);
+        self.rebuild_filtered_indices_with_preferred(cur_selected.as_deref(), cx);
         if let Some(w) = window {
             self.suppress_blur_history_once = true;
             self.focus(w, cx);
         }
-        if !self.filtered_indices.is_empty() {
-            self.selected_index = Some(0);
-            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Nearest);
-        }
+        self.scroll_to_selected_nearest();
         cx.notify();
     }
 
@@ -636,11 +644,9 @@ impl ShelfView {
         let pre_search = self.pre_search_book_path.take();
         self.search_input.update(cx, |ti, cx| ti.clear(cx));
         self.search_dropdown_highlight = None;
-        self.rebuild_filtered_indices(cx);
         let restore_target = cur_selected.or(pre_search);
-        if let Some(p) = restore_target {
-            self.select_book_by_path(&p, cx);
-        }
+        self.rebuild_filtered_indices_with_preferred(restore_target.as_deref(), cx);
+        self.scroll_to_selected_nearest();
         cx.notify();
     }
 
@@ -875,7 +881,23 @@ impl ShelfView {
         }
     }
 
+    fn scroll_to_selected_nearest(&self) {
+        if let Some(pos) = self.selected_index {
+            let row = pos / self.last_columns.max(1);
+            self.scroll_handle.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+    }
+
     fn rebuild_filtered_indices(&mut self, cx: &App) {
+        let preferred_path = self.selected_book().map(|b| b.path.clone());
+        self.rebuild_filtered_indices_with_preferred(preferred_path.as_deref(), cx);
+    }
+
+    fn rebuild_filtered_indices_with_preferred(
+        &mut self,
+        preferred_path: Option<&Path>,
+        cx: &App,
+    ) {
         let query = self.search_input.read(cx).text().to_string();
         let parsed = parse_search_tokens(&query);
 
@@ -905,15 +927,11 @@ impl ShelfView {
                 .collect();
         }
 
-        if self.filtered_indices.is_empty() {
-            self.selected_index = None;
-        } else if let Some(sel) = self.selected_index {
-            if sel >= self.filtered_indices.len() {
-                self.selected_index = Some(self.filtered_indices.len() - 1);
-            }
-        } else {
-            self.selected_index = Some(0);
-        }
+        self.selected_index = resolve_selected_index_after_filter(
+            &self.all_books,
+            &self.filtered_indices,
+            preferred_path,
+        );
     }
 
     fn selected_book(&self) -> Option<&MangaBookItem> {
@@ -1723,9 +1741,49 @@ pub(super) fn compute_shelf_grid_columns(viewport_width: f32) -> usize {
         .max(1.0) as usize
 }
 
+/// フィルタ再構築後の選択インデックスをパス追従で決定する。
+/// `preferred_path` が結果に残っていればその新位置を返し、
+/// 外れていれば先頭（非空時）または `None`（0 件時）を返す。
+pub(super) fn resolve_selected_index_after_filter(
+    all_books: &[MangaBookItem],
+    filtered_indices: &[usize],
+    preferred_path: Option<&Path>,
+) -> Option<usize> {
+    if filtered_indices.is_empty() {
+        return None;
+    }
+    if let Some(path) = preferred_path {
+        if let Some(pos) = filtered_indices
+            .iter()
+            .position(|&idx| all_books.get(idx).is_some_and(|b| b.path == path))
+        {
+            return Some(pos);
+        }
+    }
+    Some(0)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::compute_shelf_grid_columns;
+    use std::path::{Path, PathBuf};
+
+    use manga_core::{BookNameParser, MangaBookItem};
+
+    use super::{compute_shelf_grid_columns, resolve_selected_index_after_filter};
+
+    fn dummy_book(name: &str) -> MangaBookItem {
+        MangaBookItem {
+            path: PathBuf::from(format!("books/{name}")),
+            file_name: name.to_string(),
+            metadata: BookNameParser::parse_fast(name),
+            file_size: 0,
+            modified_time: 0,
+            page_count: None,
+            media_type: 0,
+            thumbnail_path: None,
+            cover_dhash: None,
+        }
+    }
 
     #[test]
     fn compute_shelf_grid_columns_handles_min_standard_and_ultrawide() {
@@ -1741,6 +1799,65 @@ mod tests {
         assert_eq!(compute_shelf_grid_columns(1920.0), 10);
         // 列数上限なし（ウルトラワイド）
         assert_eq!(compute_shelf_grid_columns(2560.0), 13);
+    }
+
+    #[test]
+    fn resolve_selected_index_tracks_preferred_book_across_filter_changes() {
+        let books = vec![
+            dummy_book("alpha.zip"),
+            dummy_book("beta.zip"),
+            dummy_book("gamma.zip"),
+            dummy_book("delta.zip"),
+        ];
+        // 絞り込みで位置が 2 -> 1 に詰まっても gamma.zip を追従する
+        let filtered = vec![0, 2, 3];
+        assert_eq!(
+            resolve_selected_index_after_filter(
+                &books,
+                &filtered,
+                Some(Path::new("books/gamma.zip")),
+            ),
+            Some(1)
+        );
+        // 解除して元の並びに戻った場合も位置 2 を追従する
+        let all = vec![0, 1, 2, 3];
+        assert_eq!(
+            resolve_selected_index_after_filter(
+                &books,
+                &all,
+                Some(Path::new("books/gamma.zip")),
+            ),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn resolve_selected_index_falls_back_to_first_or_none() {
+        let books = vec![
+            dummy_book("alpha.zip"),
+            dummy_book("beta.zip"),
+            dummy_book("gamma.zip"),
+        ];
+        // 選択本が除外されたら絞り込み中は先頭（Some(0)）
+        assert_eq!(
+            resolve_selected_index_after_filter(
+                &books,
+                &[0, 2],
+                Some(Path::new("books/beta.zip")),
+            ),
+            Some(0)
+        );
+        // preferred が None で非空なら先頭
+        assert_eq!(resolve_selected_index_after_filter(&books, &[1, 2], None), Some(0));
+        // 0 件なら None
+        assert_eq!(
+            resolve_selected_index_after_filter(
+                &books,
+                &[],
+                Some(Path::new("books/beta.zip")),
+            ),
+            None
+        );
     }
 }
 
