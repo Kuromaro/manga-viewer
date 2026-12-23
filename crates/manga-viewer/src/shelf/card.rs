@@ -8,8 +8,12 @@ use manga_core::{
 
 use super::{ShelfEvent, ShelfView, CARD_INFO_HEIGHT_PX};
 use crate::shelf::dialogs::BookContextMenuState;
+use crate::ui::components::wrapped_tooltip_view;
+use crate::i18n;
 use crate::ui::icon::{icon, IconName};
 use crate::ui::theme::ThemeTokens;
+
+const TITLE_TOOLTIP_MAX_WIDTH_PX: f32 = 360.0;
 
 pub(super) struct BookCardProps<'a> {
     pub(super) pos: usize,
@@ -50,6 +54,7 @@ pub(super) fn render_book_card(
     let e_rclick = view_entity.clone();
     let book_for_rclick = book.clone();
     let book_path_open = book.path.clone();
+    let tooltip_text = book.file_name.clone();
 
     let media_badge = match book.media_type {
         1 => Some(
@@ -66,12 +71,12 @@ pub(super) fn render_book_card(
                 .items_center()
                 .gap(px(3.))
                 .child(icon(IconName::PlayFilled, px(10.), rgb(0xf4f4f7)))
-                .child("うごイラ")
+                .child(i18n::t().shelf_badge_ugoira)
                 .into_any_element(),
         ),
         _ => book
             .page_count
-            .map(|c| div().child(format!("{}P", c)).into_any_element()),
+            .map(|c| div().child(c.to_string()).into_any_element()),
     };
 
     let dup_overlay = dup_badge.map(|db| render_duplicate_badges(db, theme));
@@ -227,7 +232,7 @@ pub(super) fn render_book_card(
                             div()
                                 .text_xs()
                                 .text_color(Hsla::from(theme.text_muted).opacity(0.75))
-                                .child("サムネイルなし"),
+                                .child(i18n::t().shelf_no_thumbnail),
                         )
                         .into_any_element()
                 } else {
@@ -262,6 +267,7 @@ pub(super) fn render_book_card(
         // カード下部タイトル
         .child(
             div()
+                .id(("book-card-title", pos))
                 .w_full()
                 .h(px(CARD_INFO_HEIGHT_PX))
                 .px(px(10.))
@@ -269,6 +275,9 @@ pub(super) fn render_book_card(
                 .overflow_hidden()
                 .flex()
                 .items_center()
+                .tooltip(move |_, cx| {
+                    wrapped_tooltip_view(tooltip_text.clone(), TITLE_TOOLTIP_MAX_WIDTH_PX, theme, cx)
+                })
                 .child(
                     div()
                         .w_full()

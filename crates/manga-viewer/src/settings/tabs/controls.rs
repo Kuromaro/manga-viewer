@@ -9,6 +9,7 @@ use super::super::ui_helpers::{
     render_control_binding_cell, section_header, ControlBindingCellProps,
 };
 use super::super::SettingsModal;
+use crate::i18n;
 use crate::input_bindings::format_key_display;
 use crate::ui::components::{ui_button, ButtonVariant};
 use crate::ui::icon::IconName;
@@ -25,12 +26,13 @@ impl SettingsModal {
                 let key_slots = [0usize, 1usize].into_iter().map(|slot| {
                     let is_listening = self.capturing_key == Some((field, slot));
                     let value_opt = keys.get(slot);
+                    let s = i18n::t();
                     let label = if is_listening {
-                        "入力待ち...".to_string()
+                        s.controls_waiting_input.to_string()
                     } else {
                         value_opt
                             .map(|k| format_key_display(k))
-                            .unwrap_or_else(|| "未設定".to_string())
+                            .unwrap_or_else(|| s.controls_unassigned.to_string())
                     };
                     let has_val = value_opt.is_some();
                     let e_cap = ent.clone();
@@ -73,10 +75,14 @@ impl SettingsModal {
                     if let Some(m_act) = field.mouse_action() {
                         let is_listening = self.capturing_mouse == Some(m_act);
                         let assigned = find_mouse_input_for_action(&self.draft.mouse_bindings, m_act);
+                        let s = i18n::t();
                         let label = if is_listening {
-                            "入力待ち...".to_string()
+                            s.controls_waiting_input.to_string()
                         } else {
-                            assigned.map(|k| k.label()).unwrap_or("未設定").to_string()
+                            assigned
+                                .map(|k| k.label())
+                                .unwrap_or(s.controls_unassigned)
+                                .to_string()
                         };
                         let has_val = assigned.is_some();
                         let e_mcap = ent.clone();
@@ -188,15 +194,31 @@ impl SettingsModal {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_secondary)
-                        .child(div().flex_1().min_w_0().child("アクション"))
-                        .child(div().w(px(114.)).flex_shrink_0().text_center().child("キー1"))
-                        .child(div().w(px(114.)).flex_shrink_0().text_center().child("キー2"))
+                        .child(div().flex_1().min_w_0().child(i18n::t().controls_col_action))
+                        .child(
+                            div()
+                                .w(px(114.))
+                                .flex_shrink_0()
+                                .text_center()
+                                .child(i18n::t().controls_col_key1),
+                        )
+                        .child(
+                            div()
+                                .w(px(114.))
+                                .flex_shrink_0()
+                                .text_center()
+                                .child(i18n::t().controls_col_key2),
+                        )
                         .child(
                             div()
                                 .w(px(128.))
                                 .flex_shrink_0()
                                 .text_center()
-                                .child(if show_mouse { "マウス" } else { "" }),
+                                .child(if show_mouse {
+                                    i18n::t().controls_col_mouse
+                                } else {
+                                    ""
+                                }),
                         ),
                 )
                 .children(rows)
@@ -221,14 +243,14 @@ impl SettingsModal {
                             .flex_1()
                             .min_w_0()
                             .child(section_header(
-                                "操作割り当て (キーボード ＆ マウス)",
-                                "枠をクリック後、割り当てたいキー（最大2つ）やマウスボタン・ホイールを入力してください",
+                                i18n::t().controls_title,
+                                i18n::t().controls_desc,
                                 theme,
                             )),
                     )
                     .child(ui_button(
                         "btn-reset-controls",
-                        "標準に戻す",
+                        i18n::t().controls_reset_default,
                         Some(IconName::RefreshCw),
                         ButtonVariant::Ghost,
                         false,
@@ -257,7 +279,7 @@ impl SettingsModal {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text)
-                            .child("リーダー操作"),
+                            .child(i18n::t().controls_section_reader),
                     )
                     .child(render_binding_rows(KeyActionField::READER, true, 0)),
             )
@@ -281,7 +303,7 @@ impl SettingsModal {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
-                                    .child("本棚操作"),
+                                    .child(i18n::t().controls_section_shelf),
                             )
                             .child(
                                 div()
@@ -289,7 +311,7 @@ impl SettingsModal {
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(theme.text_muted)
-                                    .child("本棚画面でのショートカット操作（グリッドの矢印移動は固定です）"),
+                                    .child(i18n::t().controls_section_shelf_desc),
                             ),
                     )
                     .child(render_binding_rows(KeyActionField::SHELF, false, 1000)),

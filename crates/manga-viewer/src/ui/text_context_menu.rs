@@ -3,6 +3,7 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
+use crate::i18n;
 use crate::ui::icon::{icon, IconName};
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeTokens;
@@ -102,7 +103,7 @@ pub fn render_text_input_context_menu(
                 .child(ctx_item(
                     "tctx-cut",
                     IconName::Scissors,
-                    "切り取り",
+                    i18n::t().cut,
                     Some("Ctrl+X"),
                     !state.has_selection,
                     theme,
@@ -114,7 +115,7 @@ pub fn render_text_input_context_menu(
                 .child(ctx_item(
                     "tctx-copy",
                     IconName::Copy,
-                    "コピー",
+                    i18n::t().copy,
                     Some("Ctrl+C"),
                     !state.has_selection,
                     theme,
@@ -126,7 +127,7 @@ pub fn render_text_input_context_menu(
                 .child(ctx_item(
                     "tctx-paste",
                     IconName::File,
-                    "貼り付け",
+                    i18n::t().paste,
                     Some("Ctrl+V"),
                     false,
                     theme,
@@ -139,7 +140,7 @@ pub fn render_text_input_context_menu(
                 .child(ctx_item(
                     "tctx-all",
                     IconName::Check,
-                    "すべて選択",
+                    i18n::t().select_all,
                     Some("Ctrl+A"),
                     !state.has_text,
                     theme,
@@ -151,7 +152,7 @@ pub fn render_text_input_context_menu(
                 .child(ctx_item(
                     "tctx-clear",
                     IconName::X,
-                    "クリア",
+                    i18n::t().clear,
                     None,
                     !state.has_text,
                     theme,

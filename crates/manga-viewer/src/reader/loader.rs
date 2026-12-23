@@ -12,6 +12,7 @@ use manga_core::{
 };
 
 use super::{PrefetchJob, ReaderEvent, ReaderView, PREFETCH_AHEAD, PREFETCH_BEHIND};
+use crate::i18n;
 use crate::media::wmf_player::{WmfVideoPlayer, WmfVideoSource};
 
 impl ReaderView {
@@ -287,7 +288,7 @@ impl ReaderView {
         {
             self.emit_event(
                 ReaderEvent::ShowToast {
-                    message: "動画ページは表紙に設定できません".to_string(),
+                    message: i18n::t().reader_video_no_cover.to_string(),
                     is_error: true,
                 },
                 cx,
@@ -331,7 +332,7 @@ impl ReaderView {
                         );
                         view.emit_event(
                             ReaderEvent::ShowToast {
-                                message: format!("{} ページ目を表紙に設定しました", page_idx + 1),
+                                message: i18n::fmt_cover_set_toast(page_idx + 1),
                                 is_error: false,
                             },
                             cx,
@@ -341,7 +342,7 @@ impl ReaderView {
                     Err(e) => {
                         view.emit_event(
                             ReaderEvent::ShowToast {
-                                message: format!("表紙設定失敗: {}", e),
+                                message: format!("{}: {}", i18n::t().reader_set_cover_failed_prefix, e),
                                 is_error: true,
                             },
                             cx,

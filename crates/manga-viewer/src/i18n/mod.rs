@@ -1,0 +1,613 @@
+//! 多言語対応（i18n）モジュール。
+//!
+//! 外部クレートを使用せず、型安全な構造体 [`Strings`] によって
+//! 翻訳漏れをコンパイル時に検出する。
+
+mod en;
+mod ja;
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use manga_core::{CoreError, Language};
+
+use crate::platform::windows::detect_system_language_is_japanese;
+
+/// アプリケーション内部で使用する実効ロケール
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Locale {
+    /// 日本語
+    Ja = 0,
+    /// 英語
+    En = 1,
+}
+
+static CURRENT_LOCALE: AtomicU8 = AtomicU8::new(Locale::Ja as u8);
+
+/// [`Language`] 設定値を実効 [`Locale`] に解決する
+pub fn resolve_locale(lang: Language) -> Locale {
+    match lang {
+        Language::Ja => Locale::Ja,
+        Language::En => Locale::En,
+        Language::System => {
+            if detect_system_language_is_japanese() {
+                Locale::Ja
+            } else {
+                Locale::En
+            }
+        }
+    }
+}
+
+/// 現在の実効 [`Locale`] を取得する
+#[inline]
+pub fn current_locale() -> Locale {
+    match CURRENT_LOCALE.load(Ordering::Relaxed) {
+        1 => Locale::En,
+        _ => Locale::Ja,
+    }
+}
+
+/// 現在の実効 [`Locale`] を設定する
+#[inline]
+pub fn set_locale(locale: Locale) {
+    CURRENT_LOCALE.store(locale as u8, Ordering::Relaxed);
+}
+
+/// [`Language`] 設定を解決して現在の実効ロケールとして適用する
+pub fn apply_language(lang: Language) -> Locale {
+    let locale = resolve_locale(lang);
+    set_locale(locale);
+    locale
+}
+
+/// 指定ロケールに対応する静的文字列テーブルを返す
+#[inline]
+pub fn strings_for(locale: Locale) -> &'static Strings {
+    match locale {
+        Locale::Ja => &ja::STRINGS,
+        Locale::En => &en::STRINGS,
+    }
+}
+
+/// 現在のロケールに対応する静的文字列テーブルを返す
+#[inline]
+pub fn t() -> &'static Strings {
+    strings_for(current_locale())
+}
+
+/// ロケールごとの静的 UI 文字列テーブル
+pub struct Strings {
+    // ── 共通 ──
+    pub cancel: &'static str,
+    pub clear: &'static str,
+    pub copy: &'static str,
+    pub cut: &'static str,
+    pub paste: &'static str,
+    pub select_all: &'static str,
+    pub add: &'static str,
+    pub update: &'static str,
+
+    // ── アプリ全体 / トースト ──
+    pub app_last_book: &'static str,
+    pub app_first_book: &'static str,
+    pub app_thumb_generating: &'static str,
+
+    // ── 設定: モーダル / タブ ──
+    pub settings_title: &'static str,
+    pub settings_tab_appearance: &'static str,
+    pub settings_tab_controls: &'static str,
+    pub settings_tab_storage: &'static str,
+    pub settings_tab_ng_keywords: &'static str,
+    pub settings_tab_about: &'static str,
+    pub settings_ng_placeholder: &'static str,
+    pub settings_license_search_placeholder: &'static str,
+    pub settings_save_failed_prefix: &'static str,
+    pub settings_clear_cache_title: &'static str,
+    pub settings_clear_cache_message: &'static str,
+    pub settings_clear_cache_confirm: &'static str,
+    pub settings_cache_cleared: &'static str,
+    pub settings_cache_clear_failed_prefix: &'static str,
+    pub settings_pick_cache_dir_prompt: &'static str,
+    pub settings_cache_unc_unsupported: &'static str,
+    pub settings_change_cache_dir_title: &'static str,
+    pub settings_change_cache_dir_confirm: &'static str,
+    pub settings_cache_dir_not_writable: &'static str,
+    pub settings_cache_dir_changed: &'static str,
+
+    // ── 設定: 外観タブ ──
+    pub appearance_theme_title: &'static str,
+    pub appearance_theme_desc: &'static str,
+    pub appearance_theme_system: &'static str,
+    pub appearance_theme_dark: &'static str,
+    pub appearance_theme_light: &'static str,
+    pub appearance_language_title: &'static str,
+    pub appearance_language_desc: &'static str,
+    pub appearance_language_system: &'static str,
+    pub appearance_language_ja: &'static str,
+    pub appearance_language_en: &'static str,
+    pub appearance_material_title: &'static str,
+    pub appearance_material_desc: &'static str,
+    pub appearance_material_unsupported: &'static str,
+    pub appearance_material_mica_desc: &'static str,
+    pub appearance_material_mica_alt_desc: &'static str,
+    pub appearance_material_solid_label: &'static str,
+    pub appearance_material_solid_desc: &'static str,
+    pub appearance_reading_title: &'static str,
+    pub appearance_reading_desc: &'static str,
+    pub appearance_spread_mode_title: &'static str,
+    pub appearance_spread_mode_desc: &'static str,
+    pub appearance_auto_left_title: &'static str,
+    pub appearance_auto_left_desc: &'static str,
+
+    // ── 設定: 操作タブ / キー・マウスラベル ──
+    pub controls_title: &'static str,
+    pub controls_desc: &'static str,
+    pub controls_reset_default: &'static str,
+    pub controls_waiting_input: &'static str,
+    pub controls_unassigned: &'static str,
+    pub controls_col_action: &'static str,
+    pub controls_col_key1: &'static str,
+    pub controls_col_key2: &'static str,
+    pub controls_col_mouse: &'static str,
+    pub controls_section_reader: &'static str,
+    pub controls_section_shelf: &'static str,
+    pub controls_section_shelf_desc: &'static str,
+
+    pub key_viewer_next_page: &'static str,
+    pub key_viewer_prev_page: &'static str,
+    pub key_viewer_step_next_page: &'static str,
+    pub key_viewer_next_book: &'static str,
+    pub key_viewer_prev_book: &'static str,
+    pub key_viewer_first_spread: &'static str,
+    pub key_viewer_last_spread: &'static str,
+    pub key_viewer_cycle_view_mode: &'static str,
+    pub key_viewer_set_cover_page: &'static str,
+    pub key_viewer_toggle_fullscreen: &'static str,
+    pub key_viewer_back_to_shelf: &'static str,
+    pub key_shelf_focus_search: &'static str,
+    pub key_shelf_open_book: &'static str,
+    pub key_shelf_rename_book: &'static str,
+    pub key_shelf_reveal_in_explorer: &'static str,
+    pub key_shelf_delete_book: &'static str,
+    pub key_shelf_refresh: &'static str,
+
+    pub desc_viewer_next_page: &'static str,
+    pub desc_viewer_prev_page: &'static str,
+    pub desc_viewer_step_next_page: &'static str,
+    pub desc_viewer_next_book: &'static str,
+    pub desc_viewer_prev_book: &'static str,
+    pub desc_viewer_first_spread: &'static str,
+    pub desc_viewer_last_spread: &'static str,
+    pub desc_viewer_cycle_view_mode: &'static str,
+    pub desc_viewer_set_cover_page: &'static str,
+    pub desc_viewer_toggle_fullscreen: &'static str,
+    pub desc_viewer_back_to_shelf: &'static str,
+    pub desc_shelf_focus_search: &'static str,
+    pub desc_shelf_open_book: &'static str,
+    pub desc_shelf_rename_book: &'static str,
+    pub desc_shelf_reveal_in_explorer: &'static str,
+    pub desc_shelf_delete_book: &'static str,
+    pub desc_shelf_refresh: &'static str,
+
+    pub mouse_wheel_down: &'static str,
+    pub mouse_wheel_up: &'static str,
+    pub mouse_middle_click: &'static str,
+    pub mouse_right_click: &'static str,
+    pub mouse_side_back: &'static str,
+    pub mouse_side_forward: &'static str,
+
+    // ── 設定: ストレージタブ ──
+    pub storage_title: &'static str,
+    pub storage_desc: &'static str,
+    pub storage_cache_dir_label: &'static str,
+    pub storage_ssd_hint: &'static str,
+    pub storage_subfolder_hint: &'static str,
+    pub storage_change_dir: &'static str,
+    pub storage_reset_default: &'static str,
+    pub storage_current_usage: &'static str,
+    pub storage_calculating: &'static str,
+    pub storage_clearing: &'static str,
+    pub storage_clear_all: &'static str,
+
+    // ── 設定: NGワードタブ ──
+    pub ng_title: &'static str,
+    pub ng_desc: &'static str,
+    pub ng_empty: &'static str,
+    pub ng_invalid_regex_flags: &'static str,
+    pub ng_invalid_regex_len: &'static str,
+    pub ng_invalid_regex_syntax_prefix: &'static str,
+    pub ng_invalid_regex_format: &'static str,
+    pub ng_duplicate_keyword: &'static str,
+
+    // ── 設定: アプリ情報タブ ──
+    pub about_title: &'static str,
+    pub about_desc: &'static str,
+    pub about_tagline: &'static str,
+    pub about_copy_version: &'static str,
+    pub about_version_copied: &'static str,
+    pub about_app_version: &'static str,
+    pub about_core_version: &'static str,
+    pub about_tech_stack: &'static str,
+    pub about_copyright: &'static str,
+    pub about_dual_license_note: &'static str,
+    pub about_oss_title: &'static str,
+    pub about_oss_desc: &'static str,
+    pub about_oss_empty: &'static str,
+    pub about_assets_title: &'static str,
+    pub about_assets_desc: &'static str,
+
+    // ── 本棚 ──
+    pub shelf_rename_placeholder: &'static str,
+    pub shelf_duplicate_name_error: &'static str,
+    pub shelf_delete_title: &'static str,
+    pub shelf_delete_confirm: &'static str,
+    pub shelf_deleted_toast: &'static str,
+    pub shelf_delete_failed_prefix: &'static str,
+    pub shelf_no_supported_drop: &'static str,
+    pub shelf_moving_files: &'static str,
+    pub shelf_copying_files: &'static str,
+    pub shelf_add_failed_prefix: &'static str,
+    pub shelf_badge_ugoira: &'static str,
+    pub shelf_no_thumbnail: &'static str,
+    pub shelf_rename_format_btn: &'static str,
+    pub shelf_rename_hint: &'static str,
+    pub shelf_rename_confirm: &'static str,
+    pub shelf_rename_title: &'static str,
+    pub shelf_rename_empty_error: &'static str,
+    pub shelf_drop_dest_label: &'static str,
+    pub shelf_drop_conflict_badge: &'static str,
+    pub shelf_drop_overwrite: &'static str,
+    pub shelf_drop_skip: &'static str,
+    pub shelf_drop_move: &'static str,
+    pub shelf_drop_copy: &'static str,
+    pub shelf_drop_open_directly: &'static str,
+    pub shelf_drop_title: &'static str,
+    pub shelf_dup_prep_desc: &'static str,
+    pub shelf_dup_prep_missing_label: &'static str,
+    pub shelf_dup_prep_cache_note: &'static str,
+    pub shelf_dup_prep_cancelling: &'static str,
+    pub shelf_dup_prep_running: &'static str,
+    pub shelf_dup_prep_start: &'static str,
+    pub shelf_dup_prep_aborting: &'static str,
+    pub shelf_dup_prep_abort: &'static str,
+    pub shelf_dup_prep_title_running: &'static str,
+    pub shelf_dup_prep_title_idle: &'static str,
+    pub shelf_ctx_open: &'static str,
+    pub shelf_ctx_filter: &'static str,
+    pub shelf_ctx_rename: &'static str,
+    pub shelf_ctx_reveal: &'static str,
+    pub shelf_sort_name_short: &'static str,
+    pub shelf_sort_mod_desc_short: &'static str,
+    pub shelf_sort_mod_asc_short: &'static str,
+    pub shelf_sort_name_full: &'static str,
+    pub shelf_sort_mod_desc_full: &'static str,
+    pub shelf_sort_mod_asc_full: &'static str,
+    pub shelf_open_folder: &'static str,
+    pub shelf_recent_folders_placeholder: &'static str,
+    pub shelf_view_single_tooltip: &'static str,
+    pub shelf_view_spread_tooltip: &'static str,
+    pub shelf_dup_checking: &'static str,
+    pub shelf_dup_exit: &'static str,
+    pub shelf_dup_check: &'static str,
+    pub shelf_settings: &'static str,
+    pub shelf_no_other_recent: &'static str,
+    pub shelf_view_single_short: &'static str,
+    pub shelf_view_spread_short: &'static str,
+    pub shelf_favorites: &'static str,
+    pub shelf_search_history: &'static str,
+    pub shelf_search_placeholder: &'static str,
+    pub shelf_status_initial: &'static str,
+    pub shelf_status_folder_missing_prefix: &'static str,
+    pub shelf_status_scanning_prefix: &'static str,
+    pub shelf_status_scan_error_prefix: &'static str,
+    pub shelf_folder_view_spread_toast: &'static str,
+    pub shelf_folder_view_single_toast: &'static str,
+    pub shelf_pick_folder_prompt: &'static str,
+    pub shelf_empty_scanning: &'static str,
+    pub shelf_empty_no_folder: &'static str,
+    pub shelf_empty_no_duplicates: &'static str,
+    pub shelf_empty_no_books: &'static str,
+    pub shelf_empty_no_matches: &'static str,
+    pub shelf_watcher_disabled: &'static str,
+
+    // ── リーダー ──
+    pub reader_set_cover_current: &'static str,
+    pub reader_set_cover_right: &'static str,
+    pub reader_set_cover_left: &'static str,
+    pub reader_exit_fullscreen: &'static str,
+    pub reader_enter_fullscreen: &'static str,
+    pub reader_back_to_shelf: &'static str,
+    pub reader_step_one_page: &'static str,
+    pub reader_view_mode_label: &'static str,
+    pub reader_view_mode_spread_toast: &'static str,
+    pub reader_view_mode_single_toast: &'static str,
+    pub reader_video_no_cover: &'static str,
+    pub reader_set_cover_failed_prefix: &'static str,
+    pub reader_page_load_error_prefix: &'static str,
+    pub reader_opening_book: &'static str,
+    pub reader_open_failed_prefix: &'static str,
+    pub reader_last_page: &'static str,
+    pub reader_first_page: &'static str,
+    pub reader_ugoira_looping: &'static str,
+    pub reader_ugoira_extracting: &'static str,
+    pub reader_video_loading: &'static str,
+}
+
+pub fn fmt_change_cache_dir_message(path: &str) -> String {
+    match current_locale() {
+        Locale::Ja => format!(
+            "キャッシュ保存先を次のフォルダに変更しますか？\n{}\n（既存のキャッシュは削除され、必要に応じて自動再生成されます）",
+            path
+        ),
+        Locale::En => format!(
+            "Change the cache folder to the following location?\n{}\n(Existing cache files will be deleted and regenerated as needed.)",
+            path
+        ),
+    }
+}
+
+pub fn fmt_project_license(name: &str) -> String {
+    match current_locale() {
+        Locale::Ja => format!("プロジェクトライセンス ({})", name),
+        Locale::En => format!("Project License ({})", name),
+    }
+}
+
+pub fn fmt_renamed_toast(file_name: &str) -> String {
+    match current_locale() {
+        Locale::Ja => format!("名前を変更しました: {}", file_name),
+        Locale::En => format!("Renamed to: {}", file_name),
+    }
+}
+
+pub fn fmt_delete_confirm_message(name: &str) -> String {
+    match current_locale() {
+        Locale::Ja => format!("「{}」を完全に削除しますか？（この操作は取り消せません）", name),
+        Locale::En => format!(
+            "Permanently delete \"{}\"? This action cannot be undone.",
+            name
+        ),
+    }
+}
+
+pub fn fmt_book_count(count: usize, formatted: &str) -> String {
+    match current_locale() {
+        Locale::Ja => format!("{} 冊", formatted),
+        Locale::En => format!("{} {}", formatted, plural_en(count, "book", "books")),
+    }
+}
+
+pub fn fmt_book_count_compact(count: usize, formatted: &str) -> String {
+    match current_locale() {
+        Locale::Ja => format!("{}冊", formatted),
+        Locale::En => format!("{} {}", formatted, plural_en(count, "book", "books")),
+    }
+}
+
+pub fn fmt_books_filtered(filtered: &str, all_count: usize, all: &str) -> String {
+    match current_locale() {
+        Locale::Ja => format!("{} / {} 冊", filtered, all),
+        Locale::En => format!("{} / {} {}", filtered, all, plural_en(all_count, "book", "books")),
+    }
+}
+
+pub fn fmt_books_filtered_dup(
+    filtered: &str,
+    all_count: usize,
+    all: &str,
+    groups: usize,
+    groups_fmt: &str,
+) -> String {
+    match current_locale() {
+        Locale::Ja => format!("{} / {} 冊 ({} 組)", filtered, all, groups_fmt),
+        Locale::En => format!(
+            "{} / {} {} ({} {})",
+            filtered,
+            all,
+            plural_en(all_count, "book", "books"),
+            groups_fmt,
+            plural_en(groups, "group", "groups")
+        ),
+    }
+}
+
+pub fn fmt_added_items(count: usize) -> String {
+    match current_locale() {
+        Locale::Ja => format!("{} 件を追加しました", count),
+        Locale::En => format!("Added {} {}", count, plural_en(count, "item", "items")),
+    }
+}
+
+pub fn fmt_drop_to_folder(count: usize) -> String {
+    match current_locale() {
+        Locale::Ja => format!(
+            "現在開いている本棚フォルダへ、ドロップされた {} 件の書籍ファイルを移動またはコピーしますか？",
+            count
+        ),
+        Locale::En => format!(
+            "Move or copy {} dropped book {} into the current shelf folder?",
+            count,
+            plural_en(count, "file", "files")
+        ),
+    }
+}
+
+pub fn fmt_drop_no_folder(count: usize) -> String {
+    match current_locale() {
+        Locale::Ja => format!(
+            "現在開いている本棚フォルダがありません。ドロップされた {} 件の最初のファイルを直接開きますか？",
+            count
+        ),
+        Locale::En => format!(
+            "No shelf folder is currently open. Open the first of {} dropped {} directly?",
+            count,
+            plural_en(count, "file", "files")
+        ),
+    }
+}
+
+pub fn fmt_drop_conflict_count(count: usize) -> String {
+    match current_locale() {
+        Locale::Ja => format!("追加先フォルダに同名のファイルが {} 件あります", count),
+        Locale::En => format!(
+            "{} {} with the same name already {} in the destination folder",
+            count,
+            plural_en(count, "file", "files"),
+            plural_en(count, "exists", "exist")
+        ),
+    }
+}
+
+pub fn fmt_dup_missing_of_total(missing: &str, total_count: usize, total: &str) -> String {
+    match current_locale() {
+        Locale::Ja => format!("{} 冊 / 全 {} 冊", missing, total),
+        Locale::En => format!(
+            "{} / {} {}",
+            missing,
+            total,
+            plural_en(total_count, "book", "books")
+        ),
+    }
+}
+
+pub fn fmt_dup_skipped(count: usize) -> String {
+    match current_locale() {
+        Locale::Ja => format!("生成スキップ・読込不可: {} 件", count),
+        Locale::En => format!("Skipped / unreadable: {}", count),
+    }
+}
+
+pub fn fmt_sort_label(label: &str) -> String {
+    match current_locale() {
+        Locale::Ja => format!("並び替え: {}", label),
+        Locale::En => format!("Sort: {}", label),
+    }
+}
+
+pub fn fmt_back_to_shelf_with_key(key: &str) -> String {
+    match current_locale() {
+        Locale::Ja => format!("本棚に戻る ({})", key),
+        Locale::En => format!("Back to shelf ({})", key),
+    }
+}
+
+pub fn fmt_cover_set_toast(page_num: usize) -> String {
+    match current_locale() {
+        Locale::Ja => format!("{} ページ目を表紙に設定しました", page_num),
+        Locale::En => format!("Set page {} as cover", page_num),
+    }
+}
+
+pub fn fmt_ugoira_loading(loaded: usize, total: usize) -> String {
+    match current_locale() {
+        Locale::Ja => format!("うごイラ読込中 ({}/{}F)...", loaded, total),
+        Locale::En => format!("Loading Ugoira ({}/{}F)...", loaded, total),
+    }
+}
+
+pub fn fmt_ugoira_playing(loaded: usize, total: usize) -> String {
+    match current_locale() {
+        Locale::Ja => format!("うごイラ再生中（読込 {}/{}F）", loaded, total),
+        Locale::En => format!("Playing Ugoira (loaded {}/{}F)", loaded, total),
+    }
+}
+
+pub fn fmt_loading_page(page_num: usize) -> String {
+    match current_locale() {
+        Locale::Ja => format!("ページ {} を読込中...", page_num),
+        Locale::En => format!("Loading page {}...", page_num),
+    }
+}
+
+/// [`CoreError`] を現在のロケール向けのユーザー表示文字列へ変換する
+#[allow(dead_code)]
+pub fn format_core_error(err: &CoreError) -> String {
+    match current_locale() {
+        Locale::Ja => err.to_string(),
+        Locale::En => match err {
+            CoreError::Io(e) => format!("I/O error: {e}"),
+            CoreError::Zip(e) => format!("Failed to process ZIP archive: {e}"),
+            CoreError::SevenZ(e) => format!("Failed to process 7z archive: {e}"),
+            CoreError::Pdf(e) => format!("Failed to process PDF document: {e}"),
+            CoreError::Image(e) => format!("Failed to decode image: {e}"),
+            CoreError::Json(e) => format!("Failed to serialize/deserialize settings: {e}"),
+            CoreError::TomlSer(e) => format!("Failed to serialize TOML settings: {e}"),
+            CoreError::TomlDe(e) => format!("Failed to deserialize TOML settings: {e}"),
+            CoreError::ZipBombDetected { entry_name, max_size } => {
+                format!("ZIP entry exceeds size limit ({max_size} bytes): {entry_name}")
+            }
+            CoreError::ImageDimensionTooLarge {
+                actual_width,
+                actual_height,
+                max_dimension,
+            } => format!(
+                "Image dimensions exceed limit ({max_dimension}px): {actual_width}x{actual_height}"
+            ),
+            CoreError::PathTraversalDetected(p) => {
+                format!("Path points outside parent directory: {}", p.display())
+            }
+            CoreError::NoValidImages(p) => {
+                format!("No valid image entries found in archive: {}", p.display())
+            }
+            CoreError::EncryptedPdf(p) => {
+                format!("Encrypted or protected PDF is not supported: {}", p.display())
+            }
+            CoreError::PasswordProtectedZip(p) => {
+                format!("Password-protected archive is not supported: {}", p.display())
+            }
+            CoreError::PasswordProtectedSevenZ(p) => {
+                format!("Password-protected archive is not supported: {}", p.display())
+            }
+            CoreError::UnsupportedFormat(p) => {
+                format!("Unsupported file format: {}", p.display())
+            }
+            CoreError::NotUgoira(p) => {
+                format!("Not an Ugoira archive: {}", p.display())
+            }
+            CoreError::Cancelled => "Operation cancelled".to_string(),
+            CoreError::ImagePixelsTooLarge { width, height } => {
+                format!("Image pixel count exceeds limit: {width}x{height}")
+            }
+            CoreError::VideoDecode(e) => format!("Failed to decode video: {e}"),
+            CoreError::ArchiveMemoryLimitExceeded(e) => {
+                format!("Archive extraction memory limit exceeded: {e}")
+            }
+        },
+    }
+}
+
+/// 英語の単数形 / 複数形を返すヘルパー
+#[inline]
+#[allow(dead_code)]
+pub fn plural_en<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
+    if count == 1 {
+        singular
+    } else {
+        plural
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strings_for_returns_expected_strings_without_mutating_global_locale() {
+        assert_eq!(strings_for(Locale::Ja).appearance_theme_dark, "ダーク");
+        assert_eq!(strings_for(Locale::En).appearance_theme_dark, "Dark");
+    }
+
+    #[test]
+    fn resolve_locale_respects_explicit_language() {
+        assert_eq!(resolve_locale(Language::Ja), Locale::Ja);
+        assert_eq!(resolve_locale(Language::En), Locale::En);
+    }
+
+    #[test]
+    fn plural_en_handles_singular_and_plural() {
+        assert_eq!(plural_en(0, "book", "books"), "books");
+        assert_eq!(plural_en(1, "book", "books"), "book");
+        assert_eq!(plural_en(2, "book", "books"), "books");
+    }
+}

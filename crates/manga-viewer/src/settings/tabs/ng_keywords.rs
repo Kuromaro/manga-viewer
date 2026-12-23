@@ -4,6 +4,7 @@ use gpui::*;
 use super::super::helpers::{is_regex_keyword, validate_ng_keyword_input};
 use super::super::ui_helpers::{section_header, settings_group_card};
 use super::super::SettingsModal;
+use crate::i18n;
 use crate::ui::components::{ui_button, ButtonVariant};
 use crate::ui::icon::{icon, IconName};
 use crate::ui::theme::ThemeTokens;
@@ -27,8 +28,8 @@ impl SettingsModal {
             .flex_col()
             .gap(px(14.))
             .child(section_header(
-                "除外キーワード (NGワード)",
-                "書籍タイトルや作者名解析の際にタグ抽出から除外したい単語を登録します。/pattern/flags 形式で正規表現も使用できます（例: /^C\\d+$/i）",
+                i18n::t().ng_title,
+                i18n::t().ng_desc,
                 theme,
             ))
             .child(
@@ -61,7 +62,11 @@ impl SettingsModal {
                             )
                             .child(ui_button(
                                 "btn-submit-ng",
-                                if is_editing { "更新" } else { "追加" },
+                                if is_editing {
+                                    i18n::t().update
+                                } else {
+                                    i18n::t().add
+                                },
                                 None,
                                 if is_editing {
                                     ButtonVariant::Primary
@@ -77,7 +82,7 @@ impl SettingsModal {
                             .when(is_editing, |el| {
                                 el.child(ui_button(
                                     "btn-cancel-ng-edit",
-                                    "キャンセル",
+                                    i18n::t().cancel,
                                     None,
                                     ButtonVariant::Ghost,
                                     false,
@@ -105,7 +110,7 @@ impl SettingsModal {
                                     div()
                                         .text_xs()
                                         .text_color(theme.text_muted)
-                                        .child("登録されている除外キーワードはありません"),
+                                        .child(i18n::t().ng_empty),
                                 )
                             })
                             .children(self.draft.ng_keywords.iter().enumerate().map(

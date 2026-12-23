@@ -17,6 +17,7 @@ use manga_core::{
 };
 use parking_lot::Mutex;
 
+use crate::i18n;
 use crate::image_util::{dynamic_image_to_render_image_fitted, pack_target_box};
 use crate::input_bindings::{
     format_key_display, resolve_mouse_button_action, resolve_reader_key_action,
@@ -244,7 +245,10 @@ impl ReaderView {
                             }
                             PageLoadOutcome::Failed(e) => {
                                 view.page_errors
-                                    .insert(page_idx, format!("ページ読込エラー: {}", e));
+                                    .insert(
+                                page_idx,
+                                format!("{}: {}", i18n::t().reader_page_load_error_prefix, e),
+                            );
                             }
                             PageLoadOutcome::Skipped => {
                                 let in_current = view
@@ -515,7 +519,7 @@ impl ReaderView {
         if !has_prev_content {
             self.release_active_resources(false);
             self.book_path = Some(path.clone());
-            self.status_message = Some("書籍を開いています...".to_string());
+            self.status_message = Some(i18n::t().reader_opening_book.to_string());
         }
         self.show_top_hud = false;
         self.show_bottom_hud = false;
@@ -644,7 +648,11 @@ impl ReaderView {
                     }
                     Err(e) => {
                         view.emit_event(
-                            ReaderEvent::OpenFailed(format!("書籍を開けませんでした: {}", e)),
+                            ReaderEvent::OpenFailed(format!(
+                                "{}: {}",
+                                i18n::t().reader_open_failed_prefix,
+                                i18n::format_core_error(&e)
+                            )),
                             cx,
                         );
                     }
@@ -927,7 +935,7 @@ impl ReaderView {
                 } else {
                     self.emit_event(
                         ReaderEvent::ShowToast {
-                            message: "最終ページです".to_string(),
+                            message: i18n::t().reader_last_page.to_string(),
                             is_error: false,
                         },
                         cx,
@@ -943,7 +951,7 @@ impl ReaderView {
                 } else {
                     self.emit_event(
                         ReaderEvent::ShowToast {
-                            message: "先頭ページです".to_string(),
+                            message: i18n::t().reader_first_page.to_string(),
                             is_error: false,
                         },
                         cx,
@@ -964,7 +972,7 @@ impl ReaderView {
                 ) else {
                     self.emit_event(
                         ReaderEvent::ShowToast {
-                            message: "最終ページです".to_string(),
+                            message: i18n::t().reader_last_page.to_string(),
                             is_error: false,
                         },
                         cx,
@@ -1010,8 +1018,8 @@ impl ReaderView {
                 self.recompute_spreads();
                 self.sync_media_or_prefetch();
                 let label = match self.view_mode {
-                    ViewMode::Spread => "表示モード: 見開き",
-                    ViewMode::Single => "表示モード: 単ページ",
+                    ViewMode::Spread => i18n::t().reader_view_mode_spread_toast,
+                    ViewMode::Single => i18n::t().reader_view_mode_single_toast,
                 };
                 self.emit_event(
                     ReaderEvent::ShowToast {
@@ -1241,19 +1249,11 @@ impl Render for ReaderView {
         let (current_page_text, hud_total_pages, scrubber_page, ugoira_status_text) =
             if let Some(st) = &self.ugoira_state {
                 let status_text = if st.is_complete {
-                    "うごイラ自動ループ再生中".to_string()
+                    i18n::t().reader_ugoira_looping.to_string()
                 } else if st.is_buffering {
-                    format!(
-                        "うごイラ読込中 ({}/{}F)...",
-                        st.decoded_count(),
-                        st.total_frames()
-                    )
+                    i18n::fmt_ugoira_loading(st.decoded_count(), st.total_frames())
                 } else {
-                    format!(
-                        "うごイラ再生中（読込 {}/{}F）",
-                        st.decoded_count(),
-                        st.total_frames()
-                    )
+                    i18n::fmt_ugoira_playing(st.decoded_count(), st.total_frames())
                 };
                 (
                     format!("{}", st.current_idx + 1),
@@ -1335,7 +1335,7 @@ impl Render for ReaderView {
                         ugoira
                             .error
                             .clone()
-                            .unwrap_or_else(|| "うごイラフレームを展開中...".to_string()),
+                            .unwrap_or_else(|| i18n::t().reader_ugoira_extracting.to_string()),
                     )
                     .into_any_element()
             }

@@ -9,9 +9,12 @@ use manga_core::{
     MangaBookItem,
 };
 
+use crate::i18n;
 use crate::ui::components::{format_thousands, ui_button, ButtonVariant};
 use crate::ui::icon::{icon, IconName};
-use crate::ui::modal::{focus_ring_wrap, modal_shell, ModalShellProps};
+use crate::ui::modal::{
+    focus_ring_wrap, modal_shell, modal_shell_with_card_mouse_down, ModalShellProps,
+};
 use crate::ui::scrollbar::{
     render_vertical_scrollbar, ScrollbarMetrics, ScrollbarProps, COMPACT_TRACK_PAD_Y_PX,
 };
@@ -453,7 +456,7 @@ impl RenameModalState {
                 let candidate_full =
                     format!("{}{}", current_base.trim(), self.extension).to_lowercase();
                 if self.existing_lower_names.contains(&candidate_full) {
-                    Some("同名のファイルが既に存在します".to_string())
+                    Some(i18n::t().shelf_duplicate_name_error.to_string())
                 } else {
                     None
                 }
@@ -740,6 +743,7 @@ pub enum RenameAction {
     Confirm,
     Cancel,
     CleanFormat,
+    DismissSuggestions,
     HoverSuggestion(usize),
     ApplyBracketSuggestion(ActiveBracketContext, String),
 }
@@ -832,6 +836,7 @@ pub fn render_rename_modal(
     let cb_cancel = on_action.clone();
     let cb_close = on_action.clone();
     let cb_confirm = on_action.clone();
+    let cb_dismiss_sug = on_action.clone();
 
     let body = div()
         .flex()
@@ -848,7 +853,16 @@ pub fn render_rename_modal(
                         .relative()
                         .flex_1()
                         .min_w_0()
-                        .child(state.input.clone())
+                        .child(
+                            div()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(state.input.clone()),
+                        )
                         .when_some(active_sug, |el, (ctx, list)| {
                             let clamped_sel = selected_idx.min(list.len().saturating_sub(1));
                             el.child(
@@ -866,6 +880,9 @@ pub fn render_rename_modal(
                                         .shadow_lg()
                                         .occlude()
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
                                             cx.stop_propagation();
                                         })
                                         .on_scroll(|_, _, cx| {
@@ -970,11 +987,11 @@ pub fn render_rename_modal(
                                                                 div()
                                                                     .text_xs()
                                                                     .text_color(theme.text_muted)
-                                                                    .child(format!(
-                                                                        "{}冊",
-                                                                        format_thousands(
+                                                                    .child(i18n::fmt_book_count_compact(
+                                                                        item.count,
+                                                                        &format_thousands(
                                                                             item.count
-                                                                        )
+                                                                        ),
                                                                     )),
                                                             )
                                                     },
@@ -1036,7 +1053,7 @@ pub fn render_rename_modal(
                     theme,
                     ui_button(
                         "rename-clean-btn",
-                        "表記を整形",
+                        i18n::t().shelf_rename_format_btn,
                         Some(IconName::Check),
                         ButtonVariant::Secondary,
                         !can_clean,
@@ -1048,7 +1065,7 @@ pub fn render_rename_modal(
                     div()
                         .text_xs()
                         .text_color(theme.text_muted)
-                        .child("[ や ( の入力で本棚内の既存候補を補完"),
+                        .child(i18n::t().shelf_rename_hint),
                 ),
         )
         .into_any_element();
@@ -1062,7 +1079,7 @@ pub fn render_rename_modal(
             theme,
             ui_button(
                 "rename-cancel-btn",
-                "キャンセル",
+                i18n::t().cancel,
                 None,
                 ButtonVariant::Secondary,
                 false,
@@ -1075,7 +1092,7 @@ pub fn render_rename_modal(
             theme,
             ui_button(
                 "rename-ok-btn",
-                "変更する",
+                i18n::t().shelf_rename_confirm,
                 None,
                 ButtonVariant::Primary,
                 !can_submit,
@@ -1085,11 +1102,11 @@ pub fn render_rename_modal(
         ))
         .into_any_element();
 
-    modal_shell(
+    modal_shell_with_card_mouse_down(
         ModalShellProps {
             id: "rename-modal".into(),
             width: px(520.),
-            title: "ファイル名の変更".into(),
+            title: i18n::t().shelf_rename_title.into(),
             title_icon: IconName::Edit,
             spin_icon: false,
             icon_color: Hsla::from(theme.accent),
@@ -1097,6 +1114,7 @@ pub fn render_rename_modal(
             theme,
         },
         move |w, cx| cb_close(RenameAction::Cancel, w, cx),
+        move |w, cx| cb_dismiss_sug(RenameAction::DismissSuggestions, w, cx),
         body,
         Some(footer),
     )
@@ -1137,15 +1155,9 @@ pub fn render_drop_import_modal(
                 .text_sm()
                 .text_color(theme.text_secondary)
                 .child(if has_folder {
-                    format!(
-                        "現在開いている本棚フォルダへ、ドロップされた {} 件の書籍ファイルを移動またはコピーしますか？",
-                        count
-                    )
+                    i18n::fmt_drop_to_folder(count)
                 } else {
-                    format!(
-                        "現在開いている本棚フォルダがありません。ドロップされた {} 件の最初のファイルを直接開きますか？",
-                        count
-                    )
+                    i18n::fmt_drop_no_folder(count)
                 }),
         )
         .child(
@@ -1171,7 +1183,7 @@ pub fn render_drop_import_modal(
                                 div()
                                     .text_xs()
                                     .text_color(theme.text_secondary)
-                                    .child("追加先:"),
+                                    .child(i18n::t().shelf_drop_dest_label),
                             )
                             .child(
                                 div()
@@ -1238,7 +1250,7 @@ pub fn render_drop_import_modal(
                                             .border_color(theme.danger)
                                             .text_xs()
                                             .text_color(theme.danger)
-                                            .child("同名ファイル存在"),
+                                            .child(i18n::t().shelf_drop_conflict_badge),
                                     )
                                 })
                         })),
@@ -1271,10 +1283,7 @@ pub fn render_drop_import_modal(
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
-                                    .child(format!(
-                                        "追加先フォルダに同名のファイルが {} 件あります",
-                                        state.conflicts.len()
-                                    )),
+                                    .child(i18n::fmt_drop_conflict_count(state.conflicts.len())),
                             ),
                     )
                     .child(
@@ -1287,7 +1296,7 @@ pub fn render_drop_import_modal(
                                 theme,
                                 radio_choice(
                                     "drop-opt-overwrite",
-                                    "既存ファイルを上書きする",
+                                    i18n::t().shelf_drop_overwrite,
                                     state.overwrite,
                                     theme,
                                     move |w, cx| {
@@ -1300,7 +1309,7 @@ pub fn render_drop_import_modal(
                                 theme,
                                 radio_choice(
                                     "drop-opt-skip",
-                                    "同名ファイルをスキップする",
+                                    i18n::t().shelf_drop_skip,
                                     !state.overwrite,
                                     theme,
                                     move |w, cx| {
@@ -1323,7 +1332,7 @@ pub fn render_drop_import_modal(
                 theme,
                 ui_button(
                     "drop-move-btn",
-                    "移動する",
+                    i18n::t().shelf_drop_move,
                     None,
                     ButtonVariant::Primary,
                     all_skipped,
@@ -1336,7 +1345,7 @@ pub fn render_drop_import_modal(
                 theme,
                 ui_button(
                     "drop-copy-btn",
-                    "コピーする",
+                    i18n::t().shelf_drop_copy,
                     None,
                     ButtonVariant::Secondary,
                     all_skipped,
@@ -1351,7 +1360,7 @@ pub fn render_drop_import_modal(
                 theme,
                 ui_button(
                     "drop-open-btn",
-                    "そのまま開く",
+                    i18n::t().shelf_drop_open_directly,
                     Some(IconName::BookOpen),
                     ButtonVariant::Primary,
                     false,
@@ -1365,7 +1374,7 @@ pub fn render_drop_import_modal(
             theme,
             ui_button(
                 "drop-cancel-btn",
-                "キャンセル",
+                i18n::t().cancel,
                 None,
                 ButtonVariant::Secondary,
                 false,
@@ -1379,7 +1388,7 @@ pub fn render_drop_import_modal(
         ModalShellProps {
             id: "drop-import-modal".into(),
             width: px(540.),
-            title: "本棚フォルダへの追加".into(),
+            title: i18n::t().shelf_drop_title.into(),
             title_icon: IconName::Folder,
             spin_icon: false,
             icon_color: Hsla::from(theme.accent),
@@ -1424,7 +1433,7 @@ pub fn render_duplicate_pregen_modal(
                     .text_sm()
                     .line_height(px(20.))
                     .text_color(theme.text_secondary)
-                    .child("表紙の類似判定を含めた高精度な重複チェックを行うには、未生成書籍のサムネイルを事前作成します。"),
+                    .child(i18n::t().shelf_dup_prep_desc),
             )
             .child(
                 div()
@@ -1445,17 +1454,17 @@ pub fn render_duplicate_pregen_modal(
                                 div()
                                     .text_xs()
                                     .text_color(theme.text_secondary)
-                                    .child("未生成の書籍"),
+                                    .child(i18n::t().shelf_dup_prep_missing_label),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme.text)
-                                    .child(format!(
-                                        "{} 冊 / 全 {} 冊",
-                                        format_thousands(pending),
-                                        format_thousands(state.total_books)
+                                    .child(i18n::fmt_dup_missing_of_total(
+                                        &format_thousands(pending),
+                                        state.total_books,
+                                        &format_thousands(state.total_books),
                                     )),
                             ),
                     )
@@ -1469,7 +1478,7 @@ pub fn render_duplicate_pregen_modal(
                                 div()
                                     .text_xs()
                                     .text_color(theme.text_muted)
-                                    .child("生成したサムネイルはキャッシュされるため、次回以降はすぐに重複モードを開けます。"),
+                                    .child(i18n::t().shelf_dup_prep_cache_note),
                             ),
                     ),
             )
@@ -1489,9 +1498,9 @@ pub fn render_duplicate_pregen_modal(
                     .text_sm()
                     .text_color(theme.text_secondary)
                     .child(if state.is_cancelling {
-                        "処理を中断しています...（生成済みのキャッシュは保持されます）"
+                        i18n::t().shelf_dup_prep_cancelling
                     } else {
-                        "フォルダ全体のサムネイルを生成しています。完了すると自動的に重複モードへ切り替わります。"
+                        i18n::t().shelf_dup_prep_running
                     }),
             )
             .child(
@@ -1514,10 +1523,10 @@ pub fn render_duplicate_pregen_modal(
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
-                                    .child(format!(
-                                        "{} / {} 冊",
-                                        format_thousands(clamped),
-                                        format_thousands(pending)
+                                    .child(i18n::fmt_dup_missing_of_total(
+                                        &format_thousands(clamped),
+                                        pending,
+                                        &format_thousands(pending),
                                     )),
                             )
                             .child(
@@ -1550,10 +1559,7 @@ pub fn render_duplicate_pregen_modal(
                             div()
                                 .text_xs()
                                 .text_color(theme.warning_amber)
-                                .child(format!(
-                                    "生成スキップ・読込不可: {} 件",
-                                    format_thousands(state.failed_count)
-                                )),
+                                .child(i18n::fmt_dup_skipped(state.failed_count)),
                         )
                     }),
             )
@@ -1570,7 +1576,7 @@ pub fn render_duplicate_pregen_modal(
                 theme,
                 ui_button(
                     "pregen-cancel",
-                    "キャンセル",
+                    i18n::t().cancel,
                     None,
                     ButtonVariant::Secondary,
                     false,
@@ -1583,7 +1589,7 @@ pub fn render_duplicate_pregen_modal(
                 theme,
                 ui_button(
                     "pregen-start",
-                    "生成して重複チェック",
+                    i18n::t().shelf_dup_prep_start,
                     None,
                     ButtonVariant::Primary,
                     false,
@@ -1603,9 +1609,9 @@ pub fn render_duplicate_pregen_modal(
                 ui_button(
                     "pregen-abort",
                     if state.is_cancelling {
-                        "中断中..."
+                        i18n::t().shelf_dup_prep_aborting
                     } else {
-                        "中断"
+                        i18n::t().shelf_dup_prep_abort
                     },
                     None,
                     ButtonVariant::Secondary,
@@ -1622,9 +1628,9 @@ pub fn render_duplicate_pregen_modal(
             id: "duplicate-pregen-modal".into(),
             width: px(480.),
             title: if state.is_generating {
-                "サムネイルを生成中"
+                i18n::t().shelf_dup_prep_title_running
             } else {
-                "重複チェック前のサムネイル生成"
+                i18n::t().shelf_dup_prep_title_idle
             }
             .into(),
             title_icon: if state.is_generating {
@@ -1736,7 +1742,7 @@ pub fn render_context_menu(
                     CtxMenuRowProps {
                         id: "ctx-open".into(),
                         ic: IconName::BookOpen,
-                        label: "開く",
+                        label: i18n::t().shelf_ctx_open,
                         shortcut: None,
                         is_danger: false,
                         disabled: false,
@@ -1781,7 +1787,7 @@ pub fn render_context_menu(
                                 .items_center()
                                 .gap(px(8.))
                                 .child(icon(IconName::Search, px(14.), theme.text_secondary))
-                                .child(div().text_xs().text_color(theme.text).child("絞り込み")),
+                                .child(div().text_xs().text_color(theme.text).child(i18n::t().shelf_ctx_filter)),
                         )
                         .child(icon(IconName::ChevronRight, px(12.), theme.text_muted)),
                 )
@@ -1789,7 +1795,7 @@ pub fn render_context_menu(
                     CtxMenuRowProps {
                         id: "ctx-rename".into(),
                         ic: IconName::Edit,
-                        label: "名前変更",
+                        label: i18n::t().shelf_ctx_rename,
                         shortcut: Some("F2"),
                         is_danger: false,
                         disabled: false,
@@ -1811,7 +1817,7 @@ pub fn render_context_menu(
                     CtxMenuRowProps {
                         id: "ctx-reveal".into(),
                         ic: IconName::FolderOpen,
-                        label: "エクスプローラーで表示",
+                        label: i18n::t().shelf_ctx_reveal,
                         shortcut: Some("Ctrl+E"),
                         is_danger: false,
                         disabled: false,
@@ -1834,7 +1840,7 @@ pub fn render_context_menu(
                     CtxMenuRowProps {
                         id: "ctx-delete".into(),
                         ic: IconName::Trash,
-                        label: "削除",
+                        label: i18n::t().key_shelf_delete_book,
                         shortcut: Some("Del"),
                         is_danger: true,
                         disabled: false,
@@ -2065,7 +2071,7 @@ fn format_keyword_label(kw: &str) -> String {
 pub fn validate_and_build_new_filename(base_name: &str, ext: &str) -> Result<String, String> {
     let trimmed = base_name.trim();
     if trimmed.is_empty() {
-        return Err("ファイル名を入力してください。".to_string());
+        return Err(i18n::t().shelf_rename_empty_error.to_string());
     }
     let full = format!("{}{}", trimmed, ext);
     validate_file_name(&full)?;

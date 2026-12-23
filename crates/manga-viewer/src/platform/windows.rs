@@ -410,6 +410,15 @@ pub fn logical_to_physical_window_state(
     }
 }
 
+/// Windows の表示言語（UI language）が日本語かどうかを判定する
+pub fn detect_system_language_is_japanese() -> bool {
+    use windows::Win32::Globalization::GetUserDefaultUILanguage;
+    const LANG_JAPANESE: u16 = 0x11;
+    // SAFETY: GetUserDefaultUILanguage は引数なしで現在のユーザーの表示言語 ID を返す。
+    let lang_id = unsafe { GetUserDefaultUILanguage() };
+    (lang_id & 0x03ff) == LANG_JAPANESE
+}
+
 /// レジストリ `AppsUseLightTheme` から Windows のダークモード設定を判定する
 pub fn detect_system_dark_mode() -> bool {
     let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");

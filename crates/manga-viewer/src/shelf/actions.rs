@@ -19,6 +19,7 @@ use crate::shelf::dialogs::{
 use crate::shelf::thumbnail_worker::{
     spawn_cached_thumbnails_loader, spawn_duplicate_pregen_worker, PreGenProgressEvent,
 };
+use crate::i18n;
 use crate::ui::components::format_thousands;
 use crate::ui::modal::ConfirmModalState;
 use crate::ui::text_context_menu::TextInputContextMenuState;
@@ -269,7 +270,7 @@ impl ShelfView {
 
         let theme = self.theme;
         let input = cx.new(|cx| {
-            let mut ti = TextInput::new(cx, "ファイル名（拡張子なし）");
+            let mut ti = TextInput::new(cx, i18n::t().shelf_rename_placeholder);
             ti.set_theme(theme);
             ti.reset_text(base, cx);
             ti.select_all(cx);
@@ -297,6 +298,14 @@ impl ShelfView {
                             rm.focused = RenameFocus::Input;
                         }
                         cx.notify();
+                    }
+                    TextInputEvent::FocusChanged(false) => {
+                        if let Some(rm) = &mut view.rename_modal {
+                            if !rm.suggestions_dismissed {
+                                rm.suggestions_dismissed = true;
+                                cx.notify();
+                            }
+                        }
                     }
                     TextInputEvent::Submitted => {
                         let chosen_opt = view
@@ -487,6 +496,14 @@ impl ShelfView {
                 self.focus(window, cx);
                 cx.notify();
             }
+            RenameAction::DismissSuggestions => {
+                if let Some(rm) = &mut self.rename_modal {
+                    if !rm.suggestions_dismissed {
+                        rm.suggestions_dismissed = true;
+                        cx.notify();
+                    }
+                }
+            }
             RenameAction::HoverSuggestion(idx) => {
                 if let Some(rm) = &mut self.rename_modal {
                     if rm.selected_suggestion_idx != idx {
@@ -555,7 +572,7 @@ impl ShelfView {
                     .existing_lower_names
                     .contains(&new_file_name.to_lowercase())
                 {
-                    rm.error_message = Some("同名のファイルが既に存在します".to_string());
+                    rm.error_message = Some(i18n::t().shelf_duplicate_name_error.to_string());
                     cx.notify();
                     return;
                 }
@@ -606,7 +623,7 @@ impl ShelfView {
                         }
                         self.focus(window, cx);
                         self.notify_toast(
-                            format!("名前を変更しました: {}", new_file_name),
+                            i18n::fmt_renamed_toast(&new_file_name),
                             false,
                             window,
                             cx,
@@ -631,11 +648,12 @@ impl ShelfView {
         let name = book.file_name.clone();
 
         self.context_menu = None;
+        let s = i18n::t();
         self.confirm_modal = Some(ConfirmModalState {
-            title: "ファイルの削除確認".into(),
-            message: format!("「{}」を完全に削除しますか？（この操作は取り消せません）", name).into(),
-            confirm_label: "削除する".into(),
-            cancel_label: "キャンセル".into(),
+            title: s.shelf_delete_title.into(),
+            message: i18n::fmt_delete_confirm_message(&name).into(),
+            confirm_label: s.shelf_delete_confirm.into(),
+            cancel_label: s.cancel.into(),
             is_danger: true,
             focused_button: ConfirmModalState::default_focus(true),
             on_confirm: Arc::new(move |window, cx| {
@@ -657,13 +675,21 @@ impl ShelfView {
                             view.all_books.retain(|b| b.path != target_path);
                             view.refresh_duplicates_if_active();
                             view.rebuild_filtered_indices(cx);
-                            view.status_text = format!("{} 冊", format_thousands(view.all_books.len()));
-                            view.notify_toast("削除しました", false, window, cx);
+                            view.status_text = i18n::fmt_book_count(
+                                view.all_books.len(),
+                                &format_thousands(view.all_books.len()),
+                            );
+                            view.notify_toast(i18n::t().shelf_deleted_toast, false, window, cx);
                             view.focus(window, cx);
                             cx.notify();
                         }
                         Err(e) => {
-                            view.notify_toast(format!("削除失敗: {}", e), true, window, cx);
+                            view.notify_toast(
+                                format!("{}: {}", i18n::t().shelf_delete_failed_prefix, e),
+                                true,
+                                window,
+                                cx,
+                            );
                             view.focus(window, cx);
                             cx.notify();
                         }
@@ -700,7 +726,7 @@ impl ShelfView {
             .collect();
         if supported.is_empty() {
             self.notify_toast(
-                "対応しているフォルダまたは書籍ファイルがありません",
+                i18n::t().shelf_no_supported_drop,
                 true,
                 window,
                 cx,
@@ -817,9 +843,9 @@ impl ShelfView {
                 self.mark_internal_fs_action();
                 self.notify_toast(
                     if move_files {
-                        "ファイルを移動しています..."
+                        i18n::t().shelf_moving_files
                     } else {
-                        "ファイルをコピーしています..."
+                        i18n::t().shelf_copying_files
                     },
                     false,
                     window,
@@ -849,7 +875,7 @@ impl ShelfView {
                                 let count = added.len();
                                 let first_added = added.into_iter().next();
                                 view.notify_toast(
-                                    format!("{} 件を追加しました", count),
+                                    i18n::fmt_added_items(count),
                                     false,
                                     window,
                                     cx,
@@ -865,7 +891,7 @@ impl ShelfView {
                             }
                             Err(e) => {
                                 view.notify_toast(
-                                    format!("追加に失敗: {}", e),
+                                    format!("{}: {}", i18n::t().shelf_add_failed_prefix, e),
                                     true,
                                     window,
                                     cx,

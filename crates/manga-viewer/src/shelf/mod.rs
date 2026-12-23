@@ -23,6 +23,8 @@ use manga_core::{
 };
 use parking_lot::Mutex;
 
+use crate::i18n;
+
 use crate::image_util::decode_bytes_to_render_image;
 use crate::input_bindings::{resolve_shelf_key_action, ShelfAction};
 use crate::shelf::card::{render_book_card, BookCardProps};
@@ -227,7 +229,7 @@ impl ShelfView {
         .detach();
 
         let search_input = cx.new(|cx| {
-            let mut input = TextInput::new(cx, "検索 (スペースAND / -除外)")
+            let mut input = TextInput::new(cx, i18n::t().shelf_search_placeholder)
                 .borderless(true)
                 .transparent_bg(true)
                 .with_height(32.0)
@@ -276,7 +278,7 @@ impl ShelfView {
             failed_thumbs: HashSet::new(),
             visible_pos_range: 0..0,
             is_scanning: false,
-            status_text: "フォルダを開くかドラッグ＆ドロップしてください".to_string(),
+            status_text: i18n::t().shelf_status_initial.to_string(),
             folder_gen,
             batch_gen,
             visible_uncached_gen,
@@ -357,13 +359,23 @@ impl ShelfView {
         self.theme = theme;
         self.search_input.update(cx, |i, cx| {
             i.set_theme(theme);
+            i.set_placeholder(i18n::t().shelf_search_placeholder);
             cx.notify();
         });
         if let Some(rm) = &self.rename_modal {
             rm.input.update(cx, |i, cx| {
                 i.set_theme(theme);
+                i.set_placeholder(i18n::t().shelf_rename_placeholder);
                 cx.notify();
             });
+        }
+        if self.folder.is_none() {
+            self.status_text = i18n::t().shelf_status_initial.to_string();
+        } else if !self.is_scanning {
+            self.status_text = i18n::fmt_book_count(
+                self.all_books.len(),
+                &format_thousands(self.all_books.len()),
+            );
         }
         cx.notify();
     }
@@ -675,7 +687,11 @@ impl ShelfView {
         cx: &mut Context<Self>,
     ) {
         if !folder.is_dir() {
-            self.status_text = format!("フォルダが存在しません: {}", folder.display());
+            self.status_text = format!(
+                "{}: {}",
+                i18n::t().shelf_status_folder_missing_prefix,
+                folder.display()
+            );
             cx.notify();
             return;
         }
@@ -722,7 +738,11 @@ impl ShelfView {
         self.context_menu = None;
         self.text_context_menu = None;
         self.is_scanning = true;
-        self.status_text = format!("スキャン中: {}", folder.display());
+        self.status_text = format!(
+            "{}: {}",
+            i18n::t().shelf_status_scanning_prefix,
+            folder.display()
+        );
 
         let (cache_dir, sort_order, ng_words) = {
             let mut mgr = self.config_manager.lock();
@@ -767,7 +787,10 @@ impl ShelfView {
                 view.is_scanning = false;
                 match scan_res {
                     Ok(books) => {
-                        view.status_text = format!("{} 冊", format_thousands(books.len()));
+                        view.status_text = i18n::fmt_book_count(
+                            books.len(),
+                            &format_thousands(books.len()),
+                        );
                         view.all_books = books;
                         view.rebuild_filtered_indices(cx);
                         let restore_path = view.pending_restore_book_path.take();
@@ -803,7 +826,11 @@ impl ShelfView {
                         );
                     }
                     Err(e) => {
-                        view.status_text = format!("スキャンエラー: {}", e);
+                        view.status_text = format!(
+                            "{}: {}",
+                            i18n::t().shelf_status_scan_error_prefix,
+                            e
+                        );
                     }
                 }
                 cx.notify();
@@ -932,8 +959,8 @@ impl ShelfView {
         };
         self.save_config_async(cx);
         let label = match next {
-            ViewMode::Spread => "このフォルダの既定表示を「見開き」に変更しました",
-            ViewMode::Single => "このフォルダの既定表示を「単頁」に変更しました",
+            ViewMode::Spread => i18n::t().shelf_folder_view_spread_toast,
+            ViewMode::Single => i18n::t().shelf_folder_view_single_toast,
         };
         self.notify_toast(label, false, window, cx);
         cx.notify();
@@ -946,7 +973,7 @@ impl ShelfView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("本棚フォルダを選択".into()),
+            prompt: Some(i18n::t().shelf_pick_folder_prompt.into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -1433,15 +1460,15 @@ impl Render for ShelfView {
                                 Hsla::from(theme.text_muted).opacity(0.6),
                             ))
                             .child(if self.is_scanning {
-                                "フォルダをスキャンしています...".to_string()
+                                i18n::t().shelf_empty_scanning.to_string()
                             } else if self.folder.is_none() {
-                                "左上の「フォルダを開く」ボタン、またはフォルダ／書庫ファイルをドロップしてください".to_string()
+                                i18n::t().shelf_empty_no_folder.to_string()
                             } else if self.duplicate_mode {
-                                "重複・類似する書籍は見つかりませんでした".to_string()
+                                i18n::t().shelf_empty_no_duplicates.to_string()
                             } else if all_count == 0 {
-                                "対応している書籍・動画ファイルがありません".to_string()
+                                i18n::t().shelf_empty_no_books.to_string()
                             } else {
-                                "検索条件に一致する書籍がありません".to_string()
+                                i18n::t().shelf_empty_no_matches.to_string()
                             })
                             .into_any_element()
                     } else {

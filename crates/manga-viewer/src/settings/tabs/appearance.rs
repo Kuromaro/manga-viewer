@@ -1,9 +1,10 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use manga_core::{ThemeMode, ViewMode, WindowMaterial};
+use manga_core::{Language, ThemeMode, ViewMode, WindowMaterial};
 
 use super::super::ui_helpers::{group_divider, section_header, settings_group_card};
 use super::super::SettingsModal;
+use crate::i18n;
 use crate::platform::windows::is_mica_supported;
 use crate::ui::components::toggle_switch;
 use crate::ui::icon::{icon, IconName};
@@ -15,33 +16,39 @@ impl SettingsModal {
         let ent_spread = ent.clone();
         let ent_auto = ent.clone();
 
+        let s = i18n::t();
         let theme_cards = [
-            (ThemeMode::System, IconName::Monitor, "システム連動"),
-            (ThemeMode::Dark, IconName::Moon, "ダーク"),
-            (ThemeMode::Light, IconName::Sun, "ライト"),
+            (ThemeMode::System, IconName::Monitor, s.appearance_theme_system),
+            (ThemeMode::Dark, IconName::Moon, s.appearance_theme_dark),
+            (ThemeMode::Light, IconName::Sun, s.appearance_theme_light),
+        ];
+        let language_cards = [
+            (Language::System, s.appearance_language_system),
+            (Language::Ja, s.appearance_language_ja),
+            (Language::En, s.appearance_language_en),
         ];
         let material_cards = [
             (
                 WindowMaterial::Mica,
                 "Mica",
-                "壁紙を淡く滲ませる標準背景",
+                s.appearance_material_mica_desc,
             ),
             (
                 WindowMaterial::MicaAlt,
                 "Mica Alt",
-                "コントラスト強めの洗練された背景",
+                s.appearance_material_mica_alt_desc,
             ),
             (
                 WindowMaterial::Solid,
-                "ソリッド",
-                "従来の不透明背景",
+                s.appearance_material_solid_label,
+                s.appearance_material_solid_desc,
             ),
         ];
         let mica_supported = is_mica_supported();
         let material_desc = if mica_supported {
-            "本棚画面のウィンドウ背景マテリアルを選択します（リーダー画面は純黒固定）"
+            s.appearance_material_desc
         } else {
-            "※お使いの Windows バージョンは非対応のため、ソリッド表示になります"
+            s.appearance_material_unsupported
         };
 
         div()
@@ -50,6 +57,91 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap(px(24.))
+            // 言語 / Language
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(section_header(
+                        s.appearance_language_title,
+                        s.appearance_language_desc,
+                        theme,
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .gap(px(12.))
+                            .children(language_cards.into_iter().enumerate().map(
+                                |(i, (lang, title))| {
+                                    let selected = self.draft.language == lang;
+                                    let e = ent.clone();
+                                    div()
+                                        .id(("language-card", i))
+                                        .relative()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .p(px(12.))
+                                        .rounded(px(10.))
+                                        .bg(theme.surface)
+                                        .border_2()
+                                        .border_color(if selected {
+                                            theme.accent
+                                        } else {
+                                            theme.border
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|st| {
+                                            st.bg(theme.surface_hover).border_color(if selected {
+                                                theme.accent_hover
+                                            } else {
+                                                theme.border_hover
+                                            })
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(move |_, _, cx| {
+                                            e.update(cx, |this, cx| {
+                                                this.apply_preview_language(lang, cx);
+                                            });
+                                        })
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text)
+                                                .child(title),
+                                        )
+                                        .when(selected, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(8.))
+                                                    .right(px(8.))
+                                                    .w(px(18.))
+                                                    .h(px(18.))
+                                                    .rounded_full()
+                                                    .bg(theme.accent)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(icon(
+                                                        IconName::Check,
+                                                        px(11.),
+                                                        theme.accent_text,
+                                                    )),
+                                            )
+                                        })
+                                },
+                            )),
+                    ),
+            )
             // カラーテーマ
             .child(
                 div()
@@ -59,8 +151,8 @@ impl SettingsModal {
                     .flex_col()
                     .gap(px(12.))
                     .child(section_header(
-                        "カラーテーマ",
-                        "アプリケーションの外観スタイルを選択します",
+                        s.appearance_theme_title,
+                        s.appearance_theme_desc,
                         theme,
                     ))
                     .child(
@@ -194,7 +286,7 @@ impl SettingsModal {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .child(section_header("ウィンドウ背景", material_desc, theme))
+                    .child(section_header(s.appearance_material_title, material_desc, theme))
                     .child(
                         div()
                             .w_full()
@@ -284,8 +376,8 @@ impl SettingsModal {
                     .flex_col()
                     .gap(px(12.))
                     .child(section_header(
-                        "ビューアー表示",
-                        "漫画表示時のレイアウト動作を設定します",
+                        s.appearance_reading_title,
+                        s.appearance_reading_desc,
                         theme,
                     ))
                     .child(
@@ -310,7 +402,7 @@ impl SettingsModal {
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.text)
-                                                    .child("見開き表示で開く"),
+                                                    .child(s.appearance_spread_mode_title),
                                             )
                                             .child(
                                                 div()
@@ -318,7 +410,7 @@ impl SettingsModal {
                                                     .min_w_0()
                                                     .text_xs()
                                                     .text_color(theme.text_secondary)
-                                                    .child("書籍を開いた際の基本レイアウトを2ページ見開きにします（1ページ目は表紙単独、横長画像は常に全幅表示）。本ごと・フォルダごとの個別設定がある場合はそちらが優先されます。"),
+                                                    .child(s.appearance_spread_mode_desc),
                                             ),
                                     )
                                     .child(toggle_switch(
@@ -360,7 +452,7 @@ impl SettingsModal {
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.text)
-                                                    .child("見開きの開始位置を自動調整"),
+                                                    .child(s.appearance_auto_left_title),
                                             )
                                             .child(
                                                 div()
@@ -368,7 +460,7 @@ impl SettingsModal {
                                                     .min_w_0()
                                                     .text_xs()
                                                     .text_color(theme.text_secondary)
-                                                    .child("表紙の次のページを自動判別し、本文なら左側単独（右側白紙）から開始して見開きズレを防ぎます。"),
+                                                    .child(s.appearance_auto_left_desc),
                                             ),
                                     )
                                     .child(toggle_switch(

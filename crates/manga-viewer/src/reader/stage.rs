@@ -5,6 +5,7 @@ use manga_core::ImageDimension;
 
 use super::hud::{fit_size_in_half_stage, fit_size_in_stage};
 use super::ReaderView;
+use crate::i18n;
 
 impl ReaderView {
     pub(super) fn resolve_page_dimension(
@@ -172,11 +173,11 @@ impl ReaderView {
             .child(if is_video {
                 self.video_error
                     .clone()
-                    .unwrap_or_else(|| "動画を読み込み中...".to_string())
+                    .unwrap_or_else(|| i18n::t().reader_video_loading.to_string())
             } else if let Some(err) = page_err {
                 err
             } else {
-                format!("ページ {} を読込中...", page_idx + 1)
+                i18n::fmt_loading_page(page_idx + 1)
             })
             .into_any_element()
     }

@@ -160,6 +160,7 @@ pub fn kbd_hint(label: impl Into<SharedString>, theme: ThemeTokens) -> AnyElemen
 /// ホバー時に表示するシンプルなテキストツールチップビュー
 struct SimpleTooltip {
     text: SharedString,
+    max_width: Option<Pixels>,
     theme: ThemeTokens,
 }
 
@@ -175,6 +176,9 @@ impl Render for SimpleTooltip {
             .shadow_md()
             .text_xs()
             .text_color(self.theme.text)
+            .when_some(self.max_width, |el, max_w| {
+                el.max_w(max_w).whitespace_normal().line_height(px(17.))
+            })
             .child(self.text.clone())
     }
 }
@@ -186,7 +190,28 @@ pub fn tooltip_view(
     cx: &mut App,
 ) -> AnyView {
     let text = text.into();
-    cx.new(|_| SimpleTooltip { text, theme }).into()
+    cx.new(|_| SimpleTooltip {
+        text,
+        max_width: None,
+        theme,
+    })
+    .into()
+}
+
+/// 長文を最大幅で折り返して表示するツールチップビューを生成する
+pub fn wrapped_tooltip_view(
+    text: impl Into<SharedString>,
+    max_width_px: f32,
+    theme: ThemeTokens,
+    cx: &mut App,
+) -> AnyView {
+    let text = text.into();
+    cx.new(|_| SimpleTooltip {
+        text,
+        max_width: Some(px(max_width_px)),
+        theme,
+    })
+    .into()
 }
 
 /// ピル型トグルスイッチ（`38x22px`、`app.css` `.switch-slider` 準拠）

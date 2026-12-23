@@ -9,9 +9,12 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use manga_core::{
-    AppConfig, ConfigManager, LibraryManager, MouseAction, StoragePaths, ThemeMode, WindowMaterial,
+    AppConfig, ConfigManager, Language, LibraryManager, MouseAction, StoragePaths, ThemeMode,
+    WindowMaterial,
 };
 use parking_lot::Mutex;
+
+use crate::i18n;
 
 use crate::input_bindings::normalize_keystroke_to_config_str;
 use crate::settings::helpers::{
@@ -57,12 +60,13 @@ impl SettingsTab {
     }
 
     fn label(self) -> &'static str {
+        let s = i18n::t();
         match self {
-            Self::Appearance => "外観・表示",
-            Self::Controls => "操作・入力設定",
-            Self::Storage => "ストレージ",
-            Self::NgKeywords => "除外フィルター",
-            Self::About => "アプリ情報",
+            Self::Appearance => s.settings_tab_appearance,
+            Self::Controls => s.settings_tab_controls,
+            Self::Storage => s.settings_tab_storage,
+            Self::NgKeywords => s.settings_tab_ng_keywords,
+            Self::About => s.settings_tab_about,
         }
     }
 }
@@ -133,7 +137,7 @@ impl SettingsModal {
         );
 
         let ng_input = cx.new(|cx| {
-            let mut ti = TextInput::new(cx, "除外する単語または正規表現（例: DL版, /^C\\d+$/i）...")
+            let mut ti = TextInput::new(cx, i18n::t().settings_ng_placeholder)
                 .borderless(true)
                 .transparent_bg(true)
                 .with_height(32.0)
@@ -146,7 +150,7 @@ impl SettingsModal {
         let license_search_input = cx.new(|cx| {
             let mut ti = TextInput::new(
                 cx,
-                "パッケージ名・ライセンス名（MIT, Apache-2.0 等）・機能で検索...",
+                i18n::t().settings_license_search_placeholder,
             )
             .borderless(true)
             .transparent_bg(true)
@@ -264,6 +268,24 @@ impl SettingsModal {
         }
     }
 
+    fn apply_preview_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.draft.language = language;
+        i18n::apply_language(language);
+        let s = i18n::t();
+        self.ng_input.update(cx, |ti, cx| {
+            ti.set_placeholder(s.settings_ng_placeholder);
+            cx.notify();
+        });
+        self.license_search_input.update(cx, |ti, cx| {
+            ti.set_placeholder(s.settings_license_search_placeholder);
+            cx.notify();
+        });
+        if self.commit_draft(cx) {
+            cx.emit(SettingsModalEvent::AppearanceChanged);
+        }
+        cx.notify();
+    }
+
     /// ストレージ保存先以外の現在設定を即時永続化する（成功時は無音、失敗時のみエラートースト）
     fn commit_draft(&self, cx: &mut Context<Self>) -> bool {
         if self.is_clearing_cache {
@@ -274,6 +296,7 @@ impl SettingsModal {
         {
             let cfg = mgr.config_mut();
             cfg.theme = self.draft.theme;
+            cfg.language = self.draft.language;
             cfg.window_material = self.draft.window_material;
             cfg.spread_mode = self.draft.spread_mode;
             cfg.auto_left_second_page = self.draft.auto_left_second_page;
@@ -284,7 +307,7 @@ impl SettingsModal {
         if let Err(e) = mgr.save() {
             *mgr.config_mut() = prev;
             cx.emit(SettingsModalEvent::ShowToast {
-                message: format!("設定保存に失敗: {}", e),
+                message: format!("{}: {}", i18n::t().settings_save_failed_prefix, e),
                 is_error: true,
             });
             return false;
@@ -337,11 +360,12 @@ impl SettingsModal {
             return;
         }
         let ent = cx.entity().clone();
+        let s = i18n::t();
         self.confirm_dialog = Some(ConfirmModalState {
-            title: "キャッシュ削除の確認".into(),
-            message: "すべてのサムネイルキャッシュを削除しますか？\n（再度画像を開いた際に必要に応じて自動再生成されます）".into(),
-            confirm_label: "削除する".into(),
-            cancel_label: "キャンセル".into(),
+            title: s.settings_clear_cache_title.into(),
+            message: s.settings_clear_cache_message.into(),
+            confirm_label: s.settings_clear_cache_confirm.into(),
+            cancel_label: s.cancel.into(),
             is_danger: true,
             focused_button: ConfirmModalState::default_focus(true),
             on_confirm: Arc::new(move |window, cx| {
@@ -380,13 +404,13 @@ impl SettingsModal {
                         view.refresh_cache_size(cx);
                         cx.emit(SettingsModalEvent::CacheCleared);
                         cx.emit(SettingsModalEvent::ShowToast {
-                            message: "キャッシュを削除しました".to_string(),
+                            message: i18n::t().settings_cache_cleared.to_string(),
                             is_error: false,
                         });
                     }
                     Err(e) => {
                         cx.emit(SettingsModalEvent::ShowToast {
-                            message: format!("キャッシュ削除に失敗しました: {}", e),
+                            message: format!("{}: {}", i18n::t().settings_cache_clear_failed_prefix, e),
                             is_error: true,
                         });
                     }
@@ -402,7 +426,7 @@ impl SettingsModal {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("サムネイルキャッシュの保存先フォルダを選択".into()),
+            prompt: Some(i18n::t().settings_pick_cache_dir_prompt.into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -410,8 +434,7 @@ impl SettingsModal {
                     let _ = this.update(cx, |view, cx| {
                         if is_unc_path(&dir) {
                             cx.emit(SettingsModalEvent::ShowToast {
-                                message: "ネットワーク UNC パスはキャッシュ保存先に指定できません"
-                                    .to_string(),
+                                message: i18n::t().settings_cache_unc_unsupported.to_string(),
                                 is_error: true,
                             });
                             return;
@@ -429,17 +452,15 @@ impl SettingsModal {
             return;
         }
         let target_preview = resolve_preview_cache_dir(next_dir.as_deref(), &self.default_cache_dir);
-        let message = format!(
-            "キャッシュ保存先を次のフォルダに変更しますか？\n{}\n（既存のキャッシュは削除され、必要に応じて自動再生成されます）",
-            target_preview.display()
-        );
+        let s = i18n::t();
+        let message = i18n::fmt_change_cache_dir_message(&target_preview.display().to_string());
         let ent = cx.entity().clone();
         let next_for_confirm = next_dir;
         self.confirm_dialog = Some(ConfirmModalState {
-            title: "キャッシュ保存先の変更".into(),
+            title: s.settings_change_cache_dir_title.into(),
             message: message.into(),
-            confirm_label: "変更する".into(),
-            cancel_label: "キャンセル".into(),
+            confirm_label: s.settings_change_cache_dir_confirm.into(),
+            cancel_label: s.cancel.into(),
             is_danger: false,
             focused_button: ConfirmModalState::default_focus(false),
             on_confirm: Arc::new(move |window, cx| {
@@ -474,10 +495,7 @@ impl SettingsModal {
                     if let Some(ref custom) = next_dir_worker {
                         let target = resolve_preview_cache_dir(Some(custom), &default_cache_dir);
                         if !StoragePaths::can_write_to_dir(&target) {
-                            return Err(
-                                "指定されたキャッシュフォルダに書き込み権限がありません"
-                                    .to_string(),
-                            );
+                            return Err(i18n::t().settings_cache_dir_not_writable.to_string());
                         }
                     }
                     let _io_guard = crate::shelf::thumbnail_worker::lock_thumbnail_io();
@@ -489,7 +507,7 @@ impl SettingsModal {
                         if let Err(e) = mgr.save() {
                             mgr.config_mut().custom_cache_dir = prev_custom_cache_dir;
                             mgr.update_effective_cache_dir();
-                            return Err(format!("設定保存に失敗: {}", e));
+                            return Err(format!("{}: {}", i18n::t().settings_save_failed_prefix, e));
                         }
                         mgr.effective_cache_dir()
                     };
@@ -508,7 +526,7 @@ impl SettingsModal {
                         view.refresh_cache_size(cx);
                         cx.emit(SettingsModalEvent::CacheCleared);
                         cx.emit(SettingsModalEvent::ShowToast {
-                            message: "キャッシュ保存先を変更しました".to_string(),
+                            message: i18n::t().settings_cache_dir_changed.to_string(),
                             is_error: false,
                         });
                     }
@@ -926,7 +944,7 @@ impl Render for SettingsModal {
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme.text)
-                                    .child("環境設定"),
+                                    .child(i18n::t().settings_title),
                             ),
                     )
                     .child(

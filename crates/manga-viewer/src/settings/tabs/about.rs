@@ -10,6 +10,7 @@ use super::super::ui_helpers::{
     about_meta_item, group_divider, license_spdx_badge, section_header, settings_group_card,
 };
 use super::super::{LicenseTab, SettingsModal, SettingsModalEvent};
+use crate::i18n;
 use crate::ui::components::{ui_button, ButtonVariant};
 use crate::ui::icon::{icon, IconName};
 use crate::ui::theme::ThemeTokens;
@@ -25,6 +26,7 @@ impl SettingsModal {
         let search_query = self.license_search_input.read(cx).text().to_string();
         let filtered_crates = filter_third_party_licenses(&search_query);
 
+        let s = i18n::t();
         div()
             .w_full()
             .min_w_0()
@@ -39,11 +41,7 @@ impl SettingsModal {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .child(section_header(
-                        "アプリケーション情報",
-                        "バージョン情報、著作権表記、および本ソフトウェアのライセンスを確認できます",
-                        theme,
-                    ))
+                    .child(section_header(s.about_title, s.about_desc, theme))
                     .child(
                         settings_group_card(theme)
                             .child(
@@ -119,13 +117,13 @@ impl SettingsModal {
                                                         div()
                                                             .text_xs()
                                                             .text_color(theme.text_secondary)
-                                                            .child("高速な見開き・単頁対応デスクトップ漫画ビューアー"),
+                                                            .child(s.about_tagline),
                                                     ),
                                             ),
                                     )
                                     .child(ui_button(
                                         "btn-copy-ver",
-                                        "バージョン情報をコピー",
+                                        s.about_copy_version,
                                         Some(IconName::Copy),
                                         ButtonVariant::Secondary,
                                         false,
@@ -136,7 +134,8 @@ impl SettingsModal {
                                             ));
                                             ent_copy.update(cx, |_, cx| {
                                                 cx.emit(SettingsModalEvent::ShowToast {
-                                                    message: "バージョン情報をコピーしました"
+                                                    message: i18n::t()
+                                                        .about_version_copied
                                                         .to_string(),
                                                     is_error: false,
                                                 });
@@ -161,12 +160,12 @@ impl SettingsModal {
                                             .flex_row()
                                             .gap(px(12.))
                                             .child(about_meta_item(
-                                                "アプリバージョン",
+                                                s.about_app_version,
                                                 format!("v{}", APP_VERSION),
                                                 theme,
                                             ))
                                             .child(about_meta_item(
-                                                "コアエンジン (manga-core)",
+                                                s.about_core_version,
                                                 format!("v{}", CORE_VERSION),
                                                 theme,
                                             )),
@@ -179,12 +178,12 @@ impl SettingsModal {
                                             .flex_row()
                                             .gap(px(12.))
                                             .child(about_meta_item(
-                                                "技術スタック",
+                                                s.about_tech_stack,
                                                 TECH_STACK.to_string(),
                                                 theme,
                                             ))
                                             .child(about_meta_item(
-                                                "著作権・作者",
+                                                s.about_copyright,
                                                 COPYRIGHT.to_string(),
                                                 theme,
                                             )),
@@ -221,9 +220,8 @@ impl SettingsModal {
                                                             .text_sm()
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(theme.text)
-                                                            .child(format!(
-                                                                "プロジェクトライセンス ({})",
-                                                                LICENSE_SUMMARY
+                                                            .child(i18n::fmt_project_license(
+                                                                LICENSE_SUMMARY,
                                                             )),
                                                     )
                                                     .child(
@@ -232,7 +230,7 @@ impl SettingsModal {
                                                             .min_w_0()
                                                             .text_xs()
                                                             .text_color(theme.text_secondary)
-                                                            .child("本ソフトウェアは MIT License または Apache License 2.0 のデュアルライセンスで提供されています"),
+                                                            .child(s.about_dual_license_note),
                                                     ),
                                             )
                                             .child(
@@ -363,8 +361,8 @@ impl SettingsModal {
                     .flex_col()
                     .gap(px(12.))
                     .child(section_header(
-                        "オープンソースライセンス一覧",
-                        "本ソフトウェアが利用している主要サードパーティライブラリ (Rust クレート)",
+                        s.about_oss_title,
+                        s.about_oss_desc,
                         theme,
                     ))
                     .child(
@@ -422,7 +420,7 @@ impl SettingsModal {
                                                 .justify_center()
                                                 .text_xs()
                                                 .text_color(theme.text_muted)
-                                                .child("条件に一致するライブラリが見つかりません"),
+                                                .child(s.about_oss_empty),
                                         )
                                     })
                                     .children(filtered_crates.into_iter().map(|entry| {
@@ -502,8 +500,8 @@ impl SettingsModal {
                     .flex_col()
                     .gap(px(12.))
                     .child(section_header(
-                        "サードパーティ製アセット",
-                        "本ソフトウェアに同梱されているアイコン等のライセンス表記",
+                        s.about_assets_title,
+                        s.about_assets_desc,
                         theme,
                     ))
                     .child(settings_group_card(theme).children(

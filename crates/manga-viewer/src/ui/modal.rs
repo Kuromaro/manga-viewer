@@ -155,6 +155,18 @@ pub fn modal_shell(
     body: AnyElement,
     footer: Option<AnyElement>,
 ) -> AnyElement {
+    modal_shell_with_card_mouse_down(props, on_close, |_, _| {}, body, footer)
+}
+
+/// モーダルカード内の余白など（子要素で `stop_propagation()` されない領域）が
+/// クリックされたときにコールバックを受け取れる [`modal_shell`] 拡張版。
+pub fn modal_shell_with_card_mouse_down(
+    props: ModalShellProps,
+    on_close: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    on_card_mouse_down: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    body: AnyElement,
+    footer: Option<AnyElement>,
+) -> AnyElement {
     let ModalShellProps {
         id,
         width,
@@ -167,6 +179,8 @@ pub fn modal_shell(
     } = props;
     let close_for_btn = on_close.clone();
     let close_for_bg = on_close;
+    let card_md_left = on_card_mouse_down.clone();
+    let card_md_right = on_card_mouse_down;
 
     let title_icon_el = if spin_icon {
         spinning_icon(title_icon, px(18.), icon_color).into_any_element()
@@ -184,6 +198,8 @@ pub fn modal_shell(
         .shadow_lg()
         .flex()
         .flex_col()
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| card_md_left(w, cx))
+        .on_mouse_down(MouseButton::Right, move |_, w, cx| card_md_right(w, cx))
         // ヘッダー
         .child(
             div()

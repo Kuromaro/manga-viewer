@@ -10,6 +10,18 @@ use crate::error::{CoreError, CoreResult};
 use crate::layout::ViewMode;
 use crate::library::SortOrder;
 
+/// アプリケーションの表示言語設定
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Language {
+    /// OS の表示言語に追従（日本語環境は日本語、それ以外は英語）
+    #[default]
+    System,
+    /// 日本語
+    Ja,
+    /// 英語
+    En,
+}
+
 /// 外観テーマ
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemeMode {
@@ -202,6 +214,8 @@ pub struct AppConfig {
     pub sort_order: SortOrder,
     /// 外観テーマ
     pub theme: ThemeMode,
+    /// 表示言語
+    pub language: Language,
     /// ウィンドウ背景マテリアル
     pub window_material: WindowMaterial,
     /// 見開き表示モード
@@ -347,6 +361,7 @@ impl Default for AppConfig {
             recent_folders: Vec::new(),
             sort_order: SortOrder::NameNatural,
             theme: ThemeMode::default(),
+            language: Language::default(),
             window_material: WindowMaterial::default(),
             spread_mode: ViewMode::Spread,
             auto_left_second_page: true,

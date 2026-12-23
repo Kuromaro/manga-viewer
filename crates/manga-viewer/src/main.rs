@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod i18n;
 mod image_util;
 mod input_bindings;
 mod media;
@@ -39,6 +40,7 @@ fn main() {
     let paths = StoragePaths::resolve();
     let mut config_mgr = ConfigManager::new(paths);
     config_mgr.update_effective_cache_dir();
+    i18n::apply_language(config_mgr.config().language);
 
     let saved_window_state = config_mgr
         .config()

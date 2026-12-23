@@ -8,6 +8,7 @@ use gpui::*;
 use manga_core::{ConfigManager, SupportedFormat, ThemeMode, WindowMaterial, WindowState};
 use parking_lot::Mutex;
 
+use crate::i18n;
 use crate::platform::windows::{
     detect_system_dark_mode, find_missing_recent_folders,
     install_second_instance_listener, is_mica_supported, is_own_window_minimized,
@@ -389,10 +390,11 @@ impl MangaApp {
             .unwrap_or(0);
         let next_idx = (cur_idx as isize) + delta;
         if next_idx < 0 || next_idx >= books.len() as isize {
+            let s = i18n::t();
             let msg = if delta > 0 {
-                "最後の本です"
+                s.app_last_book
             } else {
-                "最初の本です"
+                s.app_first_book
             };
             self.show_toast(msg.to_string(), false, cx);
             return;
@@ -647,7 +649,7 @@ fn render_thumbnail_progress_pill(
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
-                                .child("サムネイル生成中"),
+                                .child(i18n::t().app_thumb_generating),
                         ),
                 )
                 .child(

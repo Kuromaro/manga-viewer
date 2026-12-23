@@ -6,6 +6,7 @@ use std::time::Duration;
 use gpui::*;
 use manga_core::{BookNameParser, LibraryManager, MangaBookItem, ShelfChangeEvent, ShelfWatcher};
 
+use crate::i18n;
 use super::ShelfView;
 
 enum WatcherMessage {
@@ -105,7 +106,7 @@ impl ShelfView {
                         match msg {
                             WatcherMessage::WatchFailed => {
                                 view.pending_toast = Some((
-                                    "このフォルダの自動更新は無効です（F5で手動更新）".to_string(),
+                                    i18n::t().shelf_watcher_disabled.to_string(),
                                     false,
                                 ));
                                 cx.notify();

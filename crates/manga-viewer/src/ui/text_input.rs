@@ -102,6 +102,10 @@ impl TextInput {
         self.theme = theme;
     }
 
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>) {
+        self.placeholder = placeholder.into();
+    }
+
     pub fn text(&self) -> &str {
         &self.content
     }

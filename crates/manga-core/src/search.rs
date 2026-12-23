@@ -3,11 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use regex::RegexBuilder;
+use regex::Regex;
 
 use crate::library::MangaBookItem;
 use crate::naming::{natural_compare, BRACKET_PAIRS, SEPARATOR_CHARS};
-use crate::validate_safe_regex_pattern;
 
 /// 抽出されたキーワードのカテゴリ区分
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,54 +208,92 @@ fn parse_regex_literal(raw: &str) -> Option<(&str, RegexFlags)> {
     ))
 }
 
-/// 単語を NG キーワード一覧でサニタイズ（正規表現マッチ部分を除去）し、完全除外なら `None` を返す
-pub fn sanitize_or_exclude_word(word: &str, ng_keywords: &[String]) -> Option<String> {
-    let mut current = word.trim().to_string();
-    if current.is_empty() {
-        return None;
-    }
-    if current.chars().count() > 256 {
-        current = current.chars().take(256).collect::<String>().trim().to_string();
-    }
+enum CompiledNgRule {
+    LiteralLower(String),
+    Regex(Regex),
+    InvalidRegexFallback { pattern: String, raw: String },
+}
 
-    for ng in ng_keywords {
-        let trimmed_ng = ng.trim();
-        if trimmed_ng.is_empty() {
-            continue;
-        }
-        if let Some((pattern, flags)) = parse_regex_literal(trimmed_ng) {
-            if validate_safe_regex_pattern(pattern).is_err() {
-                if current.eq_ignore_ascii_case(pattern) || current.eq_ignore_ascii_case(trimmed_ng) {
-                    return None;
-                }
+/// NG キーワード一覧を事前コンパイルして保持する内部フィルタ
+struct CompiledNgKeywords {
+    rules: Vec<CompiledNgRule>,
+}
+
+impl CompiledNgKeywords {
+    fn new(ng_keywords: &[String]) -> Self {
+        let mut rules = Vec::with_capacity(ng_keywords.len());
+        for ng in ng_keywords {
+            let trimmed_ng = ng.trim();
+            if trimmed_ng.is_empty() {
                 continue;
             }
-            if let Ok(re) = RegexBuilder::new(pattern)
-                .case_insensitive(flags.case_insensitive)
-                .multi_line(flags.multi_line)
-                .dot_matches_new_line(flags.dot_matches_new_line)
-                .unicode(flags.unicode)
-                .size_limit(256 * 1024)
-                .dfa_size_limit(256 * 1024)
-                .build()
-            {
-                if re.is_match(&current) {
-                    current = re.replace_all(&current, "").trim().to_string();
-                    if current.is_empty() {
+            if let Some((pattern, flags)) = parse_regex_literal(trimmed_ng) {
+                let compiled = crate::compile_safe_regex_with_flags(
+                    pattern,
+                    flags.case_insensitive,
+                    flags.multi_line,
+                    flags.dot_matches_new_line,
+                    flags.unicode,
+                )
+                .ok();
+                if let Some(re) = compiled {
+                    rules.push(CompiledNgRule::Regex(re));
+                } else {
+                    rules.push(CompiledNgRule::InvalidRegexFallback {
+                        pattern: pattern.to_string(),
+                        raw: trimmed_ng.to_string(),
+                    });
+                }
+            } else {
+                rules.push(CompiledNgRule::LiteralLower(trimmed_ng.to_lowercase()));
+            }
+        }
+        Self { rules }
+    }
+
+    fn sanitize(&self, word: &str) -> Option<String> {
+        let mut current = word.trim().to_string();
+        if current.is_empty() {
+            return None;
+        }
+        if current.chars().count() > 256 {
+            current = current.chars().take(256).collect::<String>().trim().to_string();
+        }
+
+        for rule in &self.rules {
+            match rule {
+                CompiledNgRule::Regex(re) => {
+                    if re.is_match(&current) {
+                        current = re.replace_all(&current, "").trim().to_string();
+                        if current.is_empty() {
+                            return None;
+                        }
+                    }
+                }
+                CompiledNgRule::InvalidRegexFallback { pattern, raw } => {
+                    if current.eq_ignore_ascii_case(pattern) || current.eq_ignore_ascii_case(raw) {
+                        return None;
+                    }
+                }
+                CompiledNgRule::LiteralLower(lower_ng) => {
+                    if current.to_lowercase() == *lower_ng {
                         return None;
                     }
                 }
             }
-        } else if current.to_lowercase() == trimmed_ng.to_lowercase() {
-            return None;
+        }
+
+        if current.is_empty() {
+            None
+        } else {
+            Some(current)
         }
     }
+}
 
-    if current.is_empty() {
-        None
-    } else {
-        Some(current)
-    }
+/// 単語を NG キーワード一覧でサニタイズ（正規表現マッチ部分を除去）し、完全除外なら `None` を返す
+pub fn sanitize_or_exclude_word(word: &str, ng_keywords: &[String]) -> Option<String> {
+    CompiledNgKeywords::new(ng_keywords).sanitize(word)
 }
 
 /// ファイル名から拡張子を除去したベース名を返す
@@ -385,11 +422,12 @@ pub fn extract_categorized_keywords(
             || tag_bracket_indices.contains(&idx)
     });
 
+    let compiled_ng = CompiledNgKeywords::new(ng_keywords);
     let mut result = Vec::new();
     let mut seen = HashSet::new();
 
     let mut add_if_valid = |raw: &str, category: KeywordCategory, category_label: &'static str| {
-        if let Some(sanitized) = sanitize_or_exclude_word(raw, ng_keywords) {
+        if let Some(sanitized) = compiled_ng.sanitize(raw) {
             let key = sanitized.to_lowercase();
             if seen.insert(key) {
                 result.push(CategorizedKeyword {

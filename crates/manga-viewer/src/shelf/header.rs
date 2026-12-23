@@ -5,6 +5,7 @@ use gpui::*;
 use manga_core::{normalize_folder_path, AppConfig, RecentFolderEntry, SortOrder, ViewMode};
 
 use super::{ShelfEvent, ShelfView};
+use crate::i18n;
 use crate::shelf::dialogs::format_smart_path;
 use crate::ui::components::{
     count_pill_badge, format_thousands, kbd_hint, tooltip_view,
@@ -13,6 +14,7 @@ use crate::ui::icon::{icon, spinning_icon, IconName};
 use crate::ui::scrollbar::{
     render_vertical_scrollbar, ScrollbarProps, COMPACT_MIN_THUMB_HEIGHT_PX, COMPACT_TRACK_PAD_Y_PX,
 };
+use crate::ui::text_input::TextInputEvent;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::titlebar::{render_window_controls, CONTROL_BTN_HEIGHT, CONTROL_BTN_WIDTH};
 
@@ -129,26 +131,28 @@ impl ShelfView {
         let all_count = self.all_books.len();
         let filtered_count = self.filtered_indices.len();
         let count_text = if self.duplicate_mode {
-            format!(
-                "{} / {} 冊 ({} 組)",
-                format_thousands(filtered_count),
-                format_thousands(all_count),
-                format_thousands(dup_group_count)
+            i18n::fmt_books_filtered_dup(
+                &format_thousands(filtered_count),
+                all_count,
+                &format_thousands(all_count),
+                dup_group_count,
+                &format_thousands(dup_group_count),
             )
         } else if !search_query.trim().is_empty() {
-            format!(
-                "{} / {} 冊",
-                format_thousands(filtered_count),
-                format_thousands(all_count)
+            i18n::fmt_books_filtered(
+                &format_thousands(filtered_count),
+                all_count,
+                &format_thousands(all_count),
             )
         } else {
-            format!("{} 冊", format_thousands(all_count))
+            i18n::fmt_book_count(all_count, &format_thousands(all_count))
         };
 
+        let s = i18n::t();
         let sort_label = match cfg.sort_order {
-            SortOrder::NameNatural => "名前順",
-            SortOrder::ModifiedDesc => "更新新しい順",
-            SortOrder::ModifiedAsc => "更新古い順",
+            SortOrder::NameNatural => s.shelf_sort_name_short,
+            SortOrder::ModifiedDesc => s.shelf_sort_mod_desc_short,
+            SortOrder::ModifiedAsc => s.shelf_sort_mod_asc_short,
         };
 
         let search_focused = self.search_input.read(cx).focus_handle(cx).is_focused(window);
@@ -182,7 +186,7 @@ impl ShelfView {
                     .child(header_icon_button(
                         "btn-open-folder",
                         icon(IconName::FolderOpen, px(15.), theme.text).into_any_element(),
-                        "フォルダを開く",
+                        s.shelf_open_folder,
                         false,
                         theme,
                         cx.listener(|this, _, window, cx| {
@@ -191,7 +195,7 @@ impl ShelfView {
                     ))
                     .when(self.folder.is_some() || other_recents_count > 0, |el| {
                         let label = if current_folder_str.is_empty() {
-                            "最近開いたフォルダを選択...".to_string()
+                            s.shelf_recent_folders_placeholder.to_string()
                         } else {
                             format_smart_path(&current_folder_str, 48)
                         };
@@ -286,6 +290,24 @@ impl ShelfView {
                             .flex()
                             .items_center()
                             .gap(px(5.))
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    let handle = this.search_focus_handle(cx);
+                                    if handle.is_focused(window) {
+                                        this.handle_search_input_event(
+                                            &TextInputEvent::ClickedWhileFocused,
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        window.focus(&handle, cx);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
                             .child(icon(IconName::Search, px(14.), theme.text_muted))
                             .child(div().flex_1().min_w_0().child(self.search_input.clone()))
                             .when(!has_query, |el| el.child(kbd_hint("/ or Ctrl+F", theme)))
@@ -351,10 +373,10 @@ impl ShelfView {
                     .when(self.folder.is_some() && all_count > 0, |el| {
                         let (vm_icon, vm_tip) = match current_folder_mode {
                             ViewMode::Single => {
-                                (IconName::File, "現在: 単頁表示（クリックで見開き）")
+                                (IconName::File, i18n::t().shelf_view_single_tooltip)
                             }
                             ViewMode::Spread => {
-                                (IconName::BookOpen, "現在: 見開き表示（クリックで単頁）")
+                                (IconName::BookOpen, i18n::t().shelf_view_spread_tooltip)
                             }
                         };
                         el.child(header_icon_button(
@@ -386,11 +408,11 @@ impl ShelfView {
                             .into_any_element()
                         };
                         let dup_tip = if self.is_checking_duplicates {
-                            "重複チェック判定中..."
+                            i18n::t().shelf_dup_checking
                         } else if self.duplicate_mode {
-                            "重複チェックを解除"
+                            i18n::t().shelf_dup_exit
                         } else {
-                            "重複チェック"
+                            i18n::t().shelf_dup_check
                         };
                         el.child(header_icon_button(
                             "btn-dup-check",
@@ -416,7 +438,7 @@ impl ShelfView {
                             },
                         )
                         .into_any_element(),
-                        format!("並び替え: {}", sort_label),
+                        i18n::fmt_sort_label(sort_label),
                         self.sort_dropdown_open,
                         theme,
                         cx.listener(|this, _, _, cx| {
@@ -431,7 +453,7 @@ impl ShelfView {
                     .child(header_icon_button(
                         "btn-settings",
                         icon(IconName::Settings, px(15.), theme.text).into_any_element(),
-                        "設定",
+                        i18n::t().shelf_settings,
                         false,
                         theme,
                         cx.listener(|this, _, window, cx| {
@@ -512,7 +534,7 @@ impl ShelfView {
                             .p(px(10.))
                             .text_xs()
                             .text_color(theme.text_muted)
-                            .child("他の最近開いたフォルダはありません")
+                            .child(i18n::t().shelf_no_other_recent)
                             .into_any_element()
                     } else {
                         div()
@@ -538,8 +560,8 @@ impl ShelfView {
                                 let display =
                                     format_smart_path(&entry.path.to_string_lossy(), 44);
                                 let mode_badge = match entry.view_mode {
-                                    ViewMode::Single => "単頁",
-                                    ViewMode::Spread => "見開き",
+                                    ViewMode::Single => i18n::t().shelf_view_single_short,
+                                    ViewMode::Spread => i18n::t().shelf_view_spread_short,
                                 };
 
                                 div()
@@ -711,7 +733,6 @@ impl ShelfView {
             .right(px(search_right_px))
             .top(px(DROPDOWN_TOP_PX))
             .w(px(290.))
-            .max_h(px(460.))
             .p(px(6.))
             .rounded(px(8.))
             .bg(theme.surface_elevated)
@@ -721,18 +742,20 @@ impl ShelfView {
             .flex()
             .flex_col()
             .gap(px(2.))
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .relative()
-                    .flex_1()
-                    .min_h_0()
                     .w_full()
                     .child(
                         div()
                             .id("search-dropdown-scroll")
                             .track_scroll(&scroll_handle)
-                            .size_full()
+                            .w_full()
+                            .max_h(px(448.))
                             .overflow_y_scroll()
                             .when(has_scrollbar, |el| el.pr(px(14.)))
                             .flex()
@@ -746,7 +769,7 @@ impl ShelfView {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_muted)
-                                .child("お気に入り"),
+                                .child(i18n::t().shelf_favorites),
                         )
                         .children(bookmarks.iter().map(|kw| {
                             let idx = flat_idx;
@@ -834,7 +857,7 @@ impl ShelfView {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_muted)
-                                .child("検索履歴"),
+                                .child(i18n::t().shelf_search_history),
                         )
                         .children(histories.iter().map(|kw| {
                             let idx = flat_idx;
@@ -977,9 +1000,9 @@ impl ShelfView {
         let ent = cx.entity().clone();
         let ent_pick = ent.clone();
         let options = [
-            (SortOrder::NameNatural, "名前 (昇順)"),
-            (SortOrder::ModifiedDesc, "更新日時 (新しい順)"),
-            (SortOrder::ModifiedAsc, "更新日時 (古い順)"),
+            (SortOrder::NameNatural, i18n::t().shelf_sort_name_full),
+            (SortOrder::ModifiedDesc, i18n::t().shelf_sort_mod_desc_full),
+            (SortOrder::ModifiedAsc, i18n::t().shelf_sort_mod_asc_full),
         ];
 
         div()

@@ -39,8 +39,8 @@ pub use archive::{
     MAX_IMAGE_PIXELS,
 };
 pub use config::{
-    normalize_folder_path, AppConfig, ConfigManager, KeyBindings, MouseAction, MouseBindings,
-    RecentFolderEntry, StoragePaths, ThemeMode, WindowMaterial, WindowState,
+    normalize_folder_path, AppConfig, ConfigManager, KeyBindings, Language, MouseAction,
+    MouseBindings, RecentFolderEntry, StoragePaths, ThemeMode, WindowMaterial, WindowState,
 };
 pub use duplicate::{
     compute_dhash_hamming_distance, detect_duplicate_books, extract_normalized_duplicate_key,
@@ -64,16 +64,35 @@ pub use search::{
 };
 pub use watcher::{ShelfChangeEvent, ShelfWatcher};
 
-/// NG キーワード用正規表現パターンが線形時間エンジンで安全にコンパイル可能か検証する
-pub fn validate_safe_regex_pattern(pattern: &str) -> Result<(), String> {
+const MAX_SAFE_REGEX_CHARS: usize = 256;
+const MAX_SAFE_REGEX_BYTES: usize = 1024;
+const SAFE_REGEX_SIZE_LIMIT: usize = 256 * 1024;
+
+/// NG キーワード用正規表現パターンをサイズ上限・フラグ付きで安全にコンパイルする
+pub(crate) fn compile_safe_regex_with_flags(
+    pattern: &str,
+    case_insensitive: bool,
+    multi_line: bool,
+    dot_matches_new_line: bool,
+    unicode: bool,
+) -> Result<regex::Regex, String> {
     let char_count = pattern.chars().count();
-    if char_count == 0 || char_count > 256 || pattern.len() > 1024 {
+    if char_count == 0 || char_count > MAX_SAFE_REGEX_CHARS || pattern.len() > MAX_SAFE_REGEX_BYTES
+    {
         return Err("Regex pattern length must be 1..=256 characters".to_string());
     }
     regex::RegexBuilder::new(pattern)
-        .size_limit(256 * 1024)
-        .dfa_size_limit(256 * 1024)
+        .case_insensitive(case_insensitive)
+        .multi_line(multi_line)
+        .dot_matches_new_line(dot_matches_new_line)
+        .unicode(unicode)
+        .size_limit(SAFE_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(SAFE_REGEX_SIZE_LIMIT)
         .build()
-        .map(|_| ())
         .map_err(|e| format!("Invalid or overly complex regex pattern: {}", e))
+}
+
+/// NG キーワード用正規表現パターンが線形時間エンジンで安全にコンパイル可能か検証する
+pub fn validate_safe_regex_pattern(pattern: &str) -> Result<(), String> {
+    compile_safe_regex_with_flags(pattern, false, false, false, true).map(|_| ())
 }

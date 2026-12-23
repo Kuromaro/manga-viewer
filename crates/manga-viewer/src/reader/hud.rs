@@ -2,6 +2,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use manga_core::{FrontMatterSpec, ImageDimension, PageSpread, ViewMode};
 
+use crate::i18n;
 use crate::ui::components::{kbd_hint, tooltip_view};
 use crate::ui::icon::{icon, IconName};
 use crate::ui::theme::ThemeTokens;
@@ -134,9 +135,10 @@ pub fn resolve_cover_menu_options(
     fallback_page_index: usize,
     cover_key_hint: Option<String>,
 ) -> Vec<CoverMenuOption> {
+    let s = i18n::t();
     let Some(spread) = spread else {
         return vec![CoverMenuOption {
-            label: "現在のページを表紙に設定",
+            label: s.reader_set_cover_current,
             page_index: fallback_page_index,
             key_hint: cover_key_hint,
         }];
@@ -148,12 +150,12 @@ pub fn resolve_cover_menu_options(
             left_page: Some(lp),
         } => vec![
             CoverMenuOption {
-                label: "右ページを表紙に設定",
+                label: s.reader_set_cover_right,
                 page_index: rp,
                 key_hint: cover_key_hint,
             },
             CoverMenuOption {
-                label: "左ページを表紙に設定",
+                label: s.reader_set_cover_left,
                 page_index: lp,
                 key_hint: None,
             },
@@ -162,7 +164,7 @@ pub fn resolve_cover_menu_options(
             right_page: Some(rp),
             left_page: None,
         } => vec![CoverMenuOption {
-            label: "現在のページを表紙に設定",
+            label: s.reader_set_cover_current,
             page_index: rp,
             key_hint: cover_key_hint,
         }],
@@ -170,12 +172,12 @@ pub fn resolve_cover_menu_options(
             right_page: None,
             left_page: Some(lp),
         } => vec![CoverMenuOption {
-            label: "現在のページを表紙に設定",
+            label: s.reader_set_cover_current,
             page_index: lp,
             key_hint: cover_key_hint,
         }],
         PageSpread::Single { page_index } => vec![CoverMenuOption {
-            label: "現在のページを表紙に設定",
+            label: s.reader_set_cover_current,
             page_index,
             key_hint: cover_key_hint,
         }],
@@ -183,7 +185,7 @@ pub fn resolve_cover_menu_options(
             right_page: None,
             left_page: None,
         } => vec![CoverMenuOption {
-            label: "現在のページを表紙に設定",
+            label: s.reader_set_cover_current,
             page_index: fallback_page_index,
             key_hint: cover_key_hint,
         }],
@@ -311,11 +313,17 @@ pub fn render_top_bar(
     } else {
         IconName::Maximize
     };
+    let s = i18n::t();
     let fs_label = if is_fullscreen {
-        "全画面解除"
+        s.reader_exit_fullscreen
     } else {
-        "全画面表示"
+        s.reader_enter_fullscreen
     };
+    let back_tooltip: SharedString = match back_key_hint {
+        Some(k) => i18n::fmt_back_to_shelf_with_key(&k).into(),
+        None => s.reader_back_to_shelf.into(),
+    };
+
     let fs_tooltip: SharedString = match fullscreen_key {
         Some(k) => format!("{} ({})", fs_label, k).into(),
         None => fs_label.into(),
@@ -345,34 +353,23 @@ pub fn render_top_bar(
                 .child(
                     div()
                         .id("hud-back-btn")
-                        .group("hud-back-btn")
+                        .w(px(TOP_BAR_BTN_HEIGHT_PX))
                         .h(px(TOP_BAR_BTN_HEIGHT_PX))
-                        .px(px(10.))
+                        .flex_shrink_0()
                         .rounded(px(6.))
                         .bg(theme.bg_tertiary)
                         .border_1()
                         .border_color(theme.border)
-                        .hover(|s| {
-                            s.bg(theme.accent)
-                                .border_color(theme.accent)
-                                .text_color(theme.accent_text)
-                        })
                         .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(theme.surface_hover).border_color(theme.border_hover)
+                        })
                         .flex()
                         .items_center()
-                        .gap(px(5.))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text)
+                        .justify_center()
+                        .tooltip(move |_, cx| tooltip_view(back_tooltip.clone(), theme, cx))
                         .on_click(move |_, w, cx| on_back(w, cx))
-                        .child(
-                            icon(IconName::ChevronLeft, px(15.), theme.text).group_hover(
-                                "hud-back-btn",
-                                move |s| s.text_color(theme.accent_text),
-                            ),
-                        )
-                        .child("本棚")
-                        .when_some(back_key_hint, |el, hint| el.child(kbd_hint(hint, theme))),
+                        .child(icon(IconName::ChevronLeft, px(15.), theme.text)),
                 ),
         )
         // 中央: 書籍タイトル（通常ウィンドウ時はドラッグ可能領域を兼ねる）
@@ -491,8 +488,8 @@ pub fn render_bottom_island_hud(
     let track_h_px = if props.scrubber_hovered { 8.0 } else { 6.0 };
     let progress_ratio = props.progress_ratio.clamp(0.0, 1.0);
     let mode_short = match props.view_mode {
-        ViewMode::Spread => "見開き",
-        ViewMode::Single => "単頁",
+        ViewMode::Spread => i18n::t().shelf_view_spread_short,
+        ViewMode::Single => i18n::t().shelf_view_single_short,
     };
 
     div()
@@ -572,7 +569,7 @@ pub fn render_bottom_island_hud(
                         .child(
                             props
                                 .ugoira_status_text
-                                .unwrap_or_else(|| "うごイラ自動ループ再生中".to_string()),
+                                .unwrap_or_else(|| i18n::t().reader_ugoira_looping.to_string()),
                         )
                         .into_any_element()
                 } else {
@@ -675,7 +672,7 @@ pub fn render_bottom_island_hud(
                                     ic: IconName::File,
                                     active: false,
                                     show_tooltip: props.hovered_btn == Some(HudButtonId::StepNext),
-                                    tooltip_label: "1ページ進む",
+                                    tooltip_label: i18n::t().reader_step_one_page,
                                     tooltip_key: props.step_next_key.clone(),
                                     theme,
                                 },
@@ -701,7 +698,7 @@ pub fn render_bottom_island_hud(
                                 active: props.is_settings_open,
                                 show_tooltip: !props.is_settings_open
                                     && props.hovered_btn == Some(HudButtonId::Settings),
-                                tooltip_label: "設定",
+                                tooltip_label: i18n::t().shelf_settings,
                                 tooltip_key: None,
                                 theme,
                             },
@@ -763,7 +760,7 @@ pub fn render_bottom_island_hud(
                                                 .flex_1()
                                                 .text_xs()
                                                 .text_color(theme.text)
-                                                .child("表示モード"),
+                                                .child(i18n::t().reader_view_mode_label),
                                         )
                                         .child(
                                             div()

@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use manga_core::{validate_safe_regex_pattern, KeyBindings, MouseAction, MouseBindings};
 
+use crate::i18n;
 use crate::input_bindings::binding_str_equals;
 use crate::settings::licenses::{RustCrateLicense, RUST_THIRD_PARTY_LICENSES};
 
@@ -100,46 +101,48 @@ impl KeyActionField {
     }
 
     pub fn label(self) -> &'static str {
+        let s = i18n::t();
         match self {
-            Self::ViewerNextPage => "進む",
-            Self::ViewerPrevPage => "戻る",
-            Self::ViewerStepNextPage => "1ページ進む",
-            Self::ViewerNextBook => "次の本",
-            Self::ViewerPrevBook => "前の本",
-            Self::ViewerFirstSpread => "最初のページ",
-            Self::ViewerLastSpread => "最後のページ",
-            Self::ViewerCycleViewMode => "表示モード切替",
-            Self::ViewerSetCoverPage => "表紙に設定",
-            Self::ViewerToggleFullscreen => "全画面",
-            Self::ViewerBackToShelf => "本棚に戻る",
-            Self::ShelfFocusSearch => "検索フォーカス",
-            Self::ShelfOpenBook => "本を開く",
-            Self::ShelfRenameBook => "名前変更",
-            Self::ShelfRevealInExplorer => "エクスプローラーで表示",
-            Self::ShelfDeleteBook => "削除",
-            Self::ShelfRefresh => "再読み込み",
+            Self::ViewerNextPage => s.key_viewer_next_page,
+            Self::ViewerPrevPage => s.key_viewer_prev_page,
+            Self::ViewerStepNextPage => s.key_viewer_step_next_page,
+            Self::ViewerNextBook => s.key_viewer_next_book,
+            Self::ViewerPrevBook => s.key_viewer_prev_book,
+            Self::ViewerFirstSpread => s.key_viewer_first_spread,
+            Self::ViewerLastSpread => s.key_viewer_last_spread,
+            Self::ViewerCycleViewMode => s.key_viewer_cycle_view_mode,
+            Self::ViewerSetCoverPage => s.key_viewer_set_cover_page,
+            Self::ViewerToggleFullscreen => s.key_viewer_toggle_fullscreen,
+            Self::ViewerBackToShelf => s.key_viewer_back_to_shelf,
+            Self::ShelfFocusSearch => s.key_shelf_focus_search,
+            Self::ShelfOpenBook => s.key_shelf_open_book,
+            Self::ShelfRenameBook => s.key_shelf_rename_book,
+            Self::ShelfRevealInExplorer => s.key_shelf_reveal_in_explorer,
+            Self::ShelfDeleteBook => s.key_shelf_delete_book,
+            Self::ShelfRefresh => s.key_shelf_refresh,
         }
     }
 
     pub fn description(self) -> &'static str {
+        let s = i18n::t();
         match self {
-            Self::ViewerNextPage => "次のページへ移動",
-            Self::ViewerPrevPage => "前のページへ移動",
-            Self::ViewerStepNextPage => "見開きでも1ページだけ進む",
-            Self::ViewerNextBook => "フォルダ内の次の本を開く",
-            Self::ViewerPrevBook => "フォルダ内の前の本を開く",
-            Self::ViewerFirstSpread => "先頭のページへ移動",
-            Self::ViewerLastSpread => "末尾のページへ移動",
-            Self::ViewerCycleViewMode => "見開き / 単ページを切り替え",
-            Self::ViewerSetCoverPage => "現在のページを表紙に設定",
-            Self::ViewerToggleFullscreen => "全画面表示の切り替え",
-            Self::ViewerBackToShelf => "ビューアーを閉じて本棚へ戻る",
-            Self::ShelfFocusSearch => "検索ボックスへカーソルを移動",
-            Self::ShelfOpenBook => "選択中の本を開く",
-            Self::ShelfRenameBook => "選択中の本のファイル名を変更",
-            Self::ShelfRevealInExplorer => "選択中の本をエクスプローラーで表示",
-            Self::ShelfDeleteBook => "選択中の本を削除",
-            Self::ShelfRefresh => "ライブラリを再スキャン",
+            Self::ViewerNextPage => s.desc_viewer_next_page,
+            Self::ViewerPrevPage => s.desc_viewer_prev_page,
+            Self::ViewerStepNextPage => s.desc_viewer_step_next_page,
+            Self::ViewerNextBook => s.desc_viewer_next_book,
+            Self::ViewerPrevBook => s.desc_viewer_prev_book,
+            Self::ViewerFirstSpread => s.desc_viewer_first_spread,
+            Self::ViewerLastSpread => s.desc_viewer_last_spread,
+            Self::ViewerCycleViewMode => s.desc_viewer_cycle_view_mode,
+            Self::ViewerSetCoverPage => s.desc_viewer_set_cover_page,
+            Self::ViewerToggleFullscreen => s.desc_viewer_toggle_fullscreen,
+            Self::ViewerBackToShelf => s.desc_viewer_back_to_shelf,
+            Self::ShelfFocusSearch => s.desc_shelf_focus_search,
+            Self::ShelfOpenBook => s.desc_shelf_open_book,
+            Self::ShelfRenameBook => s.desc_shelf_rename_book,
+            Self::ShelfRevealInExplorer => s.desc_shelf_reveal_in_explorer,
+            Self::ShelfDeleteBook => s.desc_shelf_delete_book,
+            Self::ShelfRefresh => s.desc_shelf_refresh,
         }
     }
 
@@ -270,13 +273,14 @@ pub enum MouseInputKey {
 
 impl MouseInputKey {
     pub fn label(self) -> &'static str {
+        let s = i18n::t();
         match self {
-            Self::WheelDown => "ホイール下",
-            Self::WheelUp => "ホイール上",
-            Self::MiddleClick => "中クリック",
-            Self::RightClick => "右クリック",
-            Self::SideBack => "サイド戻る",
-            Self::SideForward => "サイド進む",
+            Self::WheelDown => s.mouse_wheel_down,
+            Self::WheelUp => s.mouse_wheel_up,
+            Self::MiddleClick => s.mouse_middle_click,
+            Self::RightClick => s.mouse_right_click,
+            Self::SideBack => s.mouse_side_back,
+            Self::SideForward => s.mouse_side_forward,
         }
     }
 }
@@ -383,31 +387,26 @@ pub fn validate_ng_keyword_input(
                     'u' => 3,
                     'g' => 4,
                     _ => {
-                        return Some(
-                            "正規表現のフラグは i / m / s / u / g のみ使用できます".to_string(),
-                        );
+                        return Some(i18n::t().ng_invalid_regex_flags.to_string());
                     }
                 };
                 if seen_flags[slot] {
-                    return Some(
-                        "正規表現のフラグは i / m / s / u / g のみ使用できます".to_string(),
-                    );
+                    return Some(i18n::t().ng_invalid_regex_flags.to_string());
                 }
                 seen_flags[slot] = true;
             }
             if let Err(err) = validate_safe_regex_pattern(pattern) {
                 if err.contains("1..=256") {
-                    return Some(
-                        "正規表現パターンは 1〜256 文字以内で入力してください".to_string(),
-                    );
+                    return Some(i18n::t().ng_invalid_regex_len.to_string());
                 }
-                return Some(format!("正規表現の構文または複雑度が不正です: {}", err));
+                return Some(format!(
+                    "{}: {}",
+                    i18n::t().ng_invalid_regex_syntax_prefix,
+                    err
+                ));
             }
         } else {
-            return Some(
-                "正規表現は /pattern/flags の形式で入力してください（例: /^C\\d+$/i）"
-                    .to_string(),
-            );
+            return Some(i18n::t().ng_invalid_regex_format.to_string());
         }
     }
 
@@ -417,7 +416,7 @@ pub fn validate_ng_keyword_input(
         .enumerate()
         .any(|(i, k)| Some(i) != editing_index && k.to_lowercase() == trimmed_lower);
     if duplicate {
-        return Some("すでに登録されているキーワードです".to_string());
+        return Some(i18n::t().ng_duplicate_keyword.to_string());
     }
 
     None
