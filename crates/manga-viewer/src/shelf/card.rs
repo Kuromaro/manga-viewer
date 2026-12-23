@@ -325,24 +325,28 @@ fn render_duplicate_badges(db: &DuplicateBadgeInfo, theme: ThemeTokens) -> AnyEl
                 .flex_wrap()
                 .gap(px(4.))
                 .children(db.reasons.iter().map(|reason| {
-                    let (ic, bg, border, fg) = match reason {
+                    let s = i18n::t();
+                    let (ic, bg, border, fg, label) = match reason {
                         DuplicateMatchReason::Size => (
                             IconName::HardDrive,
                             theme.dup_size_bg,
                             theme.dup_size_border,
                             theme.dup_size_text,
+                            s.shelf_dup_reason_size,
                         ),
                         DuplicateMatchReason::Title => (
                             IconName::File,
                             theme.dup_title_bg,
                             theme.dup_title_border,
                             theme.dup_title_text,
+                            s.shelf_dup_reason_title,
                         ),
                         DuplicateMatchReason::Visual => (
                             IconName::BookOpen,
                             theme.dup_visual_bg,
                             theme.dup_visual_border,
                             theme.dup_visual_text,
+                            s.shelf_dup_reason_visual,
                         ),
                     };
                     div()
@@ -361,7 +365,7 @@ fn render_duplicate_badges(db: &DuplicateBadgeInfo, theme: ThemeTokens) -> AnyEl
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(fg)
-                                .child(reason.full_label()),
+                                .child(label),
                         )
                 })),
         )

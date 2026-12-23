@@ -310,6 +310,9 @@ pub struct Strings {
     pub shelf_empty_no_books: &'static str,
     pub shelf_empty_no_matches: &'static str,
     pub shelf_watcher_disabled: &'static str,
+    pub shelf_dup_reason_size: &'static str,
+    pub shelf_dup_reason_title: &'static str,
+    pub shelf_dup_reason_visual: &'static str,
 
     // ── リーダー ──
     pub reader_set_cover_current: &'static str,

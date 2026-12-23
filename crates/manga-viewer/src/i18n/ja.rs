@@ -233,6 +233,9 @@ pub const STRINGS: Strings = Strings {
     shelf_empty_no_books: "対応している書籍・動画ファイルがありません",
     shelf_empty_no_matches: "検索条件に一致する書籍がありません",
     shelf_watcher_disabled: "このフォルダの自動更新は無効です（F5で手動更新）",
+    shelf_dup_reason_size: "サイズ一致",
+    shelf_dup_reason_title: "タイトル一致",
+    shelf_dup_reason_visual: "表紙類似",
 
     // ── リーダー ──
     reader_set_cover_current: "現在のページを表紙に設定",

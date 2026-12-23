@@ -3191,7 +3191,7 @@ dependencies = [
 
 [[package]]
 name = "manga-viewer"
-version = "2.11.0"
+version = "2.11.1"
 dependencies = [
  "embed-resource",
  "fast_image_resize",

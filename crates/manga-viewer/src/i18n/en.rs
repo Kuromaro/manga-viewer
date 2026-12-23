@@ -233,6 +233,9 @@ pub const STRINGS: Strings = Strings {
     shelf_empty_no_books: "No supported book or video files found",
     shelf_empty_no_matches: "No books match your search query",
     shelf_watcher_disabled: "Auto-refresh is disabled for this folder (press F5 to refresh)",
+    shelf_dup_reason_size: "Same size",
+    shelf_dup_reason_title: "Same title",
+    shelf_dup_reason_visual: "Similar cover",
 
     // ── リーダー ──
     reader_set_cover_current: "Set current page as cover",
