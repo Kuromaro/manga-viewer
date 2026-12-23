@@ -169,6 +169,39 @@ fn test_extract_first_image_fast_and_generate_fast_thumbnail() {
 }
 
 #[test]
+fn test_thumbnail_resizes_by_height_preserving_aspect_ratio() {
+    // 横長 PNG（1200x680）を 240x340 指定で生成すると、縦340基準で 600x340 になる
+    let landscape_img = DynamicImage::new_rgb8(1200, 680);
+    let mut landscape_png = Vec::new();
+    landscape_img
+        .write_to(&mut Cursor::new(&mut landscape_png), ImageFormat::Png)
+        .unwrap();
+    let landscape_thumb = MangaArchive::encode_raw_bytes_to_jpeg(landscape_png, 240, 340).unwrap();
+    let landscape_decoded = image::load_from_memory(&landscape_thumb).unwrap();
+    assert_eq!(landscape_decoded.dimensions(), (600, 340));
+
+    // 縦長 PNG（680x1360）を 240x340 指定で生成すると、縦340基準で 170x340 になる
+    let portrait_img = DynamicImage::new_rgb8(680, 1360);
+    let mut portrait_png = Vec::new();
+    portrait_img
+        .write_to(&mut Cursor::new(&mut portrait_png), ImageFormat::Png)
+        .unwrap();
+    let portrait_thumb = MangaArchive::encode_raw_bytes_to_jpeg(portrait_png, 240, 340).unwrap();
+    let portrait_decoded = image::load_from_memory(&portrait_thumb).unwrap();
+    assert_eq!(portrait_decoded.dimensions(), (170, 340));
+
+    // 縦が max_height 以下の横長 JPEG（300x200）は幅が 240 を超えても再エンコードせずパススルーする
+    let small_landscape_img = DynamicImage::new_rgb8(300, 200);
+    let mut small_landscape_jpeg = Vec::new();
+    small_landscape_img
+        .write_to(&mut Cursor::new(&mut small_landscape_jpeg), ImageFormat::Jpeg)
+        .unwrap();
+    let passthrough_thumb =
+        MangaArchive::encode_raw_bytes_to_jpeg(small_landscape_jpeg.clone(), 240, 340).unwrap();
+    assert_eq!(passthrough_thumb, small_landscape_jpeg);
+}
+
+#[test]
 fn test_open_ugoira_archive() {
     let temp_file = NamedTempFile::new().unwrap();
     let file = File::create(temp_file.path()).unwrap();

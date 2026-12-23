@@ -1163,7 +1163,7 @@ impl MangaArchive {
 
         let (width, height) = reader.into_dimensions()?;
         Self::validate_image_dimensions(width, height)?;
-        if format == Some(ImageFormat::Jpeg) && width <= max_width && height <= max_height {
+        if format == Some(ImageFormat::Jpeg) && height <= max_height {
             if let Ok((rgb, _, _)) = Self::decode_to_rgb8(&raw_bytes, format) {
                 let dhash = Self::compute_dhash_from_rgb8(&rgb, width, height);
                 return Ok((raw_bytes, dhash));
@@ -1356,9 +1356,8 @@ impl MangaArchive {
         if src_w == 0 || src_h == 0 || max_width == 0 || max_height == 0 {
             return Err(CoreError::NoValidImages(PathBuf::from("Zero dimension image")));
         }
-        let ratio = (max_width as f64 / src_w as f64)
-            .min(max_height as f64 / src_h as f64)
-            .min(1.0);
+        // 縦サイズ（max_height）を基準にアスペクト比を維持して縮小する（拡大はしない）
+        let ratio = (max_height as f64 / src_h as f64).min(1.0);
         let dst_w = ((src_w as f64 * ratio).round() as u32).max(1);
         let dst_h = ((src_h as f64 * ratio).round() as u32).max(1);
 
