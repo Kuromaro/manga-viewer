@@ -1,8 +1,40 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use gpui::RenderImage;
+use crate::image_util::VisualFrame;
+
+/// フレーム提示タイミング判定結果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameTiming {
+    /// 指定時間だけ待機して提示する
+    Wait(Duration),
+    /// 即座に提示する
+    PresentNow,
+    /// 大幅な遅延のためフレームを破棄して次へ追いつく
+    Drop,
+}
+
+const FRAME_DROP_THRESHOLD: Duration = Duration::from_millis(16);
+const MAX_CONSECUTIVE_DROPS: u32 = 5;
+
+/// 実経過時間と目標 PTS 経過時間から待機・提示・ドロップを判定する
+pub fn classify_frame_timing(
+    elapsed: Duration,
+    target_elapsed: Duration,
+    consecutive_drops: u32,
+) -> FrameTiming {
+    if elapsed < target_elapsed {
+        FrameTiming::Wait(target_elapsed - elapsed)
+    } else if elapsed.saturating_sub(target_elapsed) > FRAME_DROP_THRESHOLD
+        && consecutive_drops < MAX_CONSECUTIVE_DROPS
+    {
+        FrameTiming::Drop
+    } else {
+        FrameTiming::PresentNow
+    }
+}
 
 /// 動画ソース（単体ファイルパス、メモリバイト列、またはアーカイブ内ページ遅延抽出）
 #[derive(Clone)]
@@ -40,7 +72,7 @@ fn resolve_video_source(
 pub enum VideoFrameEvent {
     Frame {
         generation: u64,
-        image: Arc<RenderImage>,
+        image: VisualFrame,
     },
     Error {
         generation: u64,
@@ -69,16 +101,14 @@ impl WmfVideoPlayer {
         std::thread::spawn(move || {
             #[cfg(windows)]
             {
-                let res = resolve_video_source(source, Some(&cancel_flag)).and_then(|resolved| {
-                    win_impl::run_playback_loop(
-                        generation,
-                        resolved,
-                        &cancel_flag,
-                        &pause_flag,
-                        &target_box,
-                        &tx,
-                    )
-                });
+                let res = win_impl::run_playback_loop_auto(
+                    generation,
+                    source,
+                    &cancel_flag,
+                    &pause_flag,
+                    &target_box,
+                    &tx,
+                );
                 if let Err(err) = res {
                     if !cancel_flag.load(Ordering::Relaxed) {
                         let _ = tx.send(VideoFrameEvent::Error {
@@ -145,27 +175,91 @@ mod win_impl {
     use fast_image_resize::{PixelType, ResizeAlg, ResizeOptions, Resizer};
     use image::codecs::jpeg::JpegEncoder;
     use image::{ExtendedColorType, ImageEncoder};
-    use windows::core::{GUID, PCWSTR};
-    use windows::Win32::Foundation::{S_FALSE, S_OK};
+    use windows::core::{Interface, GUID, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK};
+    use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
     use windows::Win32::Media::MediaFoundation::{
-        IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader,
-        MFCreateAttributes, MFCreateMFByteStreamOnStream, MFCreateMediaType,
-        MFCreateSourceReaderFromByteStream, MFCreateSourceReaderFromURL, MFShutdown, MFStartup,
-        MFVideoFormat_RGB32, MFMediaType_Video, MFSTARTUP_NOSOCKET, MF_MT_DEFAULT_STRIDE,
-        MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-        MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-        MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
+        IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
+        IMFSample, IMFSourceReader, MFCreateAttributes, MFCreateDXGIDeviceManager,
+        MFCreateMFByteStreamOnStream, MFCreateMediaType, MFCreateSourceReaderFromByteStream,
+        MFCreateSourceReaderFromURL, MFShutdown, MFStartup, MFVideoFormat_NV12,
+        MFVideoFormat_P010, MFVideoFormat_RGB32, MFMediaType_Video, MFSTARTUP_NOSOCKET,
+        MFVideoArea, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+        MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+        MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+        MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    use windows::Win32::System::Threading::{
+        CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+    };
     use windows::Win32::UI::Shell::SHCreateMemStream;
 
-    use super::{VideoFrameEvent, WmfVideoSource};
-    use crate::image_util::bgra_buffer_to_render_image;
+    use super::{classify_frame_timing, FrameTiming, VideoFrameEvent, WmfVideoSource};
+    use crate::image_util::{bgra_buffer_to_render_image, VisualFrame};
+    use crate::media::gpu_context::{GpuMediaContext, SharedVideoSlot, VideoSharedFormat};
 
     const MAX_RENDER_SIDE: u32 = 1920;
     const MAX_VIDEO_DIMENSION: u32 = 16_384;
     const MAX_VIDEO_PIXELS: u64 = 100_000_000;
+    const VIDEO_RING_SLOT_COUNT: usize = 4;
+
+    /// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` による 1ms 精度待機ヘルパー
+    struct HighResSleeper {
+        timer: Option<HANDLE>,
+    }
+
+    impl HighResSleeper {
+        fn new() -> Self {
+            // SAFETY: 高精度 WaitableTimer を作成。非対応 OS では None にフォールバックする。
+            let timer = unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    None,
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS.0,
+                )
+            }
+            .ok();
+            Self { timer }
+        }
+
+        fn sleep(&self, dur: Duration) {
+            if dur.is_zero() {
+                return;
+            }
+            if let Some(handle) = self.timer {
+                // 相対時間（負値・100ns 単位）
+                let due_100ns = -((dur.as_nanos() / 100).max(1) as i64);
+                // SAFETY: 有効なタイマーハンドルへ相対待機をセットして完了を待つ。
+                let set_ok = unsafe { SetWaitableTimer(handle, &due_100ns, 0, None, None, false) }
+                    .is_ok();
+                if set_ok {
+                    let wait_ms = (dur.as_millis() as u32).saturating_add(16);
+                    unsafe {
+                        let _ = WaitForSingleObject(handle, wait_ms);
+                    }
+                    return;
+                }
+            }
+            std::thread::sleep(dur);
+        }
+    }
+
+    impl Drop for HighResSleeper {
+        fn drop(&mut self) {
+            if let Some(handle) = self.timer.take() {
+                // SAFETY: CreateWaitableTimerExW で取得したハンドルを 1 回だけ解放する。
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+    }
 
     struct ComMfGuard {
         com_initialized: bool,
@@ -397,6 +491,588 @@ mod win_impl {
         }
     }
 
+    /// D3D11VA ハードウェアデコード経路を優先試行し、非対応環境または初回デコード前の失敗時は
+    /// 従来のソフトウェア RGB32 再生ループへシームレスにフォールバックする。
+    /// `ArchivePage` / `File` は必要になるまでバイト列を複製せず、再生中の二重保持を防ぐ。
+    pub fn run_playback_loop_auto(
+        generation: u64,
+        source: WmfVideoSource,
+        cancelled: &AtomicBool,
+        paused: &AtomicBool,
+        target_box: &AtomicU64,
+        tx: &flume::Sender<VideoFrameEvent>,
+    ) -> Result<(), String> {
+        let can_reopen = !matches!(source, WmfVideoSource::Bytes(_));
+        if let Some(gpu) = GpuMediaContext::get_or_init() {
+            if gpu.video_supported {
+                if can_reopen {
+                    let resolved = super::resolve_video_source(source.clone(), Some(cancelled))?;
+                    match run_d3d11va_playback_loop(
+                        generation,
+                        &gpu,
+                        resolved,
+                        cancelled,
+                        paused,
+                        tx,
+                    ) {
+                        Ok(()) => return Ok(()),
+                        Err(D3d11PlaybackError::FallbackToSoftware(_)) => {
+                            if cancelled.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                        }
+                        Err(D3d11PlaybackError::Fatal(msg)) => return Err(msg),
+                    }
+                } else {
+                    match run_d3d11va_playback_loop(
+                        generation,
+                        &gpu,
+                        source,
+                        cancelled,
+                        paused,
+                        tx,
+                    ) {
+                        Ok(()) => return Ok(()),
+                        Err(D3d11PlaybackError::FallbackToSoftware(Some(fallback_src))) => {
+                            if cancelled.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            return run_playback_loop(
+                                generation,
+                                fallback_src,
+                                cancelled,
+                                paused,
+                                target_box,
+                                tx,
+                            );
+                        }
+                        Err(D3d11PlaybackError::FallbackToSoftware(None)) => {
+                            return Err("動画デコーダのフォールバックソースが解放済みです".to_string());
+                        }
+                        Err(D3d11PlaybackError::Fatal(msg)) => return Err(msg),
+                    }
+                }
+            }
+        }
+        let resolved = super::resolve_video_source(source, Some(cancelled))?;
+        run_playback_loop(generation, resolved, cancelled, paused, target_box, tx)
+    }
+
+    enum D3d11PlaybackError {
+        FallbackToSoftware(Option<WmfVideoSource>),
+        Fatal(String),
+    }
+
+    fn align_video_dimension(val: u32, format: VideoSharedFormat) -> u32 {
+        match format {
+            VideoSharedFormat::Nv12 | VideoSharedFormat::P010 => (val + 1) & !1,
+            VideoSharedFormat::Bgra8 => val,
+        }
+    }
+
+    fn create_source_reader_from_source(
+        source: &WmfVideoSource,
+        attrs: &IMFAttributes,
+    ) -> Result<IMFSourceReader, String> {
+        match source {
+            WmfVideoSource::File(path) => {
+                let wide: Vec<u16> = OsStr::new(path)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), attrs) }
+                    .map_err(|e| format!("動画ファイルオープン失敗: {}", e))
+            }
+            WmfVideoSource::Bytes(bytes) => {
+                if u32::try_from(bytes.len()).is_err() {
+                    return Err("メモリ動画サイズが上限を超えています".to_string());
+                }
+                let stream = unsafe { SHCreateMemStream(Some(bytes)) }
+                    .ok_or_else(|| "SHCreateMemStream 失敗".to_string())?;
+                let byte_stream = unsafe { MFCreateMFByteStreamOnStream(&stream) }
+                    .map_err(|e| format!("MFCreateMFByteStreamOnStream 失敗: {}", e))?;
+                unsafe { MFCreateSourceReaderFromByteStream(&byte_stream, attrs) }
+                    .map_err(|e| format!("メモリ動画オープン失敗: {}", e))
+            }
+            WmfVideoSource::ArchivePage { .. } => {
+                Err("未解決のアーカイブ動画ソースです".to_string())
+            }
+        }
+    }
+
+    fn compute_aperture_uv_rect(
+        area: Option<(f32, f32, f32, f32)>,
+        logical_w: u32,
+        logical_h: u32,
+        tex_w: u32,
+        tex_h: u32,
+    ) -> [f32; 4] {
+        if tex_w == 0 || tex_h == 0 {
+            return [0.0, 0.0, 1.0, 1.0];
+        }
+        if let Some((x0, y0, w, h)) = area {
+            if w > 0.0 && h > 0.0 && x0 >= 0.0 && y0 >= 0.0
+                && x0 + w <= tex_w as f32 + 1.0
+                && y0 + h <= tex_h as f32 + 1.0
+            {
+                return [
+                    (x0 / tex_w as f32).clamp(0.0, 1.0),
+                    (y0 / tex_h as f32).clamp(0.0, 1.0),
+                    ((x0 + w) / tex_w as f32).clamp(0.0, 1.0),
+                    ((y0 + h) / tex_h as f32).clamp(0.0, 1.0),
+                ];
+            }
+        }
+        // アパーチャ未設定時でもデコーダ出力がマクロブロック境界でパディングされていれば論理サイズへクロップ
+        if logical_w > 0 && logical_h > 0 && (logical_w < tex_w || logical_h < tex_h) {
+            return [
+                0.0,
+                0.0,
+                (logical_w as f32 / tex_w as f32).clamp(0.0, 1.0),
+                (logical_h as f32 / tex_h as f32).clamp(0.0, 1.0),
+            ];
+        }
+        [0.0, 0.0, 1.0, 1.0]
+    }
+
+    fn read_aperture_uv_rect(
+        media_type: &IMFMediaType,
+        logical_w: u32,
+        logical_h: u32,
+        tex_w: u32,
+        tex_h: u32,
+    ) -> [f32; 4] {
+        let mut area_bytes = [0u8; std::mem::size_of::<MFVideoArea>()];
+        let mut blob_size = 0u32;
+        let ok = unsafe {
+            media_type.GetBlob(
+                &MF_MT_MINIMUM_DISPLAY_APERTURE,
+                &mut area_bytes,
+                Some(&mut blob_size),
+            )
+        }
+        .is_ok();
+        let area = if ok && (blob_size as usize) >= std::mem::size_of::<MFVideoArea>() {
+            // SAFETY: area_bytes は MFVideoArea と同サイズで GetBlob により初期化済み。
+            let raw: MFVideoArea =
+                unsafe { std::ptr::read_unaligned(area_bytes.as_ptr() as *const _) };
+            let x0 = raw.OffsetX.value as f32 + raw.OffsetX.fract as f32 / 65536.0;
+            let y0 = raw.OffsetY.value as f32 + raw.OffsetY.fract as f32 / 65536.0;
+            let w = raw.Area.cx as f32;
+            let h = raw.Area.cy as f32;
+            Some((x0, y0, w, h))
+        } else {
+            None
+        };
+        compute_aperture_uv_rect(area, logical_w, logical_h, tex_w, tex_h)
+    }
+
+    fn classify_color_space(
+        primaries: u32,
+        transfer: u32,
+        nominal_range: u32,
+    ) -> (bool, gpui::WindowsSurfaceColorSpace) {
+        // MFVideoPrimaries_BT2020 = 9, MFVideoTransFunc_2084 = 15, MFNominalRange_0_255 = 1
+        let is_hdr = primaries == 9 && transfer == 15;
+        if is_hdr {
+            let cs = if nominal_range == 1 {
+                gpui::WindowsSurfaceColorSpace::Bt2020PqHdrFull
+            } else {
+                gpui::WindowsSurfaceColorSpace::Bt2020PqHdr
+            };
+            (true, cs)
+        } else if nominal_range == 1 {
+            (false, gpui::WindowsSurfaceColorSpace::Bt709Full)
+        } else {
+            (false, gpui::WindowsSurfaceColorSpace::Bt709Limited)
+        }
+    }
+
+    fn detect_video_color_space(
+        media_type: &IMFMediaType,
+    ) -> Option<(bool, gpui::WindowsSurfaceColorSpace)> {
+        let primaries = unsafe { media_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES) }.ok();
+        let transfer = unsafe { media_type.GetUINT32(&MF_MT_TRANSFER_FUNCTION) }.ok();
+        let nominal_range = unsafe { media_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok();
+        if primaries.is_none() && transfer.is_none() && nominal_range.is_none() {
+            return None;
+        }
+        Some(classify_color_space(
+            primaries.unwrap_or(0),
+            transfer.unwrap_or(0),
+            nominal_range.unwrap_or(2),
+        ))
+    }
+
+    fn run_d3d11va_playback_loop(
+        generation: u64,
+        gpu: &GpuMediaContext,
+        source: WmfVideoSource,
+        cancelled: &AtomicBool,
+        paused: &AtomicBool,
+        tx: &flume::Sender<VideoFrameEvent>,
+    ) -> Result<(), D3d11PlaybackError> {
+        let _guard = ComMfGuard::init().map_err(D3d11PlaybackError::Fatal)?;
+        let mut reset_token = 0u32;
+        let mut dev_mgr_opt: Option<IMFDXGIDeviceManager> = None;
+        if unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut dev_mgr_opt) }.is_err() {
+            return Err(D3d11PlaybackError::FallbackToSoftware(Some(source)));
+        }
+        let Some(dev_mgr) = dev_mgr_opt else {
+            return Err(D3d11PlaybackError::FallbackToSoftware(Some(source)));
+        };
+        if unsafe { dev_mgr.ResetDevice(&gpu.device, reset_token) }.is_err() {
+            return Err(D3d11PlaybackError::FallbackToSoftware(Some(source)));
+        }
+
+        let mut attrs_opt: Option<IMFAttributes> = None;
+        if unsafe { MFCreateAttributes(&mut attrs_opt, 3) }.is_err() {
+            return Err(D3d11PlaybackError::FallbackToSoftware(Some(source)));
+        }
+        let Some(attrs) = attrs_opt else {
+            return Err(D3d11PlaybackError::FallbackToSoftware(Some(source)));
+        };
+        let attrs_ok = unsafe {
+            attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &dev_mgr).is_ok()
+                && attrs
+                    .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
+                    .is_ok()
+                && attrs
+                    .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+                    .is_ok()
+        };
+        if !attrs_ok {
+            return Err(D3d11PlaybackError::FallbackToSoftware(Some(source)));
+        }
+
+        let reader = match create_source_reader_from_source(&source, &attrs) {
+            Ok(r) => r,
+            Err(_) => return Err(D3d11PlaybackError::FallbackToSoftware(Some(source))),
+        };
+        // `File` / `ArchivePage` は再オープン可能なため即解放し、`Bytes` のみ初回フレーム送出まで保持してフォールバックに備える
+        let mut fallback_source = if matches!(source, WmfVideoSource::Bytes(_)) {
+            Some(source)
+        } else {
+            None
+        };
+
+        let native_type = unsafe {
+            reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
+        }
+        .map_err(|_| D3d11PlaybackError::FallbackToSoftware(fallback_source.take()))?;
+        let (prefer_hdr, mut color_space) = detect_video_color_space(&native_type)
+            .unwrap_or((false, gpui::WindowsSurfaceColorSpace::Bt709Limited));
+
+        let chosen_format = if prefer_hdr {
+            if set_reader_subtype(&reader, &MFVideoFormat_P010).is_ok() {
+                VideoSharedFormat::P010
+            } else {
+                color_space = gpui::WindowsSurfaceColorSpace::Bt709Limited;
+                set_reader_subtype(&reader, &MFVideoFormat_NV12)
+                    .map_err(|_| D3d11PlaybackError::FallbackToSoftware(fallback_source.take()))?;
+                VideoSharedFormat::Nv12
+            }
+        } else {
+            set_reader_subtype(&reader, &MFVideoFormat_NV12)
+                .map_err(|_| D3d11PlaybackError::FallbackToSoftware(fallback_source.take()))?;
+            VideoSharedFormat::Nv12
+        };
+
+        let mut current_type = unsafe {
+            reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+        }
+        .map_err(|_| D3d11PlaybackError::FallbackToSoftware(fallback_source.take()))?;
+        let (mut width, mut height, _) = read_video_geometry(&reader)
+            .map_err(|_| D3d11PlaybackError::FallbackToSoftware(fallback_source.take()))?;
+        let mut uv_rect = read_aperture_uv_rect(&current_type, width, height, width, height);
+        let mut media_type_dirty = false;
+
+        let mut ring: Vec<SharedVideoSlot> = gpu
+            .create_video_ring_slots(width, height, chosen_format, VIDEO_RING_SLOT_COUNT)
+            .map_err(|_| D3d11PlaybackError::FallbackToSoftware(fallback_source.take()))?;
+        let mut ring_idx = 0usize;
+
+        let sleeper = HighResSleeper::new();
+        let mut base_wall: Option<Instant> = None;
+        let mut base_pts_100ns: Option<i64> = None;
+        let mut decoded_in_cycle = false;
+        let mut sent_any_frame = false;
+        let mut consecutive_drops = 0u32;
+
+        while !cancelled.load(Ordering::Relaxed) {
+            if !gpu.is_device_alive() {
+                return Err(D3d11PlaybackError::FallbackToSoftware(fallback_source.take()));
+            }
+            if paused.load(Ordering::Relaxed) {
+                base_wall = None;
+                base_pts_100ns = None;
+                consecutive_drops = 0;
+                sleeper.sleep(Duration::from_millis(50));
+                continue;
+            }
+
+            let mut flags: u32 = 0;
+            let mut timestamp_100ns: i64 = 0;
+            let mut sample_opt: Option<IMFSample> = None;
+            unsafe {
+                reader.ReadSample(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut timestamp_100ns),
+                    Some(&mut sample_opt),
+                )
+            }
+            .map_err(|e| {
+                if !sent_any_frame {
+                    D3d11PlaybackError::FallbackToSoftware(fallback_source.take())
+                } else {
+                    D3d11PlaybackError::Fatal(format!("ReadSample 失敗: {}", e))
+                }
+            })?;
+
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+                let geom = read_video_geometry(&reader).map_err(|e| {
+                    if !sent_any_frame {
+                        D3d11PlaybackError::FallbackToSoftware(fallback_source.take())
+                    } else {
+                        D3d11PlaybackError::Fatal(e)
+                    }
+                })?;
+                width = geom.0;
+                height = geom.1;
+                if let Ok(cur_mt) = unsafe {
+                    reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+                } {
+                    if let Some((is_hdr, cs)) = detect_video_color_space(&cur_mt) {
+                        if (chosen_format == VideoSharedFormat::P010 && is_hdr)
+                            || (chosen_format == VideoSharedFormat::Nv12 && !is_hdr)
+                        {
+                            color_space = cs;
+                        }
+                    }
+                    current_type = cur_mt;
+                }
+                // パディング付きテクスチャでの二重再確保を避けるため、実テクスチャ寸法確認時に反映する
+                media_type_dirty = true;
+            }
+
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                if !decoded_in_cycle {
+                    if !sent_any_frame {
+                        return Err(D3d11PlaybackError::FallbackToSoftware(
+                            fallback_source.take(),
+                        ));
+                    }
+                    return Err(D3d11PlaybackError::Fatal(
+                        "再生可能な動画フレームがありません".to_string(),
+                    ));
+                }
+                let pos = PROPVARIANT::from(0i64);
+                if unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pos) }.is_err() {
+                    break;
+                }
+                base_wall = None;
+                base_pts_100ns = None;
+                decoded_in_cycle = false;
+                consecutive_drops = 0;
+                continue;
+            }
+
+            let Some(sample) = sample_opt else {
+                continue;
+            };
+
+            // 高精度ペーシング＆フレームドロップ判定（コピー前に判定して GPU 帯域も節約）
+            let mut drop_frame = false;
+            let mut broke_for_pause = false;
+            if let (Some(bw), Some(bp)) = (base_wall, base_pts_100ns) {
+                if timestamp_100ns < bp || timestamp_100ns.saturating_sub(bp) > 10 * 10_000_000 {
+                    base_wall = Some(Instant::now());
+                    base_pts_100ns = Some(timestamp_100ns);
+                    consecutive_drops = 0;
+                } else {
+                    let delta_100ns = timestamp_100ns.saturating_sub(bp).max(0) as u64;
+                    let target_elapsed = Duration::from_micros(delta_100ns / 10);
+                    loop {
+                        if cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if paused.load(Ordering::Relaxed) {
+                            broke_for_pause = true;
+                            break;
+                        }
+                        match classify_frame_timing(bw.elapsed(), target_elapsed, consecutive_drops)
+                        {
+                            FrameTiming::Wait(wait_dur) => {
+                                sleeper.sleep(wait_dur.min(Duration::from_millis(25)));
+                            }
+                            FrameTiming::Drop => {
+                                drop_frame = true;
+                                consecutive_drops += 1;
+                                break;
+                            }
+                            FrameTiming::PresentNow => {
+                                consecutive_drops = 0;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                base_wall = Some(Instant::now());
+                base_pts_100ns = Some(timestamp_100ns);
+            }
+
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            if broke_for_pause {
+                base_wall = None;
+                base_pts_100ns = None;
+                continue;
+            }
+            if drop_frame {
+                decoded_in_cycle = true;
+                continue;
+            }
+
+            let media_buf: IMFMediaBuffer = unsafe { sample.GetBufferByIndex(0) }
+                .map_err(|_| D3d11PlaybackError::FallbackToSoftware(fallback_source.take()))?;
+            let dxgi_buf: IMFDXGIBuffer = media_buf
+                .cast()
+                .map_err(|_| D3d11PlaybackError::FallbackToSoftware(fallback_source.take()))?;
+            let mut raw_tex_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            unsafe { dxgi_buf.GetResource(&ID3D11Texture2D::IID, &mut raw_tex_ptr) }
+                .map_err(|_| D3d11PlaybackError::FallbackToSoftware(fallback_source.take()))?;
+            if raw_tex_ptr.is_null() {
+                return Err(D3d11PlaybackError::FallbackToSoftware(fallback_source.take()));
+            }
+            // SAFETY: GetResource が AddRef 済み ID3D11Texture2D ポインタを返したことを検証済み。
+            let src_tex: ID3D11Texture2D = unsafe { ID3D11Texture2D::from_raw(raw_tex_ptr) };
+            let subresource = unsafe { dxgi_buf.GetSubresourceIndex() }.unwrap_or(0);
+
+            // テクスチャ実フォーマット・実寸法（NV12/P010 は偶数アライメント後）を検証し必要時のみリングを更新
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_tex.GetDesc(&mut src_desc) };
+            if src_desc.Format != chosen_format.dxgi_format() {
+                let msg = format!(
+                    "デコーダ出力フォーマット不一致: expected={:?}, actual={:?}",
+                    chosen_format.dxgi_format(),
+                    src_desc.Format
+                );
+                return Err(if !sent_any_frame {
+                    D3d11PlaybackError::FallbackToSoftware(fallback_source.take())
+                } else {
+                    D3d11PlaybackError::Fatal(msg)
+                });
+            }
+            let target_w = align_video_dimension(src_desc.Width.max(1), chosen_format);
+            let target_h = align_video_dimension(src_desc.Height.max(1), chosen_format);
+            let size_changed = ring[0].width != target_w || ring[0].height != target_h;
+            if size_changed {
+                ring = gpu
+                    .create_video_ring_slots(target_w, target_h, chosen_format, VIDEO_RING_SLOT_COUNT)
+                    .map_err(|e| {
+                        if !sent_any_frame {
+                            D3d11PlaybackError::FallbackToSoftware(fallback_source.take())
+                        } else {
+                            D3d11PlaybackError::Fatal(e)
+                        }
+                    })?;
+                ring_idx = 0;
+            }
+            if size_changed || media_type_dirty {
+                uv_rect = read_aperture_uv_rect(&current_type, width, height, target_w, target_h);
+                media_type_dirty = false;
+            }
+
+            // UI 表示中やチャネル滞留中のスロットを上書きしないよう、未使用スロットのみ選択する
+            let Some(rel_idx) = (0..ring.len())
+                .find(|&off| ring[(ring_idx + off) % ring.len()].is_available_for_write())
+            else {
+                consecutive_drops += 1;
+                decoded_in_cycle = true;
+                continue;
+            };
+            let chosen_idx = (ring_idx + rel_idx) % ring.len();
+            ring_idx = (chosen_idx + 1) % ring.len();
+            let active_slot = &ring[chosen_idx];
+            let copied = active_slot
+                .try_copy_from_subresource(&gpu.context, &src_tex, subresource, None, 16)
+                .map_err(|e| {
+                    if !sent_any_frame {
+                        D3d11PlaybackError::FallbackToSoftware(fallback_source.take())
+                    } else {
+                        D3d11PlaybackError::Fatal(e)
+                    }
+                })?;
+            if !copied {
+                consecutive_drops += 1;
+                decoded_in_cycle = true;
+                continue;
+            }
+
+            decoded_in_cycle = true;
+            sent_any_frame = true;
+            fallback_source = None;
+
+            let display_w = ((uv_rect[2] - uv_rect[0]) * active_slot.width as f32)
+                .round()
+                .max(1.0) as u32;
+            let display_h = ((uv_rect[3] - uv_rect[1]) * active_slot.height as f32)
+                .round()
+                .max(1.0) as u32;
+            let frame = VisualFrame::GpuSurface {
+                handle: active_slot.handle.clone(),
+                params: gpui::WindowsSurfaceParams {
+                    uv_rect,
+                    transform_flags: 0,
+                    format: chosen_format.surface_format(),
+                    color_space,
+                    filter: gpui::WindowsSurfaceFilter::Linear,
+                    opacity: 1.0,
+                    checkerboard_mode: 0,
+                },
+                width: display_w,
+                height: display_h,
+            };
+            if tx
+                .send(VideoFrameEvent::Frame {
+                    generation,
+                    image: frame,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn set_reader_subtype(reader: &IMFSourceReader, subtype: &GUID) -> Result<(), String> {
+        let out_type: IMFMediaType =
+            unsafe { MFCreateMediaType() }.map_err(|e| format!("MFCreateMediaType 失敗: {}", e))?;
+        unsafe {
+            out_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| format!("MAJOR_TYPE 設定失敗: {}", e))?;
+            out_type
+                .SetGUID(&MF_MT_SUBTYPE, subtype)
+                .map_err(|e| format!("SUBTYPE 設定失敗: {}", e))?;
+            reader
+                .SetCurrentMediaType(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    None,
+                    &out_type,
+                )
+                .map_err(|e| format!("SetCurrentMediaType 失敗: {}", e))?;
+        }
+        Ok(())
+    }
+
     pub fn run_playback_loop(
         generation: u64,
         source: WmfVideoSource,
@@ -528,7 +1204,7 @@ mod win_impl {
             if tx
                 .send(VideoFrameEvent::Frame {
                     generation,
-                    image: render_img,
+                    image: VisualFrame::CpuImage(render_img),
                 })
                 .is_err()
             {
@@ -642,6 +1318,84 @@ mod win_impl {
                 downscale_bgra_if_needed(width, height, bgra.clone(), 160, 80, &mut resizer);
             assert_eq!((nw, nh), (width, height));
             assert_eq!(same, bgra);
+        }
+
+        #[test]
+        fn classify_frame_timing_handles_wait_present_drop_and_cap() {
+            use super::super::{classify_frame_timing, FrameTiming};
+
+            // 予定時刻より前なら差分だけ待機
+            assert_eq!(
+                classify_frame_timing(Duration::from_millis(10), Duration::from_millis(16), 0),
+                FrameTiming::Wait(Duration::from_millis(6))
+            );
+            // 予定時刻ちょうど〜16ms以内の遅れは即提示
+            assert_eq!(
+                classify_frame_timing(Duration::from_millis(16), Duration::from_millis(16), 0),
+                FrameTiming::PresentNow
+            );
+            assert_eq!(
+                classify_frame_timing(Duration::from_millis(32), Duration::from_millis(16), 0),
+                FrameTiming::PresentNow
+            );
+            // 16ms超の遅れはドロップ
+            assert_eq!(
+                classify_frame_timing(Duration::from_millis(33), Duration::from_millis(16), 0),
+                FrameTiming::Drop
+            );
+            // 連続ドロップ上限到達時はブラックアウト防止で提示へ倒す
+            assert_eq!(
+                classify_frame_timing(Duration::from_millis(100), Duration::from_millis(16), 5),
+                FrameTiming::PresentNow
+            );
+        }
+
+        #[test]
+        fn align_video_dimension_aligns_yuv_formats_to_even() {
+            assert_eq!(align_video_dimension(1919, VideoSharedFormat::Nv12), 1920);
+            assert_eq!(align_video_dimension(1080, VideoSharedFormat::Nv12), 1080);
+            assert_eq!(align_video_dimension(1081, VideoSharedFormat::P010), 1082);
+            assert_eq!(align_video_dimension(1919, VideoSharedFormat::Bgra8), 1919);
+        }
+
+        #[test]
+        fn compute_aperture_uv_rect_handles_crop_and_padding_fallback() {
+            // 明示アパーチャあり（1920x1088 テクスチャ中 1920x1080）
+            let uv = compute_aperture_uv_rect(Some((0.0, 0.0, 1920.0, 1080.0)), 1920, 1080, 1920, 1088);
+            assert_eq!(uv[0], 0.0);
+            assert_eq!(uv[1], 0.0);
+            assert_eq!(uv[2], 1.0);
+            assert!((uv[3] - 1080.0 / 1088.0).abs() < 1e-6);
+
+            // アパーチャなしでも logical_h < tex_h ならパディング除去へフォールバック
+            let fallback = compute_aperture_uv_rect(None, 1920, 1080, 1920, 1088);
+            assert_eq!(fallback, uv);
+
+            // 一致時はフルレンジ
+            assert_eq!(
+                compute_aperture_uv_rect(None, 1920, 1080, 1920, 1080),
+                [0.0, 0.0, 1.0, 1.0]
+            );
+        }
+
+        #[test]
+        fn classify_color_space_distinguishes_sdr_hdr_and_range() {
+            assert_eq!(
+                classify_color_space(9, 15, 2),
+                (true, gpui::WindowsSurfaceColorSpace::Bt2020PqHdr)
+            );
+            assert_eq!(
+                classify_color_space(9, 15, 1),
+                (true, gpui::WindowsSurfaceColorSpace::Bt2020PqHdrFull)
+            );
+            assert_eq!(
+                classify_color_space(1, 5, 1),
+                (false, gpui::WindowsSurfaceColorSpace::Bt709Full)
+            );
+            assert_eq!(
+                classify_color_space(1, 5, 2),
+                (false, gpui::WindowsSurfaceColorSpace::Bt709Limited)
+            );
         }
     }
 }

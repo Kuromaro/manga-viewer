@@ -1,6 +1,6 @@
 [package]
 name = "manga-viewer"
-version = "2.11.4"
+version = "2.12.0"
 edition = "2021"
 description = "Fast, lightweight native Windows manga and comic viewer built with Rust and GPUI"
 authors = ["Kuromaro"]
@@ -23,9 +23,14 @@ serde = { version = "1.0", features = ["derive"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",

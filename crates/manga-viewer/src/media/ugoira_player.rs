@@ -3,11 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::RenderImage;
 use manga_core::{MangaArchive, UgoiraMetadata};
 use parking_lot::Mutex;
 
-use crate::image_util::decode_bytes_to_render_image_fitted;
+use crate::image_util::{decode_bytes_to_visual_frame, probe_image_dimensions, VisualFrame};
 use crate::ui::image_cache::TextureGcQueue;
 
 const MAX_UGOIRA_FRAMES: usize = 2_000;
@@ -19,7 +18,7 @@ pub enum UgoiraEvent {
     FrameReady {
         generation: u64,
         index: usize,
-        image: Arc<RenderImage>,
+        image: VisualFrame,
     },
     Completed {
         generation: u64,
@@ -101,8 +100,9 @@ impl UgoiraLoader {
                 return;
             }
             let first_page_index = meta.frames[0].page_index;
-            let first_image = match decode_bytes_to_render_image_fitted(&first_bytes, target_box) {
-                Ok(img) => img,
+            // ヘッダ寸法から先に予算縮小サイズを算出し、第1フレームの二重デコード・二重 GPU 転送を防ぐ
+            let (first_w_u32, first_h_u32) = match probe_image_dimensions(&first_bytes) {
+                Ok(dim) => dim,
                 Err(e) => {
                     if !cancel_flag.load(Ordering::Relaxed) {
                         let _ = tx.send(UgoiraEvent::Error {
@@ -113,8 +113,6 @@ impl UgoiraLoader {
                     return;
                 }
             };
-            // 第1フレームの寸法とユニークフレーム数から推定メモリ使用量を算出し、予算超過時は縮小する
-            let first_sz = first_image.size(0);
             let unique_pages = {
                 let mut seen = std::collections::HashSet::with_capacity(meta.frames.len());
                 for f in &meta.frames {
@@ -122,13 +120,13 @@ impl UgoiraLoader {
                 }
                 seen.len() as u64
             };
-            let first_w = first_sz.width.0.max(1) as u64;
-            let first_h = first_sz.height.0.max(1) as u64;
+            let first_w = first_w_u32.max(1) as u64;
+            let first_h = first_h_u32.max(1) as u64;
             let est_bytes = first_w
                 .saturating_mul(first_h)
                 .saturating_mul(4)
                 .saturating_mul(unique_pages.max(1));
-            let effective_box = if est_bytes > MAX_UGOIRA_TOTAL_BYTES {
+            let (effective_box, gpu_cap_box) = if est_bytes > MAX_UGOIRA_TOTAL_BYTES {
                 let scale = (MAX_UGOIRA_TOTAL_BYTES as f64 / est_bytes as f64).sqrt();
                 let budget_w = ((first_w as f64) * scale)
                     .floor()
@@ -138,30 +136,34 @@ impl UgoiraLoader {
                     .floor()
                     .max(1.0)
                     .min(UGOIRA_DOWNSCALE_SIDE as f64) as u32;
-                Some(match target_box {
+                let cpu_box = Some(match target_box {
                     Some((tw, th)) => (tw.min(budget_w), th.min(budget_h)),
                     None => (budget_w, budget_h),
-                })
+                });
+                (cpu_box, Some((budget_w, budget_h)))
             } else {
-                target_box
+                (target_box, None)
             };
-            let first_image = if let Some((bw, bh)) = effective_box {
-                if first_sz.width.0 as u32 > bw || first_sz.height.0 as u32 > bh {
-                    decode_bytes_to_render_image_fitted(&first_bytes, Some((bw, bh)))
-                        .unwrap_or(first_image)
-                } else {
-                    first_image
-                }
-            } else {
-                first_image
-            };
+            let first_image =
+                match decode_bytes_to_visual_frame(&first_bytes, effective_box, gpu_cap_box) {
+                    Ok(img) => img,
+                    Err(e) => {
+                        if !cancel_flag.load(Ordering::Relaxed) {
+                            let _ = tx.send(UgoiraEvent::Error {
+                                generation,
+                                message: format!("うごイラデコードエラー: {}", e),
+                            });
+                        }
+                        return;
+                    }
+                };
             if cancel_flag.load(Ordering::Relaxed) {
                 return;
             }
-            let shared_cache: Mutex<HashMap<usize, Arc<RenderImage>>> = Mutex::new(HashMap::new());
+            let shared_cache: Mutex<HashMap<usize, VisualFrame>> = Mutex::new(HashMap::new());
             shared_cache
                 .lock()
-                .insert(first_page_index, Arc::clone(&first_image));
+                .insert(first_page_index, first_image.clone());
             if tx
                 .send(UgoiraEvent::FrameReady {
                     generation,
@@ -240,8 +242,11 @@ impl UgoiraLoader {
                                 break;
                             }
 
-                            let image =
-                                match decode_bytes_to_render_image_fitted(&bytes, effective_box) {
+                            let image = match decode_bytes_to_visual_frame(
+                                &bytes,
+                                effective_box,
+                                gpu_cap_box,
+                            ) {
                                 Ok(img) => img,
                                 Err(e) => {
                                     if !cancel_ref.load(Ordering::Relaxed)
@@ -260,7 +265,7 @@ impl UgoiraLoader {
                             {
                                 break;
                             }
-                            cache_ref.lock().insert(page_idx, Arc::clone(&image));
+                            cache_ref.lock().insert(page_idx, image.clone());
 
                             if tx_ref
                                 .send(UgoiraEvent::FrameReady {
@@ -300,7 +305,7 @@ impl Drop for UgoiraLoader {
 pub struct UgoiraPlayerState {
     pub generation: u64,
     delays: Vec<Duration>,
-    frames: Vec<Option<Arc<RenderImage>>>,
+    frames: Vec<Option<VisualFrame>>,
     decoded_count: usize,
     pub current_idx: usize,
     pub is_complete: bool,
@@ -368,8 +373,16 @@ impl UgoiraPlayerState {
         self.decoded_count
     }
 
-    pub fn current_image(&self) -> Option<Arc<RenderImage>> {
+    pub fn current_image(&self) -> Option<VisualFrame> {
         self.frames.get(self.current_idx).and_then(|o| o.clone())
+    }
+
+    /// 保持している GPU サーフェスの中にデバイスロスト等で無効化されたフレームがあるか判定する
+    pub fn has_stale_gpu_frame(&self) -> bool {
+        self.frames
+            .iter()
+            .flatten()
+            .any(|f| !f.is_valid_for_current_device())
     }
 
     pub fn current_delay(&self) -> Option<Duration> {
@@ -380,15 +393,15 @@ impl UgoiraPlayerState {
     pub fn insert_frame(
         &mut self,
         index: usize,
-        image: Arc<RenderImage>,
+        image: VisualFrame,
         gc: &TextureGcQueue,
     ) -> bool {
         let Some(slot) = self.frames.get_mut(index) else {
-            gc.push(image);
+            image.retire(gc);
             return false;
         };
         if let Some(prev) = slot.replace(image) {
-            gc.push(prev);
+            prev.retire(gc);
         } else {
             self.decoded_count += 1;
         }
@@ -457,7 +470,9 @@ impl UgoiraPlayerState {
         if let Some(loader) = self.loader.take() {
             loader.cancel();
         }
-        gc.push_all(self.frames.drain(..).flatten());
+        for frame in self.frames.drain(..).flatten() {
+            frame.retire(gc);
+        }
         self.delays.clear();
         self.decoded_count = 0;
         self.current_idx = 0;
@@ -469,18 +484,15 @@ impl UgoiraPlayerState {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::Duration;
 
-    use gpui::RenderImage;
-
-    use crate::image_util::bgra_buffer_to_render_image;
+    use crate::image_util::{bgra_buffer_to_render_image, VisualFrame};
     use crate::ui::image_cache::TextureGcQueue;
 
     use super::{AdvanceOutcome, UgoiraPlayerState};
 
-    fn dummy_frame() -> Arc<RenderImage> {
-        bgra_buffer_to_render_image(1, 1, vec![0, 0, 0, 255]).unwrap()
+    fn dummy_frame() -> VisualFrame {
+        VisualFrame::CpuImage(bgra_buffer_to_render_image(1, 1, vec![0, 0, 0, 255]).unwrap())
     }
 
     #[test]

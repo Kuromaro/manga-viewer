@@ -1,29 +1,25 @@
-use std::sync::Arc;
-
 use gpui::*;
 use manga_core::ImageDimension;
 
 use super::hud::{fit_size_in_half_stage, fit_size_in_stage};
 use super::ReaderView;
 use crate::i18n;
+use crate::image_util::VisualFrame;
 
 impl ReaderView {
     pub(super) fn resolve_page_dimension(
         &self,
         page_idx: usize,
-        render_img: &Arc<RenderImage>,
+        frame: &VisualFrame,
     ) -> Option<ImageDimension> {
         if let Some(dim) = self.dimensions.get(page_idx).copied().flatten() {
             if dim.width > 0 && dim.height > 0 {
                 return Some(dim);
             }
         }
-        let sz = render_img.size(0);
-        if sz.width.0 > 0 && sz.height.0 > 0 {
-            Some(ImageDimension::new(sz.width.0 as u32, sz.height.0 as u32))
-        } else {
-            None
-        }
+        frame
+            .dimensions()
+            .map(|(w, h)| ImageDimension::new(w, h))
     }
 
     pub(super) fn render_single_page_slot(
@@ -34,43 +30,24 @@ impl ReaderView {
     ) -> AnyElement {
         if self.video_page_idx == Some(page_idx) {
             if let Some(frame) = self.video_frame.clone() {
-                let sz = frame.size(0);
-                let fitted = fit_size_in_stage(
-                    sz.width.0.max(0) as f32,
-                    sz.height.0.max(0) as f32,
-                    stage_w,
-                    stage_h,
-                );
+                let fitted = frame
+                    .dimensions()
+                    .and_then(|(w, h)| fit_size_in_stage(w as f32, h as f32, stage_w, stage_h));
                 return match fitted {
-                    Some((w, h)) => img(frame)
-                        .w(px(w))
-                        .h(px(h))
-                        .object_fit(ObjectFit::Fill)
-                        .flex_shrink_0()
-                        .into_any_element(),
-                    None => img(frame)
-                        .size_full()
-                        .object_fit(ObjectFit::Contain)
-                        .into_any_element(),
+                    Some((w, h)) => frame.render_sized(w, h, ObjectFit::Fill),
+                    None => frame.render_full(ObjectFit::Contain),
                 };
             }
             return self.render_loading_or_video_msg(page_idx, true);
         }
 
-        if let Some(render_img) = self.page_cache.get(&page_idx) {
+        if let Some(frame) = self.page_cache.get(&page_idx).cloned() {
             let fitted = self
-                .resolve_page_dimension(page_idx, &render_img)
+                .resolve_page_dimension(page_idx, &frame)
                 .and_then(|d| fit_size_in_stage(d.width as f32, d.height as f32, stage_w, stage_h));
             match fitted {
-                Some((w, h)) => img(render_img)
-                    .w(px(w))
-                    .h(px(h))
-                    .flex_shrink_0()
-                    .into_any_element(),
-                None => img(render_img)
-                    .size_full()
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element(),
+                Some((w, h)) => frame.render_sized(w, h, ObjectFit::Contain),
+                None => frame.render_full(ObjectFit::Contain),
             }
         } else {
             self.render_loading_or_video_msg(page_idx, false)
@@ -91,23 +68,15 @@ impl ReaderView {
                     fit_size_in_half_stage(dim.width as f32, dim.height as f32, stage_w, stage_h)
                 });
                 return match fitted {
-                    Some((w, h)) => img(frame)
-                        .w(px(w))
-                        .h(px(h))
-                        .object_fit(ObjectFit::Contain)
-                        .flex_shrink_0()
-                        .into_any_element(),
-                    None => img(frame)
-                        .size_full()
-                        .object_fit(ObjectFit::Contain)
-                        .into_any_element(),
+                    Some((w, h)) => frame.render_sized(w, h, ObjectFit::Contain),
+                    None => frame.render_full(ObjectFit::Contain),
                 };
             }
             return self.render_loading_or_video_msg(page_idx, true);
         }
 
-        if let Some(render_img) = self.page_cache.get(&page_idx) {
-            let dim_opt = self.resolve_page_dimension(page_idx, &render_img);
+        if let Some(frame) = self.page_cache.get(&page_idx).cloned() {
+            let dim_opt = self.resolve_page_dimension(page_idx, &frame);
             if let Some((fw, fh)) = target_frame {
                 // 細幅右ページフレーム内：高さ合わせで右（ページ右端・左開き反対側）寄せ描画
                 let scaled_w = dim_opt
@@ -122,13 +91,7 @@ impl ReaderView {
                     .justify_end()
                     .overflow_hidden()
                     .flex_shrink_0()
-                    .child(
-                        img(render_img)
-                            .w(px(scaled_w))
-                            .h(px(fh))
-                            .object_fit(ObjectFit::Contain)
-                            .flex_shrink_0(),
-                    )
+                    .child(frame.render_sized(scaled_w, fh, ObjectFit::Contain))
                     .into_any_element();
             }
 
@@ -136,17 +99,10 @@ impl ReaderView {
                 if let Some((w, h)) =
                     fit_size_in_half_stage(dim.width as f32, dim.height as f32, stage_w, stage_h)
                 {
-                    return img(render_img)
-                        .w(px(w))
-                        .h(px(h))
-                        .flex_shrink_0()
-                        .into_any_element();
+                    return frame.render_sized(w, h, ObjectFit::Contain);
                 }
             }
-            img(render_img)
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .into_any_element()
+            frame.render_full(ObjectFit::Contain)
         } else {
             self.render_loading_or_video_msg(page_idx, false)
         }

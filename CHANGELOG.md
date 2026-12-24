@@ -4,6 +4,41 @@
 
 ## [Unreleased]
 
+## [v2.12.0] - 2026-12-25
+
+### ✨ 新機能・パフォーマンス改善 (`manga-core` `v5.5.2` 据え置き)
+- **フォーク版 GPUI (`Kuromaro/gpui`) による Windows D3D11 共有テクスチャ描画 (`PaintSurface`) の実装**:
+  - `gpui` / `gpui_renderer_d3d11` (`v0.3.0`) のフォーク版（`https://github.com/Kuromaro/gpui.git`）を `[patch.crates-io]`（コミット `9daf730b` 固定）で導入し、Windows でも DXGI 共有 NT ハンドル＋`IDXGIKeyedMutex` 経由の外部 D3D11 テクスチャを GPUI シーンの通常レイヤー（半透明 HUD・モーダル・`WindowControlArea` と同一 Z 順合成）として描画できるようになりました。
+  - 専用 HLSL シェーダー（`surface_vs` / `surface_ps`、SRV スロット `t4` / `t5`）により、角丸・クリップ・UV クロップ・回転/反転・縮小時の 4×4 Mitchell フィルタ・NV12/P010 YUV→RGB 変換・ST.2084 PQ HDR→ACES トーンマッピング・市松模様背景合成に対応しました。
+  - 共有リソースは `Weak<()>` 生存トークンにより自動回収され、デバイスロスト復旧時にもキャッシュが安全に再構築されます。
+- **静止画・うごイラの GPU テクスチャ描画移行と省メモリ化**:
+  - アプリ側専用の `ID3D11Device`（`GpuMediaContext`: GPUI と同一アダプタ LUID、`BGRA_SUPPORT | VIDEO_SUPPORT` + `ID3D11Multithread` 保護）を導入し、静止画・うごイラを元解像度 RGBA8 共有テクスチャとして直接アップロードする共通 `VisualFrame` 経路を実装しました。
+  - ウィンドウリサイズ・表示モード切替時の CPU 再デコード・再リサイズおよび全画素 `RGBA→BGRA` スワップを撤廃し、ヘッドレス E2E テストや非対応環境では従来 CPU `RenderImage` 経路へ自動フォールバックします。
+  - 高解像度漫画閲覧時のメモリ膨張を抑えるため、`page_cache` に枚数上限（24 枚）に加えて推定 **256 MiB** のバイト予算上限（現在表示中ページは保護）を導入し、アップロード時の一時複製（`to_rgba8` → `into_rgba8`）も削減しました。
+- **動画 D3D11VA ハードウェアデコード＆4K/60fps ゼロコピー映像パイプライン**:
+  - Windows Media Foundation（`IMFSourceReader`）に `IMFDXGIDeviceManager`（D3D11VA）を接続し、トリプルバッファ共有リング（NV12 / P010）経由で GPU 内ゼロコピー転送を行う再生経路を追加しました。
+  - GPU 経路では `MAX_RENDER_SIDE = 1920` 上限を撤廃し、アパーチャ領域（`MF_MT_MINIMUM_DISPLAY_APERTURE`）の UV クロップおよび 10bit HDR（BT.2020 PQ）→ SDR トーンマッピングに対応しました。
+  - `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` による高精度ペーシングと遅延フレームドロップ制御（連続ドロップ上限ガード付き）を実装しました。非対応環境では従来ソフトウェア RGB32 経路へ自動フォールバックします。
+
+### 🐛 バグ修正
+- **書庫内動画再生時のメモリ二重保持を解消**:
+  - `run_playback_loop_auto` で `source.clone()` により書庫内動画バイト列（最大 200 MB）を再生中ずっと保持していた問題を修正し、`ArchivePage` / `File` はフォールバック時のみ再オープンするよう変更しました。
+- **奇数寸法動画のリングバッファ再確保ループを修正**:
+  - NV12 / P010 の偶数アライメント後サイズでテクスチャ寸法を比較するよう修正し、フォーマット変更時の `current_type` 更新漏れも解消しました。
+- **コードレビュー指摘事項の修正**:
+  - D3D11VA 共有リングバッファ（4 スロット化）で使用中スロットを上書きしないよう `WindowsSurfaceHandle::is_unique()` による空き判定を追加しました。
+  - デバイスロスト復旧後に古い世代の `GpuSurface` が `page_cache`・`video_frame`・`ugoira_state` に残って空白表示になる問題を修正しました。
+  - D3D11VA 初回フレーム前のフォーマット/リング再確保/コピー失敗をソフトウェアフォールバックへ倒すよう修正し、`Bytes` 経路の早期 drop によるデッドフォールバックも解消しました。
+  - アパーチャ未設定時のマクロブロックパディング領域露出防止、`Surface::paint` の `uv_rect`/回転考慮、HDR フルレンジ（`Bt2020PqHdrFull`）・Mitchell クランプ境界補正、`WAIT_ABANDONED` 時の `ReleaseSync(0)`＋再オープン、256 MiB 予算に基づく先読み抑制、うごイラ第1フレームのヘッダ寸法先読みによる二重デコード解消を行いました。
+
+### 🧪 テスト
+- フォーク側 `gpui_renderer_d3d11` に、実 GPU 上で共有 `RGBA8` / `NV12` / `P010`（BT.2020 PQ HDR）描画・`uv_rect` クロップ・90 度回転・角丸・半透明 `Quad` 合成・`content_mask` クリップ・自動解放を検証する `render_to_image` テストを追加しました。
+- `manga-viewer` に `classify_frame_timing_handles_wait_present_drop_and_cap`、`align_video_dimension_aligns_yuv_formats_to_even`、`compute_aperture_uv_rect_handles_crop_and_padding_fallback`、`classify_color_space_distinguishes_sdr_hdr_and_range`、`retain_page_cache_enforces_byte_budget_and_protects_current_pages` を追加しました。
+
+### 🔧 依存関係・ライセンス同期
+- `windows = "0.62"` の features に `Win32_Graphics_Direct3D`, `Win32_Graphics_Direct3D11`, `Win32_Graphics_Dxgi`, `Win32_Graphics_Dxgi_Common`, `Win32_Security` を追加しました（新規外部クレート追加 0 件）。
+- `settings/licenses.rs` の `gpui` / `gpui_renderer_d3d11` / `windows` 表記を実構成に同期しました。
+
 ## [v2.11.4] - 2026-12-24
 
 ### 🧪 テスト基盤・品質改善 (`manga-core` `v5.5.2`)

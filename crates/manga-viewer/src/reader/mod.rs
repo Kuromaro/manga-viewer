@@ -18,7 +18,7 @@ use manga_core::{
 use parking_lot::Mutex;
 
 use crate::i18n;
-use crate::image_util::{dynamic_image_to_render_image_fitted, pack_target_box};
+use crate::image_util::{dynamic_image_to_visual_frame, pack_target_box, VisualFrame};
 use crate::input_bindings::{
     format_key_display, resolve_mouse_button_action, resolve_reader_key_action,
     resolve_wheel_action, ReaderAction,
@@ -32,13 +32,15 @@ use crate::reader::hud::{
     BottomHudProps, HudAction, HudButtonId, TopBarProps,
 };
 use crate::reader::loader::load_book_settings_from_store;
-use crate::ui::image_cache::{ManagedImageCache, TextureGcQueue};
+use crate::ui::image_cache::TextureGcQueue;
 use crate::ui::theme::ThemeTokens;
 
 const PREFETCH_AHEAD: usize = 4;
 const PREFETCH_BEHIND: usize = 2;
 const PREFETCH_WORKER_COUNT: usize = 3;
 const PAGE_CACHE_LIMIT: usize = 24;
+/// リーダーのページキャッシュ推定バイト予算上限（高解像度漫画でのメモリ膨張防止: 256 MiB）
+const PAGE_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const HUD_EDGE_ZONE_PX: f32 = 76.0;
 const KEY_REPEAT_THROTTLE_MS: u64 = 85;
 const WHEEL_COOLDOWN_MS: u64 = 75;
@@ -56,9 +58,42 @@ struct PrefetchJob {
 }
 
 enum PageLoadOutcome {
-    Loaded(Arc<RenderImage>, Option<ImageDimension>, Option<(u32, u32)>),
+    Loaded(VisualFrame, Option<ImageDimension>, Option<(u32, u32)>),
     Failed(String),
     Skipped,
+}
+
+fn retain_page_cache_by_distance(
+    cache: &mut HashMap<usize, VisualFrame>,
+    gc: &TextureGcQueue,
+    max_keep: usize,
+    max_bytes: u64,
+    anchor: usize,
+    protected: &[usize],
+) {
+    let mut keys: Vec<usize> = cache.keys().copied().collect();
+    // 現在表示中のページを先頭に保護し、それ以外はアンカーからの距離順で保持判定する
+    keys.sort_by_key(|&p| (!protected.contains(&p), p.abs_diff(anchor)));
+
+    let mut kept_count = 0usize;
+    let mut kept_bytes = 0u64;
+    let mut evict = Vec::new();
+    for k in keys {
+        let is_protected = protected.contains(&k);
+        let bytes = cache.get(&k).map_or(0, VisualFrame::estimated_bytes);
+        if is_protected || (kept_count < max_keep && kept_bytes.saturating_add(bytes) <= max_bytes)
+        {
+            kept_count += 1;
+            kept_bytes = kept_bytes.saturating_add(bytes);
+        } else {
+            evict.push(k);
+        }
+    }
+    for k in evict {
+        if let Some(frame) = cache.remove(&k) {
+            frame.retire(gc);
+        }
+    }
 }
 
 type PageLoadResult = (u64, usize, PageLoadOutcome);
@@ -99,7 +134,7 @@ pub struct ReaderView {
     spreads: Vec<PageSpread>,
     current_spread_idx: usize,
 
-    page_cache: ManagedImageCache<usize>,
+    page_cache: HashMap<usize, VisualFrame>,
     page_cache_phys_size: HashMap<usize, Option<(u32, u32)>>,
     stage_phys_size: (u32, u32),
     resize_debounce_gen: Arc<AtomicU64>,
@@ -123,7 +158,7 @@ pub struct ReaderView {
     // 動画再生状態
     video_player: Option<WmfVideoPlayer>,
     video_gen: u64,
-    video_frame: Option<Arc<RenderImage>>,
+    video_frame: Option<VisualFrame>,
     video_page_idx: Option<usize>,
     video_error: Option<String>,
     video_target_box: Arc<AtomicU64>,
@@ -201,8 +236,7 @@ impl ReaderView {
                     }
                     let mut res = job.archive.decode_page(job.page_idx).map(|dyn_img| {
                         let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
-                        let render_img =
-                            dynamic_image_to_render_image_fitted(dyn_img, job.target_box);
+                        let render_img = dynamic_image_to_visual_frame(dyn_img, job.target_box);
                         (render_img, Some(dim), job.target_box)
                     });
                     if res.is_err() && gen_ref.load(Ordering::SeqCst) == job.gen_id {
@@ -211,7 +245,7 @@ impl ReaderView {
                             res = job.archive.decode_page(job.page_idx).map(|dyn_img| {
                                 let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
                                 let render_img =
-                                    dynamic_image_to_render_image_fitted(dyn_img, job.target_box);
+                                    dynamic_image_to_visual_frame(dyn_img, job.target_box);
                                 (render_img, Some(dim), job.target_box)
                             });
                         }
@@ -234,7 +268,7 @@ impl ReaderView {
                     .update(cx, |view, cx| {
                         if view.generation.load(Ordering::SeqCst) != gen_id {
                             if let PageLoadOutcome::Loaded(img, _, _) = res {
-                                view.gc.push(img);
+                                img.retire(&view.gc);
                             }
                             return;
                         }
@@ -242,7 +276,10 @@ impl ReaderView {
                         match res {
                             PageLoadOutcome::Loaded(img, dim_opt, target_box) => {
                                 view.page_errors.remove(&page_idx);
-                                view.page_cache.insert(page_idx, img);
+                                let is_gpu = img.is_gpu();
+                                if let Some(prev) = view.page_cache.insert(page_idx, img) {
+                                    prev.retire(&view.gc);
+                                }
                                 view.page_cache_phys_size.insert(page_idx, target_box);
                                 if let Some(dim) = dim_opt {
                                     view.record_fallback_dimension(dim);
@@ -254,11 +291,22 @@ impl ReaderView {
                                     }
                                 }
                                 let anchor = view.current_anchor_page();
-                                view.page_cache
-                                    .retain_by_distance(PAGE_CACHE_LIMIT, |&p| p.abs_diff(anchor));
+                                let protected = view
+                                    .spreads
+                                    .get(view.current_spread_idx)
+                                    .map(|s| s.page_indices())
+                                    .unwrap_or_default();
+                                retain_page_cache_by_distance(
+                                    &mut view.page_cache,
+                                    &view.gc,
+                                    PAGE_CACHE_LIMIT,
+                                    PAGE_CACHE_MAX_BYTES,
+                                    anchor,
+                                    &protected,
+                                );
                                 view.page_cache_phys_size
                                     .retain(|&p, _| view.page_cache.contains_key(&p));
-                                if target_box != view.target_box_for_page(page_idx) {
+                                if !is_gpu && target_box != view.target_box_for_page(page_idx) {
                                     view.sync_media_or_prefetch();
                                 }
                             }
@@ -318,10 +366,10 @@ impl ReaderView {
                                                 needs_notify = true;
                                             }
                                         } else {
-                                            view.gc.push(image);
+                                            image.retire(&view.gc);
                                         }
                                     } else {
-                                        view.gc.push(image);
+                                        image.retire(&view.gc);
                                     }
                                 }
                                 UgoiraEvent::Completed { generation } => {
@@ -400,13 +448,11 @@ impl ReaderView {
                         match ev {
                             VideoFrameEvent::Frame { generation, image } => {
                                 if view.video_player.is_none() || generation != view.video_gen {
-                                    view.gc.push(image);
+                                    image.retire(&view.gc);
                                     return;
                                 }
-                                let sz = image.size(0);
-                                if sz.width.0 > 0 && sz.height.0 > 0 {
-                                    let dim =
-                                        ImageDimension::new(sz.width.0 as u32, sz.height.0 as u32);
+                                if let Some((w, h)) = image.dimensions() {
+                                    let dim = ImageDimension::new(w, h);
                                     view.record_fallback_dimension(dim);
                                     if let Some(vp) = view.video_page_idx {
                                         if let Some(slot) = view.dimensions.get_mut(vp) {
@@ -417,7 +463,7 @@ impl ReaderView {
                                     }
                                 }
                                 if let Some(prev) = view.video_frame.replace(image) {
-                                    view.gc.push(prev);
+                                    prev.retire(&view.gc);
                                 }
                                 view.video_error = None;
                             }
@@ -460,7 +506,7 @@ impl ReaderView {
             anchor_page: None,
             spreads: Vec::new(),
             current_spread_idx: 0,
-            page_cache: ManagedImageCache::new(PAGE_CACHE_LIMIT, gc),
+            page_cache: HashMap::new(),
             page_cache_phys_size: HashMap::new(),
             stage_phys_size: (0, 0),
             resize_debounce_gen,
@@ -614,7 +660,7 @@ impl ReaderView {
                         archive.decode_page(0).ok().map(|dyn_img| {
                             let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
                             (
-                                dynamic_image_to_render_image_fitted(dyn_img, open_target_box),
+                                dynamic_image_to_visual_frame(dyn_img, open_target_box),
                                 dim,
                                 open_target_box,
                             )
@@ -629,7 +675,7 @@ impl ReaderView {
             let _ = this.update(cx, |view, cx| {
                 if open_req_ref.load(Ordering::SeqCst) != req_id {
                     if let Ok((_, _, Some((img, _, _)))) = open_res {
-                        view.gc.push(img);
+                        img.retire(&view.gc);
                     }
                     return;
                 }
@@ -674,7 +720,9 @@ impl ReaderView {
                             if let Some(slot) = view.dimensions.get_mut(0) {
                                 *slot = Some(dim0);
                             }
-                            view.page_cache.insert(0, img0);
+                            if let Some(prev) = view.page_cache.insert(0, img0) {
+                                prev.retire(&view.gc);
+                            }
                             view.page_cache_phys_size.insert(0, box0);
                         }
 
@@ -718,6 +766,58 @@ impl ReaderView {
         .detach();
     }
 
+    pub(super) fn recover_stale_gpu_frames_if_needed(&mut self) {
+        let stale_pages: Vec<usize> = self
+            .page_cache
+            .iter()
+            .filter_map(|(&idx, frame)| {
+                if !frame.is_valid_for_current_device() {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !stale_pages.is_empty() {
+            for idx in stale_pages {
+                if let Some(frame) = self.page_cache.remove(&idx) {
+                    frame.retire(&self.gc);
+                }
+                self.page_cache_phys_size.remove(&idx);
+            }
+            self.sync_media_or_prefetch();
+        }
+        if let Some(frame) = self.video_frame.as_ref() {
+            if !frame.is_valid_for_current_device() {
+                if let Some(prev) = self.video_frame.take() {
+                    prev.retire(&self.gc);
+                }
+            }
+        }
+        let ugoira_stale = self
+            .ugoira_state
+            .as_ref()
+            .is_some_and(UgoiraPlayerState::has_stale_gpu_frame);
+        if ugoira_stale {
+            if let Some(archive) = self.archive.clone() {
+                if let Some(meta) = archive.ugoira_metadata().cloned() {
+                    let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(mut old) = self.ugoira_state.take() {
+                        old.stop(&self.gc);
+                    }
+                    let ugoira_box = self.current_stage_target_box();
+                    self.ugoira_state = Some(UgoiraPlayerState::new_loading(
+                        gen_id,
+                        archive,
+                        meta,
+                        ugoira_box,
+                        self.ugoira_tx.clone(),
+                    ));
+                }
+            }
+        }
+    }
+
     pub fn close_book(&mut self) {
         self.is_reader_active.store(false, Ordering::SeqCst);
         self.open_req_gen.fetch_add(1, Ordering::SeqCst);
@@ -753,7 +853,9 @@ impl ReaderView {
                 });
             }
         }
-        self.page_cache.clear();
+        for (_, frame) in self.page_cache.drain() {
+            frame.retire(&self.gc);
+        }
         self.page_cache_phys_size.clear();
         self.loading_pages.clear();
         self.page_errors.clear();
@@ -786,7 +888,7 @@ impl ReaderView {
             p.stop();
         }
         if let Some(prev) = self.video_frame.take() {
-            self.gc.push(prev);
+            prev.retire(&self.gc);
         }
         self.video_page_idx = None;
         self.video_error = None;
@@ -1220,7 +1322,7 @@ impl ReaderView {
             return true;
         };
         spread.page_indices().into_iter().any(|p| {
-            self.page_cache.peek(&p).is_some() || self.page_errors.contains_key(&p)
+            self.page_cache.contains_key(&p) || self.page_errors.contains_key(&p)
         })
     }
 
@@ -1284,6 +1386,7 @@ impl Render for ReaderView {
         let phys_w = (stage_w * scale_factor).round().max(0.0) as u32;
         let phys_h = (stage_h * scale_factor).round().max(0.0) as u32;
         self.update_stage_phys_size((phys_w, phys_h), cx);
+        self.recover_stale_gpu_frames_if_needed();
 
         let book_title = self
             .book_path
@@ -1341,20 +1444,12 @@ impl Render for ReaderView {
                 .into_any_element()
         } else if let Some(ugoira) = &self.ugoira_state {
             if let Some(img_frame) = ugoira.current_image() {
-                let sz = img_frame.size(0);
-                let fitted = fit_size_in_stage(
-                    sz.width.0.max(0) as f32,
-                    sz.height.0.max(0) as f32,
-                    stage_w,
-                    stage_h,
-                );
+                let fitted = img_frame
+                    .dimensions()
+                    .and_then(|(w, h)| fit_size_in_stage(w as f32, h as f32, stage_w, stage_h));
                 let img_el = match fitted {
-                    Some((w, h)) => img(img_frame)
-                        .w(px(w))
-                        .h(px(h))
-                        .object_fit(ObjectFit::Fill)
-                        .flex_shrink_0(),
-                    None => img(img_frame).size_full().object_fit(ObjectFit::Contain),
+                    Some((w, h)) => img_frame.render_sized(w, h, ObjectFit::Fill),
+                    None => img_frame.render_full(ObjectFit::Contain),
                 };
                 div()
                     .relative()
@@ -1759,5 +1854,49 @@ impl Render for ReaderView {
                     },
                 ))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::retain_page_cache_by_distance;
+    use crate::image_util::{bgra_buffer_to_render_image, VisualFrame};
+    use crate::ui::image_cache::TextureGcQueue;
+
+    fn dummy_visual(w: u32, h: u32) -> VisualFrame {
+        let len = (w as usize) * (h as usize) * 4;
+        VisualFrame::CpuImage(bgra_buffer_to_render_image(w, h, vec![0u8; len]).unwrap())
+    }
+
+    #[test]
+    fn retain_page_cache_enforces_byte_budget_and_protects_current_pages() {
+        let gc = TextureGcQueue::new();
+        let mut cache = HashMap::new();
+        // 100x100 RGBA8 = 40,000 bytes / 枚。予算 90,000 bytes なら保護外含め最大 2 枚まで残る
+        cache.insert(0, dummy_visual(100, 100));
+        cache.insert(5, dummy_visual(100, 100));
+        cache.insert(6, dummy_visual(100, 100));
+        cache.insert(10, dummy_visual(100, 100));
+
+        retain_page_cache_by_distance(&mut cache, &gc, 24, 90_000, 5, &[5, 6]);
+        assert!(cache.contains_key(&5));
+        assert!(cache.contains_key(&6));
+        assert!(!cache.contains_key(&0));
+        assert!(!cache.contains_key(&10));
+        assert_eq!(gc.pending_len(), 2);
+
+        // 保護対象だけで予算を超えていても、表示中ページは退避しない
+        let gc2 = TextureGcQueue::new();
+        let mut cache2 = HashMap::new();
+        cache2.insert(2, dummy_visual(100, 100));
+        cache2.insert(3, dummy_visual(100, 100));
+        cache2.insert(4, dummy_visual(100, 100));
+        retain_page_cache_by_distance(&mut cache2, &gc2, 24, 50_000, 2, &[2, 3]);
+        assert!(cache2.contains_key(&2));
+        assert!(cache2.contains_key(&3));
+        assert!(!cache2.contains_key(&4));
+        assert_eq!(gc2.pending_len(), 1);
     }
 }

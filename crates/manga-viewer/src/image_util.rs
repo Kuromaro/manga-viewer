@@ -3,10 +3,120 @@ use std::sync::Arc;
 
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use gpui::RenderImage;
+use gpui::{img, px, AnyElement, IntoElement, ObjectFit, RenderImage, Styled, StyledImage};
 use image::{DynamicImage, Frame, ImageBuffer, ImageReader, Limits, Rgba};
 use manga_core::{MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS};
 use smallvec::SmallVec;
+
+use crate::ui::image_cache::TextureGcQueue;
+
+/// GPU 共有テクスチャ（ゼロコピー）と従来 CPU `RenderImage` を統一的に扱う描画フレーム。
+#[derive(Clone)]
+pub enum VisualFrame {
+    #[cfg(windows)]
+    GpuSurface {
+        handle: gpui::WindowsSurfaceHandle,
+        params: gpui::WindowsSurfaceParams,
+        width: u32,
+        height: u32,
+    },
+    CpuImage(Arc<RenderImage>),
+}
+
+impl VisualFrame {
+    #[inline]
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        match self {
+            #[cfg(windows)]
+            Self::GpuSurface { width, height, .. } if *width > 0 && *height > 0 => {
+                Some((*width, *height))
+            }
+            #[cfg(windows)]
+            Self::GpuSurface { .. } => None,
+            Self::CpuImage(img) => {
+                let sz = img.size(0);
+                if sz.width.0 > 0 && sz.height.0 > 0 {
+                    Some((sz.width.0 as u32, sz.height.0 as u32))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_gpu(&self) -> bool {
+        match self {
+            #[cfg(windows)]
+            Self::GpuSurface { .. } => true,
+            Self::CpuImage(_) => false,
+        }
+    }
+
+    /// 現在の D3D11 デバイス世代で描画可能か（デバイスロスト後の古いサーフェスでないか）を返す。
+    #[inline]
+    pub fn is_valid_for_current_device(&self) -> bool {
+        match self {
+            #[cfg(windows)]
+            Self::GpuSurface { handle, .. } => handle.is_valid_for_current_device(),
+            Self::CpuImage(_) => true,
+        }
+    }
+
+    /// このフレームが保持する推定ピクセルバイト数（RGBA8 / BGRA8 相当）
+    #[inline]
+    pub fn estimated_bytes(&self) -> u64 {
+        match self.dimensions() {
+            Some((w, h)) => (w as u64).saturating_mul(h as u64).saturating_mul(4),
+            None => 0,
+        }
+    }
+
+    /// 破棄時に CPU `RenderImage` であれば `TextureGcQueue` へ積む。GPU サーフェスは `Drop` で自動回収される。
+    pub fn retire(self, gc: &TextureGcQueue) {
+        if let Self::CpuImage(img) = self {
+            gc.push(img);
+        }
+    }
+
+    /// 指定サイズ・フィットモードで GPUI 要素を構築する。
+    pub fn render_sized(&self, w: f32, h: f32, object_fit: ObjectFit) -> AnyElement {
+        match self {
+            #[cfg(windows)]
+            Self::GpuSurface { handle, params, .. } => {
+                gpui::windows_surface(handle.clone(), *params)
+                    .w(px(w))
+                    .h(px(h))
+                    .object_fit(object_fit)
+                    .flex_shrink_0()
+                    .into_any_element()
+            }
+            Self::CpuImage(render_img) => img(Arc::clone(render_img))
+                .w(px(w))
+                .h(px(h))
+                .object_fit(object_fit)
+                .flex_shrink_0()
+                .into_any_element(),
+        }
+    }
+
+    /// 親コンテナいっぱいにフィットさせて GPUI 要素を構築する。
+    pub fn render_full(&self, object_fit: ObjectFit) -> AnyElement {
+        match self {
+            #[cfg(windows)]
+            Self::GpuSurface { handle, params, .. } => {
+                gpui::windows_surface(handle.clone(), *params)
+                    .size_full()
+                    .object_fit(object_fit)
+                    .into_any_element()
+            }
+            Self::CpuImage(render_img) => img(Arc::clone(render_img))
+                .size_full()
+                .object_fit(object_fit)
+                .into_any_element(),
+        }
+    }
+}
 
 const MAX_IMAGE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -145,6 +255,117 @@ pub fn decode_bytes_to_render_image_fitted(
         ));
     }
     Ok(dynamic_image_to_render_image_fitted(img, target_box))
+}
+
+/// `DynamicImage` を可能な限り GPU 共有テクスチャ（元解像度・CPU スワップ/縮小なし）へ変換し、
+/// 未初期化環境（ヘッドレス E2E 等）では `target_box` 縮小付き CPU `RenderImage` へフォールバックする。
+pub fn dynamic_image_to_visual_frame(
+    img: DynamicImage,
+    target_box: Option<(u32, u32)>,
+) -> VisualFrame {
+    #[cfg(windows)]
+    {
+        if let Some(gpu) = crate::media::gpu_context::GpuMediaContext::get_or_init() {
+            // `into_rgba8()` で既に RGBA8 の場合の一時複製を避ける
+            let rgba = img.into_rgba8();
+            let (w, h) = rgba.dimensions();
+            if let Ok(handle) = gpu.upload_rgba8_shared(w, h, rgba.as_raw()) {
+                return VisualFrame::GpuSurface {
+                    handle,
+                    params: gpui::WindowsSurfaceParams {
+                        format: gpui::WindowsSurfaceFormat::Rgba8Unorm,
+                        color_space: gpui::WindowsSurfaceColorSpace::Srgb,
+                        filter: gpui::WindowsSurfaceFilter::Mitchell,
+                        ..Default::default()
+                    },
+                    width: w,
+                    height: h,
+                };
+            }
+            return VisualFrame::CpuImage(dynamic_image_to_render_image_fitted(
+                DynamicImage::ImageRgba8(rgba),
+                target_box,
+            ));
+        }
+    }
+    VisualFrame::CpuImage(dynamic_image_to_render_image_fitted(img, target_box))
+}
+
+/// 画像ヘッダのみを読み取り、フルデコード前に寸法 `(width, height)` を検証・取得する。
+pub fn probe_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let (w, h) = reader.into_dimensions().map_err(|e| e.to_string())?;
+    if w == 0 || h == 0 {
+        return Err("画像寸法が 0 です".to_string());
+    }
+    if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
+        return Err(format!("画像寸法が上限を超えています: {}x{}", w, h));
+    }
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(format!("画像画素数が上限を超えています: {}x{}", w, h));
+    }
+    Ok((w, h))
+}
+
+/// エンコード済み画像バイト列を `VisualFrame` へデコードする（GPU 優先・CPU フォールバック）。
+/// `gpu_cap_box` はうごイラ等の VRAM 予算上限時のみ指定し、通常静止画では `None`（元解像度アップロード）。
+pub fn decode_bytes_to_visual_frame(
+    bytes: &[u8],
+    cpu_target_box: Option<(u32, u32)>,
+    gpu_cap_box: Option<(u32, u32)>,
+) -> Result<VisualFrame, String> {
+    // デコード前にヘッダから寸法・総画素数上限を確認し、巨大画像の無駄な展開を防ぐ
+    let _ = probe_image_dimensions(bytes)?;
+
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
+
+    let img = reader.decode().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        if let Some(gpu) = crate::media::gpu_context::GpuMediaContext::get_or_init() {
+            let mut rgba = img.into_rgba8();
+            if let Some((max_w, max_h)) = gpu_cap_box {
+                if let Some((dst_w, dst_h)) =
+                    compute_downscale_target(rgba.width(), rgba.height(), max_w, max_h)
+                {
+                    rgba = resize_rgba_mitchell(rgba, dst_w, dst_h);
+                }
+            }
+            let (w, h) = rgba.dimensions();
+            if let Ok(handle) = gpu.upload_rgba8_shared(w, h, rgba.as_raw()) {
+                return Ok(VisualFrame::GpuSurface {
+                    handle,
+                    params: gpui::WindowsSurfaceParams {
+                        format: gpui::WindowsSurfaceFormat::Rgba8Unorm,
+                        color_space: gpui::WindowsSurfaceColorSpace::Srgb,
+                        filter: gpui::WindowsSurfaceFilter::Mitchell,
+                        ..Default::default()
+                    },
+                    width: w,
+                    height: h,
+                });
+            }
+            return Ok(VisualFrame::CpuImage(dynamic_image_to_render_image_fitted(
+                DynamicImage::ImageRgba8(rgba),
+                cpu_target_box,
+            )));
+        }
+    }
+    let _ = gpu_cap_box;
+    Ok(VisualFrame::CpuImage(dynamic_image_to_render_image_fitted(
+        img,
+        cpu_target_box,
+    )))
 }
 
 /// 既に BGRA32 配列で並んでいる生バッファ（Media Foundation 出力等）から `RenderImage` を生成する。

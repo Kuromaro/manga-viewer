@@ -172,21 +172,48 @@ impl ReaderView {
             self.stop_video();
         }
 
-        // 静止画ページの有界プール先読みデコード
+        // 静止画ページの有界プール先読みデコード（バイト予算超過によるスラッシングを防止）
         let current_pages = spread.page_indices();
         let current_set: HashSet<usize> = current_pages.iter().copied().collect();
         let min_p = current_pages.iter().copied().min().unwrap_or(0);
         let max_p = current_pages.iter().copied().max().unwrap_or(0);
 
-        let mut targets = current_pages;
+        let mut planned_bytes: u64 = 0;
+        let estimate_page_bytes = |page_idx: usize| -> u64 {
+            if let Some(frame) = self.page_cache.get(&page_idx) {
+                return frame.estimated_bytes();
+            }
+            if let Some(Some(dim)) = self.dimensions.get(page_idx) {
+                return (dim.width as u64)
+                    .saturating_mul(dim.height as u64)
+                    .saturating_mul(4);
+            }
+            0
+        };
+
+        let mut targets = Vec::new();
+        for p in current_pages {
+            planned_bytes = planned_bytes.saturating_add(estimate_page_bytes(p));
+            targets.push(p);
+        }
         for offset in 1..=PREFETCH_AHEAD {
             let p = max_p + offset;
             if p < self.total_pages {
+                let est = estimate_page_bytes(p);
+                if planned_bytes.saturating_add(est) > super::PAGE_CACHE_MAX_BYTES {
+                    break;
+                }
+                planned_bytes = planned_bytes.saturating_add(est);
                 targets.push(p);
             }
         }
         for offset in 1..=PREFETCH_BEHIND {
             if let Some(p) = min_p.checked_sub(offset) {
+                let est = estimate_page_bytes(p);
+                if planned_bytes.saturating_add(est) > super::PAGE_CACHE_MAX_BYTES {
+                    break;
+                }
+                planned_bytes = planned_bytes.saturating_add(est);
                 targets.push(p);
             }
         }
@@ -195,8 +222,14 @@ impl ReaderView {
         let prefetch_gen = self.prefetch_gen.fetch_add(1, Ordering::SeqCst) + 1;
         for page_idx in targets {
             let desired_box = self.target_box_for_page(page_idx);
-            let is_cached_fresh = self.page_cache.contains_key(&page_idx)
-                && self.page_cache_phys_size.get(&page_idx).copied() == Some(desired_box);
+            let is_cached_fresh = if let Some(cached) = self.page_cache.get(&page_idx) {
+                // デバイスロスト復旧後の古い世代サーフェスは再デコードし、有効な GPU サーフェスはリサイズ時も再利用
+                cached.is_valid_for_current_device()
+                    && (cached.is_gpu()
+                        || self.page_cache_phys_size.get(&page_idx).copied() == Some(desired_box))
+            } else {
+                false
+            };
             if is_cached_fresh || self.loading_pages.contains(&page_idx) {
                 continue;
             }

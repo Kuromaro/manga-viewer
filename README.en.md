@@ -24,8 +24,8 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 - **7z (`.7z`) / CB7 (`.cb7`)**: Pure Rust extraction via `sevenz-rust2` (cover-first priority in solid archives, cancellation-friendly zapping, AES-256 / Bzip2 / PPMd support).
 - **EPUB (`.epub`)**: Parses OPF manifests and spine order to display embedded images in the correct reading sequence.
 - **PDF (`.pdf`)**: Pure Rust direct image stream extraction via `lopdf` (supports `/Rotate`, `/Indexed`, CMYK, `/SMask` alpha compositing, empty-password decryption, and two-pass low-memory thumbnail extraction for large PDFs).
-- **Video files (`.mp4`, `.m4v`, `.webm`)**: Inline auto-loop playback via Windows Media Foundation (WMF) for both standalone files and videos inside archives. Thumbnail generation prefers Pure Rust decoding (VP8 / VP9 / H.264) and falls back to WMF capture when needed.
-- **pixiv Ugoira (`animation.json` / `ugoira.json`)**: Starts smooth auto-loop playback immediately with first-frame-first decoding and multithreaded parallel streaming.
+- **Video files (`.mp4`, `.m4v`, `.webm`)**: Inline auto-loop playback (video-only; audio and seek bar UI are not yet supported) via Windows Media Foundation (WMF) for both standalone files and videos inside archives. Prefers D3D11VA hardware decoding with zero-copy shared textures for 4K/60fps and 10-bit HDR (PQ-to-SDR tone mapping) playback with high-resolution pacing and frame dropping, automatically falling back to software RGB32 playback when unavailable. Thumbnail generation prefers Pure Rust decoding (VP8 / VP9 / H.264) and falls back to WMF capture when needed.
+- **pixiv Ugoira (`animation.json` / `ugoira.json`)**: Starts smooth auto-loop playback immediately with first-frame-first decoding, multithreaded parallel streaming, and GPU shared-texture rendering.
 
 ### 3. Smart Library Management, Search & Duplicate Detection
 - **Windows natural sorting (`StrCmpLogicalW`) & instant in-memory re-sorting**: Matches Windows Explorer ordering and re-sorts immediately without rescanning.
@@ -37,7 +37,7 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 ### 4. Comfortable Reading UI & Layout
 - **Seamless center-gutter spread stage & front-matter detection**: Automatically displays covers and landscape pages singly, and pads narrow right-side pages on the right edge. Supports `S` (advance 1 page), `V` (toggle spread / single page), and `T` (set current page as cover), saved per book.
 - **Floating island pill HUD**: Top header bar unified with the shelf header (with fullscreen and close buttons) and bottom floating pill HUD (monospace page counter, RTL seek bar, settings flyout, tooltips with shortcuts), auto-hiding cursor while reading, and fast 85ms key-repeat page turning.
-- **High-quality Mitchell physical-size downsampling**: Downsamples still images, ugoira, and video frames to the stage's physical pixel dimensions using Mitchell resampling to reduce moiré on high-resolution pages.
+- **Zero-copy GPU rendering & Mitchell downsampling (256 MiB budget)**: Renders still images, ugoira, and video frames via D3D11 shared textures (`PaintSurface`) and HLSL shaders for physical-size Mitchell resampling and HDR-to-SDR tone mapping without re-decoding on resize or view-mode toggle. A 256 MiB page-cache byte budget keeps memory usage bounded even for high-resolution comics.
 
 ### 5. Customization, About & Security
 - **Native Windows 11 look (Mica / Mica Alt & integrated custom titlebar)**: Integrates the titlebar into the shelf header with native window dragging, Snap Layouts, and caption buttons. Choose between **Mica**, **Mica Alt**, or **Solid** backgrounds for the shelf (the reader stays pure black for focused reading).
@@ -128,7 +128,7 @@ Download either package from the GitHub **Releases** page:
 
 ## 🛠️ Tech Stack
 
-- **UI Framework**: `gpui 0.3.0` / `gpui_platform` (native DirectX 11 / DirectWrite rendering)
+- **UI Framework**: `gpui 0.3.0` (fork: `Kuromaro/gpui`) / `gpui_renderer_d3d11` / `gpui_platform` (native DirectX 11 / shared-texture `PaintSurface` / DirectWrite rendering)
 - **Core Engine (Rust / `manga-core`)**:
   - `redb` / `sha2`: Pure Rust embedded KVS for single-file cache, settings, and metadata persistence
   - `memmap2`: Zero-copy virtual memory mapping
