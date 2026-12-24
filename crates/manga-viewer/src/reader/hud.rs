@@ -289,6 +289,7 @@ pub struct TopBarProps {
     pub fullscreen_key: Option<String>,
     pub is_fullscreen: bool,
     pub is_maximized: bool,
+    pub close_own_window: std::sync::Arc<dyn Fn() + Send + Sync>,
 }
 
 /// 上部ガラス調バー（左: 本棚へ戻る、中央: 書籍タイトル、右: 全画面切替・ウィンドウ制御）を描画する。
@@ -306,6 +307,7 @@ pub fn render_top_bar(
         fullscreen_key,
         is_fullscreen,
         is_maximized,
+        close_own_window,
     } = props;
 
     let fs_icon = if is_fullscreen {
@@ -353,6 +355,7 @@ pub fn render_top_bar(
                 .child(
                     div()
                         .id("hud-back-btn")
+                        .debug_selector(|| "hud-back-btn".to_string())
                         .w(px(TOP_BAR_BTN_HEIGHT_PX))
                         .h(px(TOP_BAR_BTN_HEIGHT_PX))
                         .flex_shrink_0()
@@ -426,8 +429,8 @@ pub fn render_top_bar(
                 )
                 .child(div().w(px(1.)).h(px(18.)).flex_shrink_0().bg(theme.border))
                 .child(if is_fullscreen {
-                    render_fullscreen_close_control(theme, |_, _| {
-                        crate::platform::windows::close_own_window();
+                    render_fullscreen_close_control(theme, move |_, _| {
+                        (close_own_window)();
                     })
                 } else {
                     render_window_controls(is_maximized, theme)
@@ -923,14 +926,17 @@ mod tests {
     use manga_core::{FrontMatterSpec, ImageDimension, PageSpread, ViewMode};
 
     #[test]
-    fn fits_and_computes_dummy_blank_and_narrow_right_frames() {
+    fn fits_size_in_stage_and_half_stage() {
         assert_eq!(
             fit_size_in_stage(800.0, 1200.0, 1600.0, 900.0),
             Some((600.0, 900.0))
         );
         let half = fit_size_in_half_stage(800.0, 1200.0, 1600.0, 900.0).unwrap();
         assert_eq!(half, (600.0, 900.0));
+    }
 
+    #[test]
+    fn computes_dummy_blank_size_for_landscape_fallback() {
         let left_only = PageSpread::Spread {
             right_page: None,
             left_page: Some(1),
@@ -946,7 +952,10 @@ mod tests {
         .unwrap();
         // 横長フォールバック(1600x1200)は幅を半分(800x1200)にして 600x900 を返すこと
         assert_eq!(blank, (600.0, 900.0));
+    }
 
+    #[test]
+    fn computes_narrow_right_page_frame_only_when_narrow() {
         let both = PageSpread::Spread {
             right_page: Some(2),
             left_page: Some(3),
@@ -979,6 +988,7 @@ mod tests {
 
     #[test]
     fn formats_spread_page_text_and_cover_options() {
+        let _locale = crate::i18n::LocaleGuard::set(crate::i18n::Locale::Ja);
         let spread = PageSpread::Spread {
             right_page: Some(1),
             left_page: Some(2),

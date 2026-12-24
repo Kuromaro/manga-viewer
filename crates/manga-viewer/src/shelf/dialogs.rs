@@ -2101,7 +2101,11 @@ mod tests {
         let shortened = format_smart_path(long, 32);
         assert!(shortened.starts_with(r"E:\...\"));
         assert!(shortened.ends_with("Shelf"));
-        assert!(shortened.len() <= 35);
+        assert!(
+            shortened.chars().count() <= 32,
+            "expected <= 32 chars, got {} chars: {shortened}",
+            shortened.chars().count()
+        );
     }
 
     #[test]

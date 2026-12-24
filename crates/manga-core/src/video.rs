@@ -531,10 +531,24 @@ mod tests {
         let dummy_vp8 = b"dummy_vp8_payload_data";
         let webp = wrap_vp8_as_webp(dummy_vp8);
         assert!(webp.starts_with(b"RIFF"));
+        let riff_size = u32::from_le_bytes(webp[4..8].try_into().unwrap()) as usize;
+        assert_eq!(riff_size, webp.len() - 8);
         assert_eq!(&webp[8..12], b"WEBP");
         assert_eq!(&webp[12..16], b"VP8 ");
         let declared_len = u32::from_le_bytes(webp[16..20].try_into().unwrap()) as usize;
         assert_eq!(declared_len, dummy_vp8.len());
+        assert_eq!(&webp[20..], dummy_vp8);
+
+        // 奇数長ペイロード時は RIFF チャンク境界のため 0x00 パディングが 1 バイト付くこと
+        let odd_vp8 = b"abc";
+        let odd_webp = wrap_vp8_as_webp(odd_vp8);
+        assert_eq!(odd_webp.len(), 20 + odd_vp8.len() + 1);
+        assert_eq!(
+            u32::from_le_bytes(odd_webp[4..8].try_into().unwrap()) as usize,
+            odd_webp.len() - 8
+        );
+        assert_eq!(&odd_webp[20..23], odd_vp8);
+        assert_eq!(odd_webp[23], 0);
     }
 
     #[test]
@@ -575,6 +589,19 @@ mod tests {
     }
 
     #[test]
+    fn test_yuv420_to_rgb_color_and_stride_padding() {
+        // y_stride=4 (幅2 + パディング2), uv_stride=2 (幅1 + パディング1)
+        let y = [180, 180, 0, 0, 180, 180, 0, 0];
+        let u = [90, 0];
+        let v = [220, 0];
+        let rgb = yuv420_to_rgb(2, 2, &y, &u, &v, 4, 2);
+        assert_eq!(rgb.len(), 12);
+        // V > 128 なので赤成分が青成分より大きく、パディングの 0 に汚染されていないこと
+        assert!(rgb[0] > rgb[2], "expected warm red-ish color, got {:?}", &rgb[0..3]);
+        assert_eq!(&rgb[0..3], &rgb[9..12]);
+    }
+
+    #[test]
     fn test_resize_and_encode_jpeg() {
         let width = 4;
         let height = 4;
@@ -582,7 +609,8 @@ mod tests {
         let jpeg =
             crate::archive::MangaArchive::resize_rgb8_and_encode_jpeg(&rgb, width, height, 2, 2)
                 .unwrap();
-        // JPEG シグネチャ確認 (0xFF, 0xD8)
         assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        let decoded = image::load_from_memory(&jpeg).unwrap().into_rgb8();
+        assert_eq!(decoded.dimensions(), (2, 2));
     }
 }

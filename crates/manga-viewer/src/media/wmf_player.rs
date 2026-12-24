@@ -615,21 +615,33 @@ mod win_impl {
         use super::*;
 
         #[test]
-        fn downscale_bgra_preserves_rgb_when_alpha_is_zero() {
+        fn downscale_bgra_preserves_rgb_and_skips_when_within_bounds() {
             let width = 80u32;
             let height = 40u32;
             let mut bgra = Vec::with_capacity((width * height * 4) as usize);
-            for _ in 0..(width * height) {
-                // Media Foundation RGB32 相当（alpha = 0）
-                bgra.extend_from_slice(&[120, 180, 220, 0]);
+            for y in 0..height {
+                for x in 0..width {
+                    // 左右で色を変えた非均一 BGRA（Media Foundation RGB32 相当 alpha = 0）
+                    let b = if x < width / 2 { 120 } else { 20 };
+                    let g = if y < height / 2 { 180 } else { 60 };
+                    bgra.extend_from_slice(&[b, g, 220, 0]);
+                }
             }
             let mut resizer = Resizer::new();
             let (dw, dh, scaled) =
-                downscale_bgra_if_needed(width, height, bgra, 40, 20, &mut resizer);
+                downscale_bgra_if_needed(width, height, bgra.clone(), 40, 20, &mut resizer);
             assert_eq!((dw, dh), (40, 20));
-            assert_eq!(scaled[0], 120);
-            assert_eq!(scaled[1], 180);
-            assert_eq!(scaled[2], 220);
+            assert_eq!(scaled.len(), (40 * 20 * 4) as usize);
+            assert_eq!(&scaled[0..4], &[120, 180, 220, 0]);
+            // 右上象限の代表画素も RGB が保持され alpha=0 のまま縮小されること（不透明化は bgra_buffer_to_render_image の責務）
+            let right_idx = 35 * 4;
+            assert_eq!(&scaled[right_idx..right_idx + 4], &[20, 180, 220, 0]);
+
+            // 縮小不要パスではサイズとバッファが維持されること
+            let (nw, nh, same) =
+                downscale_bgra_if_needed(width, height, bgra.clone(), 160, 80, &mut resizer);
+            assert_eq!((nw, nh), (width, height));
+            assert_eq!(same, bgra);
         }
     }
 }

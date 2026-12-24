@@ -1,4 +1,4 @@
-mod hud;
+pub mod hud;
 mod loader;
 mod stage;
 
@@ -84,6 +84,7 @@ pub struct ReaderView {
     is_reader_active: Arc<AtomicBool>,
     gc: TextureGcQueue,
     theme: ThemeTokens,
+    hooks: crate::platform::hooks::PlatformHooks,
 
     book_path: Option<PathBuf>,
     archive: Option<Arc<MangaArchive>>,
@@ -150,6 +151,24 @@ impl ReaderView {
         is_reader_active: Arc<AtomicBool>,
         gc: TextureGcQueue,
         theme: ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_hooks(
+            config_manager,
+            is_reader_active,
+            gc,
+            theme,
+            crate::platform::hooks::PlatformHooks::windows_default(),
+            cx,
+        )
+    }
+
+    pub fn new_with_hooks(
+        config_manager: Arc<Mutex<ConfigManager>>,
+        is_reader_active: Arc<AtomicBool>,
+        gc: TextureGcQueue,
+        theme: ThemeTokens,
+        hooks: crate::platform::hooks::PlatformHooks,
         cx: &mut Context<Self>,
     ) -> Self {
         let (page_tx, page_rx) = flume::unbounded::<PageLoadResult>();
@@ -428,6 +447,7 @@ impl ReaderView {
             is_reader_active,
             gc: gc.clone(),
             theme,
+            hooks,
             book_path: None,
             archive: None,
             total_pages: 0,
@@ -489,6 +509,41 @@ impl ReaderView {
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus_handle, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn book_path(&self) -> Option<&PathBuf> {
+        self.book_path.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn total_pages(&self) -> usize {
+        self.total_pages
+    }
+
+    #[doc(hidden)]
+    pub fn current_spread_idx(&self) -> usize {
+        self.current_spread_idx
+    }
+
+    #[doc(hidden)]
+    pub fn spread_count(&self) -> usize {
+        self.spreads.len()
+    }
+
+    #[doc(hidden)]
+    pub fn view_mode(&self) -> ViewMode {
+        self.view_mode
+    }
+
+    #[doc(hidden)]
+    pub fn is_opening_book(&self) -> bool {
+        self.is_opening_book
+    }
+
+    #[doc(hidden)]
+    pub fn is_top_hud_visible(&self) -> bool {
+        self.show_top_hud
     }
 
     fn record_fallback_dimension(&mut self, dim: ImageDimension) {
@@ -745,7 +800,9 @@ impl ReaderView {
             let mut wait_delay = initial_delay;
             loop {
                 cx.background_executor().timer(wait_delay).await;
-                let minimized = crate::platform::windows::is_own_window_minimized();
+                let minimized = this
+                    .read_with(cx, |v, _| (v.hooks.is_own_window_minimized)())
+                    .unwrap_or(false);
                 let next_delay_opt = this
                     .update(cx, |view, cx| {
                         if anim_gen_ref.load(Ordering::SeqCst) != anim_gen {
@@ -1122,7 +1179,7 @@ impl ReaderView {
                     && !view.should_pin_hud()
                     && view.archive.is_some()
                 {
-                    crate::platform::windows::hide_cursor_now();
+                    (view.hooks.hide_cursor_now)();
                 }
             });
         })
@@ -1203,7 +1260,7 @@ impl ReaderView {
         }
 
         if !self.show_top_hud && !self.show_bottom_hud && !self.should_pin_hud() {
-            crate::platform::windows::hide_cursor_now();
+            (self.hooks.hide_cursor_now)();
         }
         self.execute_action(action, window, cx);
     }
@@ -1484,7 +1541,7 @@ impl Render for ReaderView {
         let ent_hud = ent.clone();
 
         if let Some(player) = &self.video_player {
-            player.set_paused(crate::platform::windows::is_own_window_minimized());
+            player.set_paused((self.hooks.is_own_window_minimized)());
         }
 
         div()
@@ -1499,7 +1556,7 @@ impl Render for ReaderView {
                 {
                     // タイトルバーの WindowControlArea 上に移動すると Windows から WM_MOUSELEAVE が送られるため、
                     // カーソルがまだウィンドウ領域内にある場合は上部 HUD を消さない
-                    if this.show_top_hud && crate::platform::windows::is_cursor_inside_own_window()
+                    if this.show_top_hud && (this.hooks.is_cursor_inside_own_window)()
                     {
                         return;
                     }
@@ -1661,6 +1718,7 @@ impl Render for ReaderView {
                         fullscreen_key,
                         is_fullscreen,
                         is_maximized,
+                        close_own_window: Arc::clone(&self.hooks.close_own_window),
                     },
                     theme,
                     move |window, cx| {

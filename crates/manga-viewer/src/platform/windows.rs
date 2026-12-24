@@ -712,23 +712,6 @@ pub fn apply_missing_recent_folders_cleanup_memory(
     Some(db_paths)
 }
 
-/// 検出された欠落フォルダを履歴から除外し、紐づくキャッシュ DB を削除して設定を保存する
-#[cfg(test)]
-pub fn apply_missing_recent_folders_cleanup(
-    config_manager: &mut ConfigManager,
-    missing: &[PathBuf],
-) -> bool {
-    let Some(db_paths) = apply_missing_recent_folders_cleanup_memory(config_manager, missing)
-    else {
-        return false;
-    };
-    for db_path in db_paths {
-        manga_core::store::remove_redb_file(&db_path);
-    }
-    let _ = config_manager.save();
-    true
-}
-
 /// 現在のマウスカーソルを即時非表示にする（次にマウスが移動すると WM_SETCURSOR で自動復帰する）
 pub fn hide_cursor_now() {
     // SAFETY: NULL カーソルを設定すると次の WM_SETCURSOR までカーソルが非表示になる。
@@ -751,9 +734,8 @@ mod tests {
     use manga_core::{ConfigManager, RecentFolderEntry, StoragePaths, ViewMode, WindowState};
 
     use super::{
-        apply_missing_recent_folders_cleanup, clamp_window_state_for_monitors,
-        find_missing_recent_folders, is_drive_available, logical_to_physical_window_state,
-        physical_to_logical_window_state, MonitorRect,
+        clamp_window_state_for_monitors, find_missing_recent_folders, is_drive_available,
+        logical_to_physical_window_state, physical_to_logical_window_state, MonitorRect,
     };
 
     #[test]
@@ -828,19 +810,19 @@ mod tests {
 
     #[test]
     fn cleanup_missing_recent_folders_removes_deleted_and_protects_missing_drive() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "manga_gpui_cleanup_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&temp_dir);
-        fs::create_dir_all(&temp_dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let temp_dir = temp.path();
 
-        let paths = StoragePaths::from_custom_base(&temp_dir, true);
+        let paths = StoragePaths::from_custom_base(temp_dir, true);
         let mut config_manager = ConfigManager::new(paths);
 
         let valid_folder = temp_dir.join("Valid");
         let deleted_folder = temp_dir.join("Deleted");
-        let disconnected_drive = PathBuf::from("Z:\\Unmounted\\Books");
+        // 未マウントドライブを動的に選定し、万一 Z: が実在してもサイレントスキップにならないようにする
+        let disconnected_drive = ['Z', 'Y', 'X', 'W', 'V', 'Q']
+            .into_iter()
+            .map(|ch| PathBuf::from(format!("{ch}:\\Unmounted\\Books")))
+            .find(|p| !is_drive_available(p));
         fs::create_dir_all(&valid_folder).unwrap();
         fs::create_dir_all(&deleted_folder).unwrap();
 
@@ -849,8 +831,11 @@ mod tests {
             cfg.recent_folders = vec![
                 RecentFolderEntry::new(deleted_folder.clone(), ViewMode::Spread),
                 RecentFolderEntry::new(valid_folder.clone(), ViewMode::Single),
-                RecentFolderEntry::new(disconnected_drive.clone(), ViewMode::Spread),
             ];
+            if let Some(ref drv) = disconnected_drive {
+                cfg.recent_folders
+                    .push(RecentFolderEntry::new(drv.clone(), ViewMode::Spread));
+            }
             cfg.last_opened_folder = Some(deleted_folder.clone());
             config_manager.save().unwrap();
         }
@@ -865,12 +850,22 @@ mod tests {
         let missing = find_missing_recent_folders(&paths_to_check);
         assert!(missing.contains(&deleted_folder));
         assert!(!missing.contains(&valid_folder));
-        if !is_drive_available(&disconnected_drive) {
-            assert!(!missing.contains(&disconnected_drive));
+        if let Some(ref drv) = disconnected_drive {
+            assert!(!missing.contains(drv));
         }
 
-        let changed = apply_missing_recent_folders_cleanup(&mut config_manager, &missing);
-        assert!(changed);
+        // 本番経路 apply_missing_recent_folders_cleanup_memory を直接検証
+        let db_paths = super::apply_missing_recent_folders_cleanup_memory(
+            &mut config_manager,
+            &missing,
+        )
+        .expect("削除対象があるため Some(db_paths) を返すこと");
+        assert!(!db_paths.is_empty());
+        for db_path in db_paths {
+            manga_core::store::remove_redb_file(&db_path);
+        }
+        config_manager.save().unwrap();
+
         assert_eq!(
             config_manager.config().last_opened_folder,
             Some(valid_folder.clone())
@@ -880,14 +875,19 @@ mod tests {
             .recent_folders
             .iter()
             .any(|e| e.path == deleted_folder));
-        if !is_drive_available(&disconnected_drive) {
+        if let Some(ref drv) = disconnected_drive {
             assert!(config_manager
                 .config()
                 .recent_folders
                 .iter()
-                .any(|e| e.path == disconnected_drive));
+                .any(|e| e.path == *drv));
         }
 
-        let _ = fs::remove_dir_all(&temp_dir);
+        // 対象が空のときは None を返すこと
+        assert!(super::apply_missing_recent_folders_cleanup_memory(
+            &mut config_manager,
+            &missing
+        )
+        .is_none());
     }
 }

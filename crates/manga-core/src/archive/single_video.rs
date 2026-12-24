@@ -245,15 +245,23 @@ mod tests {
             MAX_SINGLE_VIDEO_RANGE_CHUNK
         );
 
-        // extract_single_video_bytes（一括読み込み）は ZipBombDetected を維持すること
-        let err3 =
+        // extract_single_video_bytes（一括読み込み）は 1 段目（申告サイズ超）・2 段目（実サイズ偽装）ともに ZipBombDetected を維持すること
+        let err_declared =
             extract_single_video_bytes(&large_webm_path, MAX_VIDEO_UNCOMPRESSED_SIZE + 1024)
                 .unwrap_err();
-        match err3 {
+        match err_declared {
             CoreError::ZipBombDetected { max_size, .. } => {
                 assert_eq!(max_size, MAX_VIDEO_UNCOMPRESSED_SIZE);
             }
-            other => panic!("Expected ZipBombDetected, got: {:?}", other),
+            other => panic!("Expected ZipBombDetected (declared), got: {:?}", other),
+        }
+
+        let err_actual = extract_single_video_bytes(&large_webm_path, 1024).unwrap_err();
+        match err_actual {
+            CoreError::ZipBombDetected { max_size, .. } => {
+                assert_eq!(max_size, MAX_VIDEO_UNCOMPRESSED_SIZE);
+            }
+            other => panic!("Expected ZipBombDetected (actual), got: {:?}", other),
         }
     }
 
@@ -291,6 +299,29 @@ mod tests {
         .unwrap();
         assert_eq!(suffix_res.range, Some((96, 103)));
         assert_eq!(suffix_res.data, &payload[96..=103]);
+
+        // end: None のオープンエンド要求
+        let open_end = extract_single_video_range(
+            &webm_path,
+            104,
+            Some(ByteRangeSpec::FromTo {
+                start: 100,
+                end: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(open_end.range, Some((100, 103)));
+        assert_eq!(open_end.data, &payload[100..=103]);
+
+        // MP4 マジックバイトの場合は is_webm == false
+        let mp4_path = temp_dir.path().join("sample.mp4");
+        let mp4_payload = [0x00, 0x00, 0x00, 0x20, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm'];
+        File::create(&mp4_path).unwrap().write_all(&mp4_payload).unwrap();
+        let mp4_res = extract_first_single_video_range(&mp4_path, None)
+            .unwrap()
+            .unwrap();
+        assert!(!mp4_res.is_webm);
+        assert_eq!(mp4_res.range_result.data, mp4_payload);
 
         // 範囲外要求は 416 unsatisfiable となること
         let oob = extract_single_video_range(

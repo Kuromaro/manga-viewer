@@ -12,9 +12,9 @@ use crate::error::{CoreError, CoreResult};
 /// 本棚フォルダ内の変更イベント
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShelfChangeEvent {
-    /// ZIPファイルが追加または更新された
+    /// 対応ファイルが追加または更新された
     Upserted(PathBuf),
-    /// ZIPファイルが削除された
+    /// 対応ファイルが削除された
     Removed(PathBuf),
     /// 大量変更やエラー等によりフォルダ全体の再スキャンが必要
     RescanRequired,
@@ -51,7 +51,7 @@ impl ShelfWatcher {
                     let mut shelf_events = Vec::new();
                     for event in events {
                         let path = event.path;
-                        // サポート対象の書籍アーカイブファイル（.zip, .cbz, .epub）を監視対象とする
+                        // サポート対象の書籍・動画ファイル（SupportedFormat 全形式）を監視対象とする
                         if SupportedFormat::is_supported_path(&path) {
                             match path.symlink_metadata() {
                                 Ok(meta) if meta.file_type().is_file() => {
@@ -122,11 +122,37 @@ impl ShelfWatcher {
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::thread::sleep;
+    use std::time::Instant;
     use tempfile::tempdir;
 
+    fn wait_until_events(
+        watcher: &ShelfWatcher,
+        timeout: Duration,
+        mut pred: impl FnMut(&[ShelfChangeEvent]) -> bool,
+    ) -> Vec<ShelfChangeEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut collected = Vec::new();
+        while Instant::now() < deadline {
+            if pred(&collected) {
+                return collected;
+            }
+            let remain = deadline.saturating_duration_since(Instant::now());
+            let step = remain.min(Duration::from_millis(200));
+            match watcher.receiver().recv_timeout(step) {
+                Ok(batch) => {
+                    collected.extend(batch);
+                    collected.extend(watcher.poll_events());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        collected.extend(watcher.poll_events());
+        collected
+    }
+
     #[test]
-    fn test_shelf_watcher_detects_zip_creation_and_removal() {
+    fn test_shelf_watcher_detects_supported_creation_and_removal() {
         let dir = tempdir().unwrap();
         let watch_dir = dir.path().to_path_buf();
 
@@ -134,43 +160,56 @@ mod tests {
         let watcher = ShelfWatcher::watch_with_delay(&watch_dir, Duration::from_millis(50)).unwrap();
         assert_eq!(watcher.watched_path(), watch_dir.as_path());
 
-        // 1. サポート対象の全形式（.zip, .cbz, .epub, .pdf）のファイルを作成
-        let zip_path = watch_dir.join("new_book.zip");
-        let cbz_path = watch_dir.join("new_comic.cbz");
-        let epub_path = watch_dir.join("new_ebook.epub");
-        let pdf_path = watch_dir.join("new_scan.pdf");
-        File::create(&zip_path).unwrap();
-        File::create(&cbz_path).unwrap();
-        File::create(&epub_path).unwrap();
-        File::create(&pdf_path).unwrap();
+        // 1. サポート対象の全形式（zip, cbz, 7z, cb7, epub, pdf, webm, mp4）のファイルを作成
+        let targets = [
+            watch_dir.join("new_book.zip"),
+            watch_dir.join("new_comic.cbz"),
+            watch_dir.join("new_arch.7z"),
+            watch_dir.join("new_comic.cb7"),
+            watch_dir.join("new_ebook.epub"),
+            watch_dir.join("new_scan.pdf"),
+            watch_dir.join("new_clip.webm"),
+            watch_dir.join("new_movie.mp4"),
+        ];
+        for path in &targets {
+            File::create(path).unwrap();
+        }
 
         // 2. 非対応ファイルを作成（無視されるべき）
         let txt_path = watch_dir.join("ignored.txt");
         File::create(&txt_path).unwrap();
 
-        // デバウンス待機 (50ms + マージン)
-        sleep(Duration::from_millis(200));
-
-        let events = watcher.poll_events();
-        // サポート対象の全形式（ZIP / CBZ / EPUB / PDF）の作成イベントが検知され、txt は無視されること
-        assert!(events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &zip_path)));
-        assert!(events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &cbz_path)));
-        assert!(events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &epub_path)));
-        assert!(events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &pdf_path)));
+        let events = wait_until_events(&watcher, Duration::from_secs(3), |evs| {
+            targets
+                .iter()
+                .all(|t| evs.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == t)))
+        });
+        for t in &targets {
+            assert!(
+                events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == t)),
+                "Upserted event missing for {t:?}; got {events:?}"
+            );
+        }
         assert!(!events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &txt_path)));
 
-        // 3. サポート対象の全形式ファイルを削除
-        std::fs::remove_file(&zip_path).unwrap();
-        std::fs::remove_file(&cbz_path).unwrap();
-        std::fs::remove_file(&epub_path).unwrap();
-        std::fs::remove_file(&pdf_path).unwrap();
-        sleep(Duration::from_millis(200));
+        // 3. サポート対象ファイルを削除
+        for path in &targets {
+            std::fs::remove_file(path).unwrap();
+        }
 
-        let remove_events = watcher.poll_events();
-        assert!(remove_events.iter().any(|e| matches!(e, ShelfChangeEvent::Removed(p) if p == &zip_path)));
-        assert!(remove_events.iter().any(|e| matches!(e, ShelfChangeEvent::Removed(p) if p == &cbz_path)));
-        assert!(remove_events.iter().any(|e| matches!(e, ShelfChangeEvent::Removed(p) if p == &epub_path)));
-        assert!(remove_events.iter().any(|e| matches!(e, ShelfChangeEvent::Removed(p) if p == &pdf_path)));
+        let remove_events = wait_until_events(&watcher, Duration::from_secs(3), |evs| {
+            targets
+                .iter()
+                .all(|t| evs.iter().any(|e| matches!(e, ShelfChangeEvent::Removed(p) if p == t)))
+        });
+        for t in &targets {
+            assert!(
+                remove_events
+                    .iter()
+                    .any(|e| matches!(e, ShelfChangeEvent::Removed(p) if p == t)),
+                "Removed event missing for {t:?}; got {remove_events:?}"
+            );
+        }
     }
 
     #[test]
@@ -188,19 +227,35 @@ mod tests {
 
         let txt_path = watch_dir.join("note.txt");
         File::create(&txt_path).unwrap();
-        sleep(Duration::from_millis(180));
-        assert!(watcher.poll_events().is_empty());
 
+        // まず対応ファイルを作成し、そのイベントが届くまで待つ（txt_path 単体のイベントが届いていれば同時に排除できる）
         let old_zip = watch_dir.join("before.zip");
         let new_zip = watch_dir.join("after.zip");
         File::create(&old_zip).unwrap();
-        sleep(Duration::from_millis(180));
-        let _ = watcher.poll_events();
+        let create_events = wait_until_events(&watcher, Duration::from_secs(3), |evs| {
+            evs.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &old_zip))
+        });
+        assert!(
+            create_events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &old_zip)),
+            "Expected Upserted for before.zip; got {create_events:?}"
+        );
+        assert!(
+            !create_events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &txt_path)),
+            "Unsupported note.txt should be ignored; got {create_events:?}"
+        );
 
         std::fs::rename(&old_zip, &new_zip).unwrap();
-        sleep(Duration::from_millis(200));
-        let events = watcher.poll_events();
-        assert!(events.iter().any(|e| matches!(e, ShelfChangeEvent::Removed(p) if p == &old_zip)));
-        assert!(events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &new_zip)));
+        let events = wait_until_events(&watcher, Duration::from_secs(3), |evs| {
+            evs.iter().any(|e| matches!(e, ShelfChangeEvent::Removed(p) if p == &old_zip))
+                && evs.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &new_zip))
+        });
+        assert!(
+            events.iter().any(|e| matches!(e, ShelfChangeEvent::Removed(p) if p == &old_zip)),
+            "Expected Removed for before.zip; got {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &new_zip)),
+            "Expected Upserted for after.zip; got {events:?}"
+        );
     }
 }

@@ -100,6 +100,7 @@ pub(super) fn render_book_card(
 
     div()
         .id(("book-card", pos))
+        .debug_selector(move || format!("book-card-{pos}"))
         .relative()
         .flex()
         .flex_col()

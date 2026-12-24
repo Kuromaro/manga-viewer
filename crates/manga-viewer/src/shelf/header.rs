@@ -68,8 +68,14 @@ fn header_icon_button(
             Hsla::from(theme.border_hover),
         )
     };
+    let id: ElementId = id.into();
+    let selector_id = id.clone();
     div()
         .id(id)
+        .debug_selector(move || match &selector_id {
+            ElementId::Name(name) => name.to_string(),
+            other => format!("{other:?}"),
+        })
         .w(px(ICON_BTN_SIZE_PX))
         .h(px(ICON_BTN_SIZE_PX))
         .flex_shrink_0()
@@ -276,6 +282,7 @@ impl ShelfView {
                     .child(
                         div()
                             .id("search-box-shell")
+                            .debug_selector(|| "search-box-shell".to_string())
                             .w(px(SEARCH_BOX_WIDTH_PX))
                             .h(px(ICON_BTN_SIZE_PX))
                             .px(px(9.))
@@ -350,6 +357,7 @@ impl ShelfView {
                                 .child(
                                     div()
                                         .id("btn-clear-search")
+                                        .debug_selector(|| "btn-clear-search".to_string())
                                         .w(px(22.))
                                         .h(px(22.))
                                         .rounded_full()
@@ -1042,6 +1050,7 @@ impl ShelfView {
                         let e = ent_pick.clone();
                         div()
                             .id(("sort-opt", i))
+                            .debug_selector(move || format!("sort-opt-{i}"))
                             .px(px(10.))
                             .py(px(7.))
                             .rounded(px(5.))

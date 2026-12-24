@@ -147,6 +147,7 @@ pub fn render_fullscreen_close_control(
 
     div()
         .id("win-ctrl-close-fullscreen")
+        .debug_selector(|| "win-ctrl-close-fullscreen".to_string())
         .group("win-ctrl-close-fullscreen")
         .w(px(CONTROL_BTN_WIDTH))
         .h(px(CONTROL_BTN_HEIGHT))

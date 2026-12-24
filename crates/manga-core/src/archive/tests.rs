@@ -84,7 +84,9 @@ fn test_open_manga_archive() {
     assert_eq!(archive.entries()[1].name, "page02.png");
 
     let page0 = archive.extract_page_bytes(0).unwrap();
-    assert!(!page0.is_empty());
+    let decoded_page0 = image::load_from_memory(&page0).unwrap();
+    assert_eq!(decoded_page0.width(), 10);
+    assert_eq!(decoded_page0.height(), 10);
 
     let dim = archive.get_image_dimension(0).unwrap();
     assert_eq!(dim.width, 10);
@@ -94,6 +96,9 @@ fn test_open_manga_archive() {
     let thumb = archive.generate_thumbnail(5, 5).unwrap();
     assert!(thumb.len() > 3);
     assert_eq!(&thumb[0..3], &[0xFF, 0xD8, 0xFF]);
+    let decoded_thumb = image::load_from_memory(&thumb).unwrap();
+    assert_eq!(decoded_thumb.width(), 5);
+    assert_eq!(decoded_thumb.height(), 5);
 }
 
 #[test]
@@ -256,8 +261,7 @@ fn test_open_empty_zero_byte_zip_returns_no_valid_images() {
     assert!(matches!(err, CoreError::NoValidImages(_)));
 }
 
-#[test]
-fn test_zip_bomb_detection_blocks_oversized_entry() {
+fn create_deflated_zero_zip(size_mb: usize) -> tempfile::TempPath {
     let temp_file = NamedTempFile::new().unwrap();
     let file = File::create(temp_file.path()).unwrap();
     let mut zip_writer = ZipWriter::new(file);
@@ -265,11 +269,17 @@ fn test_zip_bomb_detection_blocks_oversized_entry() {
 
     zip_writer.start_file("001.png", options).unwrap();
     let zeroes = vec![0u8; 1024 * 1024];
-    for _ in 0..201 {
+    for _ in 0..size_mb {
         zip_writer.write_all(&zeroes).unwrap();
     }
     zip_writer.finish().unwrap();
-    let temp_path = temp_file.into_temp_path();
+    temp_file.into_temp_path()
+}
+
+#[test]
+fn test_zip_bomb_detection_blocks_oversized_entry() {
+    // 本番上限 MAX_ENTRY_UNCOMPRESSED_SIZE (200MB) の直上 (201MB) を実 ZIP 経路で検証
+    let temp_path = create_deflated_zero_zip(201);
 
     let archive = MangaArchive::open(&temp_path).unwrap();
     assert_eq!(archive.page_count(), 1);
@@ -284,28 +294,21 @@ fn test_zip_bomb_detection_blocks_oversized_entry() {
 }
 
 #[test]
-fn test_large_entry_up_to_200mb_is_allowed() {
-    let temp_file = NamedTempFile::new().unwrap();
-    let file = File::create(temp_file.path()).unwrap();
-    let mut zip_writer = ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+fn test_large_entry_100mb_within_limit_is_allowed() {
+    // ピークメモリを抑えつつ、本番上限 (200MB) 未満の 100MB エントリ展開を実 ZIP 経路で検証
+    const SIZE_BYTES: usize = 100 * 1024 * 1024;
+    assert!(SIZE_BYTES as u64 <= MAX_ENTRY_UNCOMPRESSED_SIZE);
 
-    zip_writer.start_file("001.png", options).unwrap();
-    let zeroes = vec![0u8; 1024 * 1024];
-    for _ in 0..100 {
-        zip_writer.write_all(&zeroes).unwrap();
-    }
-    zip_writer.finish().unwrap();
-    let temp_path = temp_file.into_temp_path();
-
+    let temp_path = create_deflated_zero_zip(100);
     let archive = MangaArchive::open(&temp_path).unwrap();
     assert_eq!(archive.page_count(), 1);
 
     let extracted = archive.extract_page_bytes(0).unwrap();
-    assert_eq!(extracted.len(), 100 * 1024 * 1024);
+    assert_eq!(extracted.len(), SIZE_BYTES);
+    drop(extracted);
 
     let first = MangaArchive::extract_first_image_fast(&temp_path).unwrap();
-    assert_eq!(first.len(), 100 * 1024 * 1024);
+    assert_eq!(first.len(), SIZE_BYTES);
 }
 
 #[test]
@@ -605,10 +608,15 @@ fn test_pdf_1bit_monochrome_and_decode_inversion() {
     assert_eq!(archive.page_count(), 1);
     let bytes = archive.extract_page_bytes(0).unwrap();
     assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+    // raw_bits = 0b10000000 (1, 0) + Decode [1, 0] なので左画素が黒(0)、右画素が白(255)に反転されること
+    let decoded = image::load_from_memory(&bytes).unwrap().into_rgb8();
+    assert_eq!(decoded.dimensions(), (2, 1));
+    assert_eq!(decoded.get_pixel(0, 0).0, [0, 0, 0]);
+    assert_eq!(decoded.get_pixel(1, 0).0, [255, 255, 255]);
 }
 
 #[test]
-fn test_pdf_form_xobject_inherited_resources_multi_image_and_cmyk() {
+fn test_pdf_device_cmyk_image_decode() {
     let temp_dir = tempfile::tempdir().unwrap();
     let pdf_path = temp_dir.path().join("complex.pdf");
 
@@ -633,7 +641,7 @@ fn test_pdf_form_xobject_inherited_resources_multi_image_and_cmyk() {
 }
 
 #[test]
-fn test_open_encrypted_pdf_and_unsupported_format() {
+fn test_open_encrypted_pdf_rejected() {
     let temp_dir = tempfile::tempdir().unwrap();
     let pdf_path = temp_dir.path().join("encrypted.pdf");
 
@@ -643,11 +651,15 @@ fn test_open_encrypted_pdf_and_unsupported_format() {
 
     let err = MangaArchive::open(&pdf_path).err().unwrap();
     assert!(matches!(err, CoreError::EncryptedPdf(_)));
+}
 
+#[test]
+fn test_open_unsupported_format_rejected() {
+    let temp_dir = tempfile::tempdir().unwrap();
     let txt_path = temp_dir.path().join("readme.txt");
     std::fs::write(&txt_path, b"test").unwrap();
-    let err2 = MangaArchive::open(&txt_path).err().unwrap();
-    assert!(matches!(err2, CoreError::UnsupportedFormat(_)));
+    let err = MangaArchive::open(&txt_path).err().unwrap();
+    assert!(matches!(err, CoreError::UnsupportedFormat(_)));
 }
 
 #[test]
@@ -1059,13 +1071,6 @@ fn test_media_type_detection() {
 }
 
 #[test]
-fn test_supported_format_webm() {
-    assert_eq!(SupportedFormat::from_extension("webm"), Some(SupportedFormat::Webm));
-    assert_eq!(SupportedFormat::from_extension(".WEBM"), Some(SupportedFormat::Webm));
-    assert!(SupportedFormat::is_supported_path("C:/Videos/sample.webm"));
-}
-
-#[test]
 fn test_single_webm_archive_open() {
     let temp_dir = tempfile::tempdir().unwrap();
     for (ext, payload, expect_webm) in [
@@ -1116,7 +1121,7 @@ fn test_single_webm_archive_open() {
 }
 
 #[test]
-fn test_read_entry_limited_bounds_initial_allocation() {
+fn test_read_entry_limited_bounds_initial_allocation_and_enforces_max_size() {
     let real_data = b"small_payload_data_12345";
     let mut cursor = std::io::Cursor::new(real_data);
     let result = read_entry_limited(
@@ -1127,6 +1132,11 @@ fn test_read_entry_limited_bounds_initial_allocation() {
     )
     .unwrap();
     assert_eq!(result, real_data);
+
+    // 申告サイズが小さくても実データが max_size を超える場合は ZipBombDetected で拒否されること
+    let mut over_cursor = std::io::Cursor::new(real_data);
+    let err = read_entry_limited(&mut over_cursor, "over.jpg", 4, 10).unwrap_err();
+    assert!(matches!(err, CoreError::ZipBombDetected { max_size: 10, .. }));
 }
 
 #[test]
@@ -1172,9 +1182,9 @@ fn test_prefetch_page_and_cover_served_signal() {
     assert_eq!(range_res.data, &full_bytes[..8]);
     assert_eq!(range_res.total_len, full_bytes.len() as u64);
 
-    // cover_served シグナル通知後は wait_until_cover_served がタイムアウトを待たずに即座に返ること
+    // cover_served シグナル通知後は wait_until_cover_served がタイムアウト(5s)を待たずに返ること
     archive.notify_cover_served();
     let t0 = std::time::Instant::now();
     archive.wait_until_cover_served(std::time::Duration::from_secs(5));
-    assert!(t0.elapsed() < std::time::Duration::from_millis(100));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(1));
 }

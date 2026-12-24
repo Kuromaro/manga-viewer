@@ -107,15 +107,10 @@ fn test_scan_thumbnail_search_duplicate_rename_delete_workflow() {
     assert!(!dup.badge_by_path.contains_key(&book_a2));
     assert!(!dup.badge_by_path.contains_key(&book_b));
     let badge = &dup.badge_by_path[&book_a1];
-    assert!(
-        matches!(
-            badge.reason,
-            DuplicateMatchReason::Size
-                | DuplicateMatchReason::Title
-                | DuplicateMatchReason::Visual
-        ),
-        "重複理由が想定外: {:?}",
-        badge.reason
+    assert_eq!(
+        badge.reason,
+        DuplicateMatchReason::Size,
+        "同一サイズ・同一内容のペアは Size 一致として検出されるべき"
     );
 
     // 6. リネーム後もサムネイルキャッシュが追従すること

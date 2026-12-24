@@ -446,15 +446,22 @@ pub fn is_unc_path(path: &Path) -> bool {
 
 /// サードパーティクレート一覧をパッケージ名・バージョン・ライセンス・説明で絞り込む（スペース区切り AND 対応）
 pub fn filter_third_party_licenses(query: &str) -> Vec<&'static RustCrateLicense> {
+    filter_third_party_licenses_from(RUST_THIRD_PARTY_LICENSES, query)
+}
+
+fn filter_third_party_licenses_from<'a>(
+    entries: &'a [RustCrateLicense],
+    query: &str,
+) -> Vec<&'a RustCrateLicense> {
     let tokens: Vec<String> = query
         .split(|c: char| c.is_whitespace() || c == '\u{3000}')
         .filter(|s| !s.is_empty())
         .map(|s| s.to_lowercase())
         .collect();
     if tokens.is_empty() {
-        return RUST_THIRD_PARTY_LICENSES.iter().collect();
+        return entries.iter().collect();
     }
-    RUST_THIRD_PARTY_LICENSES
+    entries
         .iter()
         .filter(|entry| {
             let haystack = format!(
@@ -473,10 +480,12 @@ mod tests {
 
     use manga_core::{KeyBindings, MouseAction, MouseBindings};
 
+    use crate::i18n;
     use super::{
-        clear_key_binding_slot, filter_third_party_licenses, find_mouse_input_for_action,
-        is_regex_keyword, resolve_preview_cache_dir, set_key_binding_slot,
-        set_mouse_input_for_action, validate_ng_keyword_input, KeyActionField, MouseInputKey,
+        clear_key_binding_slot, filter_third_party_licenses, filter_third_party_licenses_from,
+        find_mouse_input_for_action, is_regex_keyword, resolve_preview_cache_dir,
+        set_key_binding_slot, set_mouse_input_for_action, validate_ng_keyword_input,
+        KeyActionField, MouseInputKey, RustCrateLicense,
     };
 
     #[test]
@@ -535,25 +544,48 @@ mod tests {
 
     #[test]
     fn ng_keyword_validation_detects_regex_syntax_and_duplicates() {
+        let _locale = i18n::LocaleGuard::set(i18n::Locale::Ja);
+        let s = i18n::t();
         let existing = vec!["DL版".to_string(), "/^C\\d+$/i".to_string()];
 
         assert!(is_regex_keyword("/^C\\d+$/i"));
         assert!(!is_regex_keyword("DL版"));
         assert!(!is_regex_keyword("/incomplete"));
 
-        // 形式エラー・不正正規表現・不正フラグ
-        assert!(validate_ng_keyword_input("/unclosed", &existing, None).is_some());
-        assert!(validate_ng_keyword_input("/[unclosed/", &existing, None).is_some());
-        assert!(validate_ng_keyword_input("/test/xyz", &existing, None).is_some());
-        assert!(validate_ng_keyword_input("/test/ii", &existing, None).is_some());
-        assert!(validate_ng_keyword_input("/^test$/i", &existing, None).is_none());
+        // 形式エラー・不正正規表現・不正フラグ（エラー種別まで検証）
+        assert_eq!(
+            validate_ng_keyword_input("/unclosed", &existing, None).as_deref(),
+            Some(s.ng_invalid_regex_format)
+        );
+        assert!(
+            validate_ng_keyword_input("/[unclosed/", &existing, None)
+                .is_some_and(|msg| msg.starts_with(s.ng_invalid_regex_syntax_prefix))
+        );
+        assert_eq!(
+            validate_ng_keyword_input("/test/xyz", &existing, None).as_deref(),
+            Some(s.ng_invalid_regex_flags)
+        );
+        assert_eq!(
+            validate_ng_keyword_input("/test/ii", &existing, None).as_deref(),
+            Some(s.ng_invalid_regex_flags)
+        );
+        assert_eq!(validate_ng_keyword_input("/^test$/i", &existing, None), None);
 
         // 重複チェック（新規 vs 編集時自身除外、Unicode 小文字化含む）
-        assert!(validate_ng_keyword_input("dl版", &existing, None).is_some());
-        assert!(validate_ng_keyword_input("dl版", &existing, Some(0)).is_none());
-        assert!(validate_ng_keyword_input("/^C\\d+$/i", &existing, Some(0)).is_some());
+        assert_eq!(
+            validate_ng_keyword_input("dl版", &existing, None).as_deref(),
+            Some(s.ng_duplicate_keyword)
+        );
+        assert_eq!(validate_ng_keyword_input("dl版", &existing, Some(0)), None);
+        assert_eq!(
+            validate_ng_keyword_input("/^C\\d+$/i", &existing, Some(0)).as_deref(),
+            Some(s.ng_duplicate_keyword)
+        );
         let unicode_existing = vec!["ＡＢＣ".to_string()];
-        assert!(validate_ng_keyword_input("ａｂｃ", &unicode_existing, None).is_some());
+        assert_eq!(
+            validate_ng_keyword_input("ａｂｃ", &unicode_existing, None).as_deref(),
+            Some(s.ng_duplicate_keyword)
+        );
     }
 
     #[test]
@@ -572,19 +604,50 @@ mod tests {
 
     #[test]
     fn filters_third_party_licenses_by_name_and_spdx() {
-        let all = filter_third_party_licenses("");
-        assert!(!all.is_empty());
+        const FIXTURE: &[RustCrateLicense] = &[
+            RustCrateLicense {
+                name: "alpha-ui",
+                version: "1.0.0",
+                license: "Apache-2.0",
+                description: "UI framework",
+            },
+            RustCrateLicense {
+                name: "beta-zip",
+                version: "2.3.0",
+                license: "MIT",
+                description: "Archive extractor",
+            },
+            RustCrateLicense {
+                name: "gamma-dual",
+                version: "0.5.0",
+                license: "MIT OR Apache-2.0",
+                description: "Dual licensed crate",
+            },
+        ];
 
-        let gpui_only = filter_third_party_licenses("gpui");
-        assert!(!gpui_only.is_empty());
-        assert!(gpui_only.iter().any(|e| e.name == "gpui"));
+        assert_eq!(filter_third_party_licenses_from(FIXTURE, "").len(), 3);
 
-        let and_match = filter_third_party_licenses("gpui Apache-2.0");
-        assert!(!and_match.is_empty());
-        assert!(and_match.iter().any(|e| e.name == "gpui"));
+        let alpha = filter_third_party_licenses_from(FIXTURE, "alpha-ui");
+        assert_eq!(
+            alpha.iter().map(|e| e.name).collect::<Vec<_>>(),
+            vec!["alpha-ui"]
+        );
 
-        let mit_list = filter_third_party_licenses("MIT");
-        assert!(mit_list.len() >= 2);
-        assert!(filter_third_party_licenses("no-such-crate-xyz").is_empty());
+        // 全角スペース区切り AND 検索と大小文字無視
+        let and_match = filter_third_party_licenses_from(FIXTURE, "apache-2.0\u{3000}DUAL");
+        assert_eq!(
+            and_match.iter().map(|e| e.name).collect::<Vec<_>>(),
+            vec!["gamma-dual"]
+        );
+
+        let mit_list = filter_third_party_licenses_from(FIXTURE, "MIT");
+        assert_eq!(
+            mit_list.iter().map(|e| e.name).collect::<Vec<_>>(),
+            vec!["beta-zip", "gamma-dual"]
+        );
+        assert!(filter_third_party_licenses_from(FIXTURE, "no-such-crate-xyz").is_empty());
+
+        // 本番データラッパーが空でないことのみ軽量スモーク確認
+        assert!(!filter_third_party_licenses("").is_empty());
     }
 }

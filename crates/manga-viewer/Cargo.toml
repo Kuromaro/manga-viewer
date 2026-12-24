@@ -1,6 +1,6 @@
 [package]
 name = "manga-viewer"
-version = "2.11.3"
+version = "2.11.4"
 edition = "2021"
 description = "Fast, lightweight native Windows manga and comic viewer built with Rust and GPUI"
 authors = ["Kuromaro"]
@@ -38,3 +38,8 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3"
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
+tempfile = "3.17"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }

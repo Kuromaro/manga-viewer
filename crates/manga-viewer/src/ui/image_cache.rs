@@ -197,7 +197,7 @@ mod tests {
     use crate::image_util::bgra_buffer_to_render_image;
 
     #[test]
-    fn evicts_oldest_to_gc_queue() {
+    fn evicts_least_recently_used_and_removed_to_gc_queue() {
         let gc = TextureGcQueue::new();
         let mut cache = ManagedImageCache::new(2, gc.clone());
         let i1 = bgra_buffer_to_render_image(1, 1, vec![0, 0, 0, 255]).unwrap();
@@ -207,9 +207,24 @@ mod tests {
         cache.insert(1usize, i1);
         cache.insert(2usize, i2);
         assert_eq!(gc.pending_len(), 0);
+        // 1 にアクセスして最新化し、LRU である 2 が追い出されることを確認する
+        assert!(cache.get(&1).is_some());
         cache.insert(3usize, i3);
         assert_eq!(gc.pending_len(), 1);
+        assert!(cache.peek(&1).is_some());
+        assert!(cache.peek(&2).is_none());
+        assert!(cache.peek(&3).is_some());
+
+        // rename_key は GC 退避せず新キーへ移動すること
+        cache.rename_key(&1, 10);
         assert!(cache.peek(&1).is_none());
+        assert!(cache.peek(&10).is_some());
+        assert_eq!(gc.pending_len(), 1);
+
+        // remove で 1 件 GC 退避されること
+        assert!(cache.remove(&10));
+        assert_eq!(gc.pending_len(), 2);
+
         cache.clear();
         assert_eq!(gc.pending_len(), 3);
     }

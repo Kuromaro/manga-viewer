@@ -24,6 +24,30 @@ pub enum Locale {
 
 static CURRENT_LOCALE: AtomicU8 = AtomicU8::new(Locale::Ja as u8);
 
+/// テスト時にグローバルロケールを一時的に固定し、他のテストとの並列競合を防ぐガード。
+#[doc(hidden)]
+pub struct LocaleGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: Locale,
+}
+
+impl LocaleGuard {
+    /// グローバルロケールロックを取得して指定ロケールへ切り替える。
+    pub fn set(locale: Locale) -> Self {
+        static TEST_LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = current_locale();
+        set_locale(locale);
+        Self { _lock: lock, prev }
+    }
+}
+
+impl Drop for LocaleGuard {
+    fn drop(&mut self) {
+        set_locale(self.prev);
+    }
+}
+
 /// [`Language`] 設定値を実効 [`Locale`] に解決する
 pub fn resolve_locale(lang: Language) -> Locale {
     match lang {

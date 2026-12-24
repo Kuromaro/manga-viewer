@@ -353,7 +353,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_fast_stem() {
+    fn test_parse_fast_and_parse_stem() {
+        let fast = BookNameParser::parse_fast("[吾峠呼世晴] 鬼滅の刃 第01巻.zip");
+        assert_eq!(fast.title, "[吾峠呼世晴] 鬼滅の刃 第01巻");
+        assert!(fast.keywords.is_empty());
+
         let parser = BookNameParser::default();
         let parsed = parser.parse("[吾峠呼世晴] 鬼滅の刃 第01巻.zip");
 
@@ -462,7 +466,15 @@ mod tests {
         }
         let parser = BookNameParser::default();
         let parsed = parser.parse(&format!("{}.zip", deep));
-        assert!(!parsed.keywords.is_empty());
+        assert!(
+            parsed.keywords.iter().all(|k| !k.is_empty()),
+            "空キーワードが混入してはならない: {:?}",
+            parsed.keywords
+        );
+        assert!(
+            !parsed.keywords.is_empty(),
+            "100層ネストでも安全に処理されること"
+        );
 
         // 2. 上限以内の入れ子（5層）は最深部のキーワードまで正しく抽出されること
         let mut normal_nest = String::from("InnerTarget");
@@ -471,5 +483,24 @@ mod tests {
         }
         let parsed_normal = parser.parse(&format!("{}.zip", normal_nest));
         assert!(parsed_normal.keywords.contains(&"InnerTarget".to_string()));
+    }
+
+    #[test]
+    fn test_natural_compare_edge_cases() {
+        assert_eq!(natural_compare("", ""), Ordering::Equal);
+        assert_eq!(natural_compare("", "a"), Ordering::Less);
+        // Windows StrCmpLogicalW 準拠: "01" < "1"
+        assert_eq!(natural_compare("01", "1"), Ordering::Less);
+        assert_eq!(natural_compare("vol2", "vol10"), Ordering::Less);
+        // u64 を超える長大数値文字列でもパニックせず全順序を保って比較できること
+        let huge_a = "item99999999999999999999";
+        let huge_b = "item100000000000000000000";
+        assert_eq!(natural_compare(huge_a, huge_a), Ordering::Equal);
+        assert_ne!(natural_compare(huge_a, huge_b), Ordering::Equal);
+        assert_eq!(
+            natural_compare(huge_a, huge_b),
+            natural_compare(huge_b, huge_a).reverse()
+        );
+        assert_eq!(natural_compare("第2話", "第10話"), Ordering::Less);
     }
 }

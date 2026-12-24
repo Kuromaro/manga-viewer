@@ -79,8 +79,15 @@ pub fn ui_button(
         _ => (px(12.), px(6.)),
     };
 
+    let id: ElementId = id.into();
+    let selector_id = id.clone();
+
     div()
         .id(id)
+        .debug_selector(move || match &selector_id {
+            ElementId::Name(name) => name.to_string(),
+            other => format!("{other:?}"),
+        })
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -222,8 +229,15 @@ pub fn toggle_switch(
     theme: ThemeTokens,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let id: ElementId = id.into();
+    let selector_id = id.clone();
+
     div()
         .id(id)
+        .debug_selector(move || match &selector_id {
+            ElementId::Name(name) => name.to_string(),
+            other => format!("{other:?}"),
+        })
         .w(px(38.))
         .h(px(22.))
         .flex_shrink_0()

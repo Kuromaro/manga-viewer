@@ -105,6 +105,7 @@ pub struct ShelfView {
     pregen_tx: flume::Sender<PreGenProgressEvent>,
     pregen_cancel_flag: Option<Arc<AtomicBool>>,
     watcher_stop: Option<Arc<AtomicBool>>,
+    enable_watcher: bool,
     last_internal_fs_action_at: Option<Instant>,
     pending_watcher_rescan: bool,
     pending_toast: Option<(String, bool)>,
@@ -146,6 +147,29 @@ impl ShelfView {
         gc: TextureGcQueue,
         theme: ThemeTokens,
         initial_folder: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_watcher(
+            config_manager,
+            is_reader_active,
+            gc,
+            theme,
+            initial_folder,
+            true,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_watcher(
+        config_manager: Arc<Mutex<ConfigManager>>,
+        is_reader_active: Arc<AtomicBool>,
+        gc: TextureGcQueue,
+        theme: ThemeTokens,
+        initial_folder: Option<PathBuf>,
+        enable_watcher: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -298,6 +322,7 @@ impl ShelfView {
             pregen_tx,
             pregen_cancel_flag: None,
             watcher_stop: None,
+            enable_watcher,
             last_internal_fs_action_at: None,
             pending_watcher_rescan: false,
             pending_toast: None,
@@ -348,6 +373,129 @@ impl ShelfView {
             cb(event, window, cx);
             self.on_event = Some(cb);
         }
+    }
+
+    #[doc(hidden)]
+    pub fn filtered_book_count(&self) -> usize {
+        self.filtered_indices.len()
+    }
+
+    #[doc(hidden)]
+    pub fn total_book_count(&self) -> usize {
+        self.all_books.len()
+    }
+
+    #[doc(hidden)]
+    pub fn is_scanning(&self) -> bool {
+        self.is_scanning
+    }
+
+    #[doc(hidden)]
+    pub fn grid_columns(&self) -> usize {
+        self.last_columns
+    }
+
+    #[doc(hidden)]
+    pub fn selected_index(&self) -> Option<usize> {
+        self.selected_index
+    }
+
+    #[doc(hidden)]
+    pub fn selected_book_path(&self) -> Option<PathBuf> {
+        let pos = self.selected_index?;
+        let book_idx = *self.filtered_indices.get(pos)?;
+        self.all_books.get(book_idx).map(|b| b.path.clone())
+    }
+
+    #[doc(hidden)]
+    pub fn current_folder(&self) -> Option<&PathBuf> {
+        self.folder.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn is_rename_modal_open(&self) -> bool {
+        self.rename_modal.is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn is_duplicate_mode(&self) -> bool {
+        self.duplicate_mode
+    }
+
+    #[doc(hidden)]
+    pub fn search_input_entity(&self) -> &Entity<TextInput> {
+        &self.search_input
+    }
+
+    #[doc(hidden)]
+    pub fn trigger_open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.emit_event(ShelfEvent::OpenSettings, window, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn trigger_prompt_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_folder_picker(window, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn trigger_set_sort_order(&mut self, order: SortOrder, cx: &mut Context<Self>) {
+        self.set_sort_order(order, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn trigger_toggle_duplicate_mode(&mut self, cx: &mut Context<Self>) {
+        self.toggle_duplicate_mode(cx);
+    }
+
+    #[doc(hidden)]
+    pub fn trigger_open_rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.selected_book_path() {
+            if let Some(book) = self.all_books.iter().find(|b| b.path == path).cloned() {
+                self.open_rename_modal(book, window, cx);
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn trigger_clear_search(&mut self, cx: &mut Context<Self>) {
+        self.clear_search(cx);
+    }
+
+    #[doc(hidden)]
+    pub fn rename_modal_input_entity(&self) -> Option<&Entity<TextInput>> {
+        self.rename_modal.as_ref().map(|m| &m.input)
+    }
+
+    #[doc(hidden)]
+    pub fn rename_modal_eval(&self, cx: &App) -> Option<(bool, bool, Option<String>)> {
+        let state = self.rename_modal.as_ref()?;
+        let base = state.input.read(cx).text().to_string();
+        Some(state.evaluate_input(&base))
+    }
+
+    #[doc(hidden)]
+    pub fn is_drop_modal_open(&self) -> bool {
+        self.drop_modal.is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn drop_modal_file_count(&self) -> usize {
+        self.drop_modal.as_ref().map_or(0, |m| m.dropped_files.len())
+    }
+
+    #[doc(hidden)]
+    pub fn book_paths_in_display_order(&self) -> Vec<PathBuf> {
+        self.books_in_display_order()
+    }
+
+    #[doc(hidden)]
+    pub fn trigger_external_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_external_paths(paths, window, cx);
     }
 
     fn notify_toast(

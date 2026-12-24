@@ -68,6 +68,12 @@ fn resolve_watcher_events(events: Vec<ShelfChangeEvent>) -> WatcherMessage {
 
 impl ShelfView {
     pub(super) fn restart_watcher(&mut self, folder: PathBuf, f_gen: u64, cx: &mut Context<Self>) {
+        if !self.enable_watcher {
+            if let Some(stop) = self.watcher_stop.take() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
         if let Some(stop) = self.watcher_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }

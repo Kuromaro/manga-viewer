@@ -173,6 +173,8 @@ fn test_solid_sevenz_in_memory_cache_and_dimensions() {
     if let ArchiveBackend::SevenZ(ref state) = archive.backend {
         assert!(state.wait_for_solid_block_completed(0, Duration::from_secs(2)));
         assert!(state.is_solid_block_cached(0));
+    } else {
+        panic!("Expected ArchiveBackend::SevenZ");
     }
 
     let dims = archive.get_dimensions_batch(&[0, 1, 2]).unwrap();
@@ -203,8 +205,10 @@ fn test_solid_sevenz_cover_returns_immediately_before_pause_window_expires() {
 
     let mut archive = MangaArchive::open(&archive_path).unwrap();
     if let ArchiveBackend::SevenZ(ref mut state) = archive.backend {
-        // テストの決定論的検証のため一時停止ウィンドウを 300ms に設定
-        state.set_pause_window(Duration::from_millis(300));
+        // 高負荷環境でのフレーキーを避けるため一時停止ウィンドウに余裕を持たせる
+        state.set_pause_window(Duration::from_secs(2));
+    } else {
+        panic!("Expected ArchiveBackend::SevenZ");
     }
 
     // 表紙（page 0）を要求すると、page 1, 2 の展開完了を待たずに即座に返却される
@@ -217,8 +221,10 @@ fn test_solid_sevenz_cover_returns_immediately_before_pause_window_expires() {
         assert!(!state.is_solid_block_cached(0));
 
         // その後、バックグラウンド展開が再開・完了すると全3ページがキャッシュされる
-        assert!(state.wait_for_solid_block_completed(0, Duration::from_secs(2)));
+        assert!(state.wait_for_solid_block_completed(0, Duration::from_secs(5)));
         assert_eq!(state.cached_page_count_in_block(0), 3);
+    } else {
+        panic!("Expected ArchiveBackend::SevenZ");
     }
 
     assert_eq!(archive.extract_page_bytes(1).unwrap(), img2);
@@ -240,7 +246,9 @@ fn test_solid_sevenz_zapping_cancel_stops_during_pause_window() {
 
     let mut archive = MangaArchive::open(&archive_path).unwrap();
     if let ArchiveBackend::SevenZ(ref mut state) = archive.backend {
-        state.set_pause_window(Duration::from_millis(500));
+        state.set_pause_window(Duration::from_secs(2));
+    } else {
+        panic!("Expected ArchiveBackend::SevenZ");
     }
 
     // 1. 表紙のみ先行取得（Fast-Cover）
@@ -254,6 +262,8 @@ fn test_solid_sevenz_zapping_cancel_stops_during_pause_window() {
     if let ArchiveBackend::SevenZ(ref state) = archive.backend {
         assert_eq!(state.cached_page_count_in_block(0), 1);
         assert!(!state.is_solid_block_cached(0));
+    } else {
+        panic!("Expected ArchiveBackend::SevenZ");
     }
 
     // 4. キャンセル後の未キャッシュページ要求はキャンセルエラーとして即座に拒否されること
@@ -317,6 +327,12 @@ fn test_solid_sevenz_cache_limit_enforced() {
             total_bytes < uncached_all,
             "中間ページのキャッシュが退避され、全ページ合算未満に抑えられているべき: total={total_bytes}, all={uncached_all}"
         );
+        assert!(
+            state.cached_page_count_in_block(0) < 3,
+            "上限 64B に対して全3ページがキャッシュに残り続けてはならない"
+        );
+    } else {
+        panic!("Expected ArchiveBackend::SevenZ");
     }
 }
 

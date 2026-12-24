@@ -1,29 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
-mod i18n;
-mod image_util;
-mod input_bindings;
-mod media;
-mod platform;
-mod reader;
-mod settings;
-mod shelf;
-mod ui;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::*;
 use gpui_platform::application;
 use manga_core::{ConfigManager, StoragePaths};
-use parking_lot::Mutex;
-
-use crate::app::MangaApp;
-use crate::platform::windows::{
-    clamp_window_state, physical_to_logical_window_state,
-    SingleInstanceGuard, MAIN_WINDOW_TITLE,
+use manga_viewer::app::MangaApp;
+use manga_viewer::i18n;
+use manga_viewer::platform::windows::{
+    clamp_window_state, display_scale_factor_for_point, is_mica_supported,
+    physical_to_logical_window_state, SingleInstanceGuard, MAIN_WINDOW_TITLE,
 };
+use manga_viewer::ui;
+use parking_lot::Mutex;
 
 /// 最小ウィンドウ幅（論理px: スリム化後のヘッダー最長表示＋カード幅170px×5列が収まる幅）
 const MIN_WINDOW_WIDTH_PX: f32 = 1024.0;
@@ -47,20 +37,20 @@ fn main() {
         .window_state
         .as_ref()
         .map(clamp_window_state);
-    let initial_background = crate::ui::theme::to_gpui_background(
+    let initial_background = ui::theme::to_gpui_background(
         config_mgr.config().window_material,
-        crate::platform::windows::is_mica_supported(),
+        is_mica_supported(),
     );
     let config_manager = Arc::new(Mutex::new(config_mgr));
 
     application()
-        .with_assets(crate::ui::assets::EmbeddedAssets)
+        .with_assets(ui::assets::EmbeddedAssets)
         .run(move |cx: &mut App| {
             // GPUI の DPI 初期化後にモニタ情報を取得し、対象 display_id と個別モニタ DPI で復元する
             let (display_id, bounds) = if let Some(ws) = saved_window_state.as_ref() {
                 let cx_p = ws.x.saturating_add((ws.width as i32) / 2);
                 let cy_p = ws.y.saturating_add((ws.height as i32) / 2);
-                let target_scale = crate::platform::windows::display_scale_factor_for_point(cx_p, cy_p);
+                let target_scale = display_scale_factor_for_point(cx_p, cy_p);
                 let displays = cx.displays();
                 let matched_display = displays.iter().find(|d| {
                     let b = d.bounds();

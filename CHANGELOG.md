@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [v2.11.4] - 2026-12-24
+
+### 🧪 テスト基盤・品質改善 (`manga-core` `v5.5.2`)
+- **GPUI ヘッドレス E2E テスト基盤の追加と主要フロー検証**:
+  - `gpui` の `test-support` フィーチャー（`TestAppContext` / `VisualTestContext`）を `[dev-dependencies]` に導入し、本棚・リーダー・設定画面・UI 部品のヘッドレス E2E テスト 4 スイート（計 16 件）を追加しました。
+  - 本棚（読込・リサイズ列数追従・検索/ソート/重複・F2 リネーム異常系/正常系・外部ドロップ取込・フォルダ選択・起動時の欠落履歴フォルダ非同期掃除）、リーダー（ダブルクリック遷移・HUD 戻る・ページ送り・隣接書籍切替・外部ドロップ・破損アーカイブ復帰・終了時保存・全画面閉じるフック）、設定（全 5 タブ・テーマ/言語切替・NG 検証/登録・キャッシュクリア確認）、UI 部品（`TextInput`・`ConfirmModal` 実描画クリック）をカバーしています。
+  - `crates/manga-viewer` を `src/lib.rs` + 薄い `src/main.rs` 構成へ分離し、テスト時のみ Win32 API や常駐監視を差し替える `PlatformHooks` および `debug_selector` を追加しました。
+  - ※ 追加依存（`proptest`、`futures-concurrency`、`postage` 等）は `[dev-dependencies]` のみであり、本番リリースバイナリおよび同梱サードパーティライセンス一覧には影響しません。
+- **既存単体・結合テストの精査修正とリファクタリング**:
+  - `manga-core` 側で、恒真アサーションの修正、`PENDING_META_TEST_LOCK` 共通化による並列競合解消、固定 `sleep` のタイムアウト付きポーリング化、実仕様に即した期待値・異常系補強、`layout.rs` の肥大テスト分割（8 テストへ分離）、`archive/tests.rs` の重複整理・早期 `drop` を実施しました。
+  - `manga-viewer` 側で、`LocaleGuard` によるグローバルロケール競合防止、LRU 退避・NG エラー種別・文字数上限等の検証強化、本番経路 `apply_missing_recent_folders_cleanup_memory` の直接テスト化、`filter_third_party_licenses_from` 切り出しによる固定データ検証化、`define_icons!` マクロによる `IconName` 定義の一本化を実施しました。
+  - ユーザー向け機能・UI 仕様の変更はありません。
+
 ## [v2.11.3] - 2026-12-23
 
 ### 🐛 バグ修正 (`manga-core` `v5.5.1` 据え置き)

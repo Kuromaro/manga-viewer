@@ -83,6 +83,7 @@ impl SettingsModal {
                                     let e = ent.clone();
                                     div()
                                         .id(("language-card", i))
+                                        .debug_selector(move || format!("language-card-{i}"))
                                         .relative()
                                         .flex_1()
                                         .min_w_0()
@@ -219,6 +220,7 @@ impl SettingsModal {
 
                                     div()
                                         .id(("theme-card", i))
+                                        .debug_selector(move || format!("theme-card-{i}"))
                                         .relative()
                                         .flex_1()
                                         .min_w_0()

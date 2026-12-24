@@ -9,10 +9,10 @@ use manga_core::{ConfigManager, SupportedFormat, ThemeMode, WindowMaterial, Wind
 use parking_lot::Mutex;
 
 use crate::i18n;
+use crate::platform::hooks::PlatformHooks;
 use crate::platform::windows::{
     detect_system_dark_mode, find_missing_recent_folders,
-    install_second_instance_listener, is_mica_supported, is_own_window_minimized,
-    logical_to_physical_window_state, set_window_dark_mode,
+    install_second_instance_listener, logical_to_physical_window_state,
 };
 use crate::reader::{ReaderEvent, ReaderView};
 use crate::settings::{SettingsModal, SettingsModalEvent};
@@ -33,6 +33,7 @@ pub struct MangaApp {
     focus_handle: FocusHandle,
     config_manager: Arc<Mutex<ConfigManager>>,
     gc: TextureGcQueue,
+    hooks: PlatformHooks,
     theme: ThemeTokens,
     window_material: WindowMaterial,
     active_view: ActiveView,
@@ -53,11 +54,31 @@ impl MangaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_hooks(
+            config_manager,
+            initial_arg,
+            PlatformHooks::windows_default(),
+            window,
+            cx,
+        )
+    }
+
+    pub fn new_with_hooks(
+        config_manager: Arc<Mutex<ConfigManager>>,
+        initial_arg: Option<PathBuf>,
+        hooks: PlatformHooks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (initial_theme_mode, initial_material) = {
             let mgr = config_manager.lock();
             (mgr.config().theme, mgr.config().window_material)
         };
-        let theme = ThemeTokens::resolve_with_material(initial_theme_mode, initial_material);
+        let theme = ThemeTokens::resolve_with_material_support(
+            initial_theme_mode,
+            initial_material,
+            (hooks.is_mica_supported)(),
+        );
         let gc = TextureGcQueue::new();
         let is_reader_active = Arc::new(AtomicBool::new(false));
 
@@ -70,24 +91,28 @@ impl MangaApp {
         };
 
         let self_entity = cx.entity().clone();
+        let reader_hooks = hooks.clone();
         let reader = cx.new(|cx| {
-            ReaderView::new(
+            ReaderView::new_with_hooks(
                 Arc::clone(&config_manager),
                 Arc::clone(&is_reader_active),
                 gc.clone(),
                 theme,
+                reader_hooks,
                 cx,
             )
         });
 
+        let enable_watcher = hooks.enable_shelf_watcher;
         let shelf = cx.new(|cx| {
             let parent = self_entity.clone();
-            ShelfView::new(
+            ShelfView::new_with_watcher(
                 Arc::clone(&config_manager),
                 Arc::clone(&is_reader_active),
                 gc.clone(),
                 theme,
                 initial_folder,
+                enable_watcher,
                 window,
                 cx,
             )
@@ -158,11 +183,12 @@ impl MangaApp {
         let cfg_close = Arc::clone(&config_manager);
         let reader_close = reader.clone();
         let shelf_close = shelf.clone();
+        let is_min_close = Arc::clone(&hooks.is_own_window_minimized);
         window.on_window_should_close(cx, move |window, cx| {
             let is_full = window.is_fullscreen();
             let wb = window.window_bounds();
             let b = wb.get_bounds();
-            let is_min = is_own_window_minimized()
+            let is_min = (is_min_close)()
                 || b.origin.x <= px(-16000.)
                 || b.origin.y <= px(-16000.);
 
@@ -207,132 +233,142 @@ impl MangaApp {
         });
 
         // 2重起動インスタンスからの WM_COPYDATA 引数転送を受信するフックを登録（有界チャネル）
-        let (ipc_tx, ipc_rx) = flume::bounded::<PathBuf>(32);
-        let ipc_tx_reg = ipc_tx.clone();
-        if !install_second_instance_listener(ipc_tx_reg.clone()) {
-            cx.spawn(async move |_, cx| {
-                for _ in 0..10 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    if install_second_instance_listener(ipc_tx_reg.clone()) {
+        if hooks.enable_second_instance_listener {
+            let (ipc_tx, ipc_rx) = flume::bounded::<PathBuf>(32);
+            let ipc_tx_reg = ipc_tx.clone();
+            if !install_second_instance_listener(ipc_tx_reg.clone()) {
+                cx.spawn(async move |_, cx| {
+                    for _ in 0..10 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        if install_second_instance_listener(ipc_tx_reg.clone()) {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(path) = ipc_rx.recv_async().await {
+                    let ok = this
+                        .update_in(cx, |app, window, cx| {
+                            app.handle_second_instance_path(path, window, cx);
+                        })
+                        .is_ok();
+                    if !ok {
                         break;
                     }
                 }
             })
             .detach();
         }
-        cx.spawn_in(window, async move |this, cx| {
-            while let Ok(path) = ipc_rx.recv_async().await {
-                let ok = this
-                    .update_in(cx, |app, window, cx| {
-                        app.handle_second_instance_path(path, window, cx);
-                    })
-                    .is_ok();
-                if !ok {
-                    break;
-                }
-            }
-        })
-        .detach();
 
         // 起動時：存在しない履歴フォルダとキャッシュDBのバックグラウンド自動掃除
-        let recent_paths_to_check: Vec<PathBuf> = config_manager
-            .lock()
-            .config()
-            .recent_folders
-            .iter()
-            .map(|e| e.path.clone())
-            .collect();
-        if !recent_paths_to_check.is_empty() {
-            let app_config_manager_cleanup = Arc::clone(&config_manager);
+        if hooks.enable_startup_recent_cleanup {
+            let recent_paths_to_check: Vec<PathBuf> = config_manager
+                .lock()
+                .config()
+                .recent_folders
+                .iter()
+                .map(|e| e.path.clone())
+                .collect();
+            if !recent_paths_to_check.is_empty() {
+                let app_config_manager_cleanup = Arc::clone(&config_manager);
+                cx.spawn(async move |this, cx| {
+                    let missing = cx
+                        .background_executor()
+                        .spawn(async move { find_missing_recent_folders(&recent_paths_to_check) })
+                        .await;
+                    if !missing.is_empty() {
+                        let config_manager = Arc::clone(&app_config_manager_cleanup);
+                        let db_paths_opt = this
+                            .update(cx, |app, cx| {
+                                let db_paths = {
+                                    let mut mgr = app.config_manager.lock();
+                                    crate::platform::windows::apply_missing_recent_folders_cleanup_memory(
+                                        &mut mgr, &missing,
+                                    )
+                                };
+                                if db_paths.is_some() {
+                                    app.shelf.update(cx, |_, cx| cx.notify());
+                                    cx.notify();
+                                }
+                                db_paths
+                            })
+                            .ok()
+                            .flatten();
+                        if let Some(db_paths) = db_paths_opt {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    for db_path in db_paths {
+                                        manga_core::store::remove_redb_file(&db_path);
+                                    }
+                                    let _ = config_manager.lock().save();
+                                })
+                                .await;
+                        }
+                    }
+                })
+                .detach();
+            }
+        }
+
+        // Windows システムテーマ変更の動的追従（ThemeMode::System 時のみレジストリ参照）
+        if hooks.enable_system_theme_polling {
+            let mut last_sys_dark = detect_system_dark_mode();
             cx.spawn(async move |this, cx| {
-                let missing = cx
-                    .background_executor()
-                    .spawn(async move { find_missing_recent_folders(&recent_paths_to_check) })
-                    .await;
-                if !missing.is_empty() {
-                    let config_manager = Arc::clone(&app_config_manager_cleanup);
-                    let db_paths_opt = this
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(2))
+                        .await;
+                    let is_system_mode = this
+                        .read_with(cx, |app, _| {
+                            app.config_manager.lock().config().theme == ThemeMode::System
+                        })
+                        .unwrap_or(false);
+                    if !is_system_mode {
+                        continue;
+                    }
+                    let now_dark = detect_system_dark_mode();
+                    if now_dark == last_sys_dark {
+                        continue;
+                    }
+                    last_sys_dark = now_dark;
+                    let ok = this
                         .update(cx, |app, cx| {
-                            let db_paths = {
-                                let mut mgr = app.config_manager.lock();
-                                crate::platform::windows::apply_missing_recent_folders_cleanup_memory(
-                                    &mut mgr, &missing,
-                                )
-                            };
-                            if db_paths.is_some() {
-                                app.shelf.update(cx, |_, cx| cx.notify());
+                            let mode = app.config_manager.lock().config().theme;
+                            if mode == ThemeMode::System {
+                                let material = app.window_material;
+                                let next_theme = ThemeTokens::resolve_with_material_support(
+                                    ThemeMode::System,
+                                    material,
+                                    (app.hooks.is_mica_supported)(),
+                                );
+                                app.theme = next_theme;
+                                (app.hooks.set_window_dark_mode)(next_theme.is_dark);
+                                app.shelf.update(cx, |s, cx| s.set_theme(next_theme, cx));
+                                app.reader.update(cx, |r, cx| r.set_theme(next_theme, cx));
+                                if let Some(modal) = &app.settings_modal {
+                                    modal.update(cx, |m, cx| m.set_system_theme(next_theme, cx));
+                                }
                                 cx.notify();
                             }
-                            db_paths
                         })
-                        .ok()
-                        .flatten();
-                    if let Some(db_paths) = db_paths_opt {
-                        cx.background_executor()
-                            .spawn(async move {
-                                for db_path in db_paths {
-                                    manga_core::store::remove_redb_file(&db_path);
-                                }
-                                let _ = config_manager.lock().save();
-                            })
-                            .await;
+                        .is_ok();
+                    if !ok {
+                        break;
                     }
                 }
             })
             .detach();
         }
 
-        // Windows システムテーマ変更の動的追従（ThemeMode::System 時のみレジストリ参照）
-        let mut last_sys_dark = detect_system_dark_mode();
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(2))
-                    .await;
-                let is_system_mode = this
-                    .read_with(cx, |app, _| {
-                        app.config_manager.lock().config().theme == ThemeMode::System
-                    })
-                    .unwrap_or(false);
-                if !is_system_mode {
-                    continue;
-                }
-                let now_dark = detect_system_dark_mode();
-                if now_dark == last_sys_dark {
-                    continue;
-                }
-                last_sys_dark = now_dark;
-                let ok = this
-                    .update(cx, |app, cx| {
-                        let mode = app.config_manager.lock().config().theme;
-                        if mode == ThemeMode::System {
-                            let material = app.window_material;
-                            let next_theme =
-                                ThemeTokens::resolve_with_material(ThemeMode::System, material);
-                            app.theme = next_theme;
-                            set_window_dark_mode(next_theme.is_dark);
-                            app.shelf.update(cx, |s, cx| s.set_theme(next_theme, cx));
-                            app.reader.update(cx, |r, cx| r.set_theme(next_theme, cx));
-                            if let Some(modal) = &app.settings_modal {
-                                modal.update(cx, |m, cx| m.set_system_theme(next_theme, cx));
-                            }
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-                if !ok {
-                    break;
-                }
-            }
-        })
-        .detach();
-
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             config_manager,
             gc,
+            hooks,
             theme,
             window_material: initial_material,
             active_view: ActiveView::Shelf,
@@ -360,10 +396,10 @@ impl MangaApp {
         let appearance = match self.active_view {
             // リーダー表示中は没入感を損なわないよう常に不透明純黒を維持する
             ActiveView::Reader => WindowBackgroundAppearance::Opaque,
-            ActiveView::Shelf => to_gpui_background(self.window_material, is_mica_supported()),
+            ActiveView::Shelf => to_gpui_background(self.window_material, (self.hooks.is_mica_supported)()),
         };
         window.set_background_appearance(appearance);
-        set_window_dark_mode(self.theme.is_dark);
+        (self.hooks.set_window_dark_mode)(self.theme.is_dark);
     }
 
     fn open_book(&mut self, book_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -431,7 +467,11 @@ impl MangaApp {
                         (mgr.config().theme, mgr.config().window_material)
                     };
                     app.window_material = material;
-                    let next_theme = ThemeTokens::resolve_with_material(mode, material);
+                    let next_theme = ThemeTokens::resolve_with_material_support(
+                        mode,
+                        material,
+                        (app.hooks.is_mica_supported)(),
+                    );
                     app.theme = next_theme;
                     app.shelf.update(cx, |s, cx| s.set_theme(next_theme, cx));
                     app.reader.update(cx, |r, cx| r.set_theme(next_theme, cx));
@@ -561,6 +601,57 @@ impl MangaApp {
             }
             self.open_book(path, window, cx);
         }
+    }
+
+    #[doc(hidden)]
+    pub fn is_reader_active(&self) -> bool {
+        self.active_view == ActiveView::Reader
+    }
+
+    #[doc(hidden)]
+    pub fn is_settings_open(&self) -> bool {
+        self.settings_modal.is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn current_book_path(&self) -> Option<&PathBuf> {
+        self.current_book_path.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn last_toast_message(&self) -> Option<&str> {
+        self.toast.as_ref().map(|t| t.message.as_str())
+    }
+
+    #[doc(hidden)]
+    pub fn shelf_entity(&self) -> &Entity<ShelfView> {
+        &self.shelf
+    }
+
+    #[doc(hidden)]
+    pub fn reader_entity(&self) -> &Entity<ReaderView> {
+        &self.reader
+    }
+
+    #[doc(hidden)]
+    pub fn settings_modal_entity(&self) -> Option<&Entity<SettingsModal>> {
+        self.settings_modal.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn theme_is_dark(&self) -> bool {
+        self.theme.is_dark
+    }
+
+    #[doc(hidden)]
+    pub fn trigger_external_drop(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let external = ExternalPaths(paths.into());
+        self.on_external_drop(&external, window, cx);
     }
 }
 

@@ -757,6 +757,12 @@ mod tests {
         let res = detect_duplicate_books(&books, 5);
         assert_eq!(res.group_count, 1);
         assert_eq!(res.duplicate_indices.len(), 2);
+        assert!(res.badge_by_path.contains_key(&books[0].path));
+        assert!(res.badge_by_path.contains_key(&books[1].path));
+        assert_eq!(
+            res.badge_by_path[&books[0].path].group_id,
+            res.badge_by_path[&books[1].path].group_id
+        );
         assert!(!res.badge_by_path.contains_key(&books[2].path));
     }
 

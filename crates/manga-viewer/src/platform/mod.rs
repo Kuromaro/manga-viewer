@@ -1,3 +1,5 @@
+pub mod hooks;
+
 #[cfg(windows)]
 pub mod windows;
 

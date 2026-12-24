@@ -796,10 +796,45 @@ mod tests {
         manager.update_effective_cache_dir();
         assert_eq!(manager.effective_cache_dir(), already_nested);
 
-        // 存在しないドライブ・不正パスなど書き込み不可なパスが指定された場合はデフォルトへ安全にフォールバック
-        manager.config_mut().custom_cache_dir = Some(PathBuf::from("Z:\\?:invalid_drive\\cache"));
+        // 書き込み不可なパス（既存ファイルを親ディレクトリとして指定）の場合はデフォルトへ安全にフォールバック
+        let blocker_file = dir.path().join("not_a_dir");
+        fs::write(&blocker_file, b"x").unwrap();
+        manager.config_mut().custom_cache_dir = Some(blocker_file.join("cache"));
         manager.update_effective_cache_dir();
         assert_eq!(manager.effective_cache_dir(), expected_default);
+
+        #[cfg(windows)]
+        {
+            manager.config_mut().custom_cache_dir = Some(PathBuf::from("Z:\\?:invalid_drive\\cache"));
+            manager.update_effective_cache_dir();
+            assert_eq!(manager.effective_cache_dir(), expected_default);
+        }
+    }
+
+    #[test]
+    fn test_invalid_toml_and_recent_folder_operations() {
+        let dir = tempdir().unwrap();
+        let paths = StoragePaths::from_custom_base(dir.path(), true);
+        assert!(toml::from_str::<AppConfig>("language = [invalid").is_err());
+
+        let mut manager = ConfigManager::new(paths);
+        let folder_a = dir.path().join("folder_a");
+        let folder_b = dir.path().join("folder_b");
+        fs::create_dir_all(&folder_a).unwrap();
+        fs::create_dir_all(&folder_b).unwrap();
+
+        manager.config_mut().touch_recent_folder(folder_a.clone());
+        manager.config_mut().touch_recent_folder(folder_b.clone());
+        assert_eq!(manager.config().recent_folders.len(), 2);
+        assert_eq!(manager.config().recent_folders[0].path, folder_b);
+
+        manager.config_mut().touch_recent_folder(folder_a.clone());
+        assert_eq!(manager.config().recent_folders.len(), 2);
+        assert_eq!(manager.config().recent_folders[0].path, folder_a);
+
+        manager.config_mut().remove_recent_folder(&folder_b);
+        assert_eq!(manager.config().recent_folders.len(), 1);
+        assert_eq!(manager.config().recent_folders[0].path, folder_a);
     }
 
     #[test]

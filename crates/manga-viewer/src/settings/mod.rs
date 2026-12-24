@@ -619,6 +619,66 @@ impl SettingsModal {
         cx.emit(SettingsModalEvent::Closed);
     }
 
+    #[doc(hidden)]
+    pub fn active_tab_index(&self) -> usize {
+        SettingsTab::ALL
+            .iter()
+            .position(|t| *t == self.active_tab)
+            .unwrap_or(0)
+    }
+
+    #[doc(hidden)]
+    pub fn is_confirm_dialog_open(&self) -> bool {
+        self.confirm_dialog.is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn ng_keywords(&self) -> &[String] {
+        &self.draft.ng_keywords
+    }
+
+    #[doc(hidden)]
+    pub fn ng_input_entity(&self) -> &Entity<TextInput> {
+        &self.ng_input
+    }
+
+    #[doc(hidden)]
+    pub fn trigger_apply_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.draft.theme = mode;
+        self.apply_preview_theme(mode, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn trigger_apply_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.apply_preview_language(language, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn trigger_submit_ng_keyword(&mut self, cx: &mut Context<Self>) {
+        self.submit_ng_keyword(cx);
+    }
+
+    #[doc(hidden)]
+    pub fn trigger_request_clear_cache(&mut self, cx: &mut Context<Self>) {
+        self.request_clear_cache(cx);
+    }
+
+    #[doc(hidden)]
+    pub fn take_confirm_dialog_action(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::ui::modal::WindowActionCallback> {
+        let dialog = self.confirm_dialog.take()?;
+        cx.notify();
+        Some(dialog.on_confirm)
+    }
+
+    #[doc(hidden)]
+    pub fn trigger_confirm_dialog_cancel(&mut self, cx: &mut Context<Self>) {
+        self.confirm_dialog = None;
+        cx.notify();
+    }
+
     fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.ng_input.read(cx).focus_handle(cx).is_focused(window)
             || self
@@ -828,6 +888,7 @@ impl Render for SettingsModal {
                 };
                 div()
                     .id(("settings-tab", i))
+                    .debug_selector(move || format!("settings-tab-{i}"))
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -950,6 +1011,7 @@ impl Render for SettingsModal {
                     .child(
                         div()
                             .id("settings-close-x")
+                            .debug_selector(|| "settings-close-x".to_string())
                             .w(px(28.))
                             .h(px(28.))
                             .rounded(px(6.))

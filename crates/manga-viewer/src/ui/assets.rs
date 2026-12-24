@@ -283,12 +283,12 @@ mod tests {
                 .load(path)
                 .unwrap()
                 .unwrap_or_else(|| panic!("missing asset: {}", path));
-            let text = std::str::from_utf8(&loaded).unwrap();
+            let text = std::str::from_utf8(&loaded).unwrap().trim();
             assert!(text.starts_with("<svg "), "invalid svg header: {}", path);
             assert!(text.ends_with("</svg>"), "invalid svg footer: {}", path);
             assert!(
-                text.contains("#000000"),
-                "alpha-mask svg must use solid #000000 stroke/fill: {}",
+                text.contains("stroke=\"#000000\"") || text.contains("fill=\"#000000\""),
+                "alpha-mask svg must use solid #000000 stroke/fill attribute: {}",
                 path
             );
         }

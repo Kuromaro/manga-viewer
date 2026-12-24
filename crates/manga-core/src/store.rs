@@ -1153,6 +1153,9 @@ pub fn clear_all_pending_thumbnails() {
 }
 
 #[cfg(test)]
+pub(crate) static PENDING_META_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
@@ -1259,6 +1262,7 @@ mod tests {
 
     #[test]
     fn test_pending_book_meta_lifecycle() {
+        let _pending_guard = PENDING_META_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let key = "test_pending_meta_key_123";
         assert_eq!(get_pending_book_meta(key), None);
 
@@ -1267,6 +1271,19 @@ mod tests {
 
         remove_pending_book_meta(&[key]);
         assert_eq!(get_pending_book_meta(key), None);
+    }
+
+    #[test]
+    fn test_pending_thumbnail_bytes_lifecycle() {
+        let _pending_guard = PENDING_META_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let token = "test_pending_thumb_token_456";
+        assert_eq!(get_pending_thumbnail_bytes(token), None);
+
+        insert_pending_thumbnail_bytes(token.to_string(), vec![1, 2, 3, 4]);
+        assert_eq!(get_pending_thumbnail_bytes(token), Some(vec![1, 2, 3, 4]));
+
+        remove_pending_thumbnail_bytes(&[token.to_string()]);
+        assert_eq!(get_pending_thumbnail_bytes(token), None);
     }
 
     #[test]

@@ -216,8 +216,13 @@ mod tests {
             dynamic_image_to_render_image_fitted(DynamicImage::ImageRgba8(buf), Some((100, 100)));
         let sz = render.size(0);
         assert_eq!((sz.width.0, sz.height.0), (100, 50));
-        // BGRA 変換済みであること
+        // バッファ全体が BGRA 変換済みであること
         let bytes = render.as_bytes(0).unwrap();
-        assert_eq!(&bytes[0..4], &[30, 20, 10, 255]);
+        assert_eq!(bytes.len(), 100 * 50 * 4);
+        assert!(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [30, 20, 10, 255]));
     }
 }

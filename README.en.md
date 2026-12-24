@@ -157,6 +157,10 @@ cargo run -p manga-viewer
 ```powershell
 cargo test --workspace --locked
 ```
+This runs unit and integration tests for `manga-core` as well as headless GPUI E2E tests for `manga-viewer` (`e2e_shelf`, `e2e_reader`, `e2e_settings`, `e2e_ui_components`). To run only the E2E suites:
+```powershell
+cargo test -p manga-viewer --tests --locked
+```
 
 ### Build Release Binary (Portable Single `.exe`)
 ```powershell

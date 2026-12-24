@@ -1,0 +1,314 @@
+mod common;
+
+use std::fs;
+use std::time::Duration;
+
+use gpui::{px, size, TestAppContext};
+use manga_core::{RecentFolderEntry, ViewMode};
+use manga_viewer::i18n::{Locale, LocaleGuard};
+use manga_viewer::platform::hooks::PlatformHooks;
+
+use common::{click_selector, open_app_window, wait_until, TestLibraryEnv};
+
+#[gpui::test]
+async fn shelf_loads_books_and_updates_columns_on_resize(cx: &mut TestAppContext) {
+    let _locale = LocaleGuard::set(Locale::Ja);
+    let env = TestLibraryEnv::new();
+    env.write_zip_book("[作者A] 作品1.zip", 2, 0);
+    env.write_zip_book("[作者B] 作品2.zip", 2, 1);
+    env.write_zip_book("[作者A] 作品3.zip", 2, 2);
+
+    let (app, mut vcx) = open_app_window(
+        cx,
+        &env,
+        PlatformHooks::headless_test(),
+        Some(env.manga_dir.clone()),
+    );
+
+    let loaded = wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_scanning() && s.total_book_count() == 3
+        })
+    });
+    assert!(loaded, "テストフォルダの3冊が本棚に読み込まれるべき");
+
+    // 最小幅 1024px -> 5列
+    vcx.simulate_resize(size(px(1024.), px(684.)));
+    vcx.run_until_parked();
+    let cols_min = app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).grid_columns());
+    assert_eq!(cols_min, 5);
+
+    // フルHD 1920px -> 10列
+    vcx.simulate_resize(size(px(1920.), px(1080.)));
+    vcx.run_until_parked();
+    let cols_fhd = app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).grid_columns());
+    assert_eq!(cols_fhd, 10);
+
+    assert!(vcx.simulate_close());
+}
+
+#[gpui::test]
+async fn shelf_search_sort_duplicate_and_settings_via_ui_clicks(cx: &mut TestAppContext) {
+    let _locale = LocaleGuard::set(Locale::Ja);
+    let env = TestLibraryEnv::new();
+    let book_a1 = env.write_zip_book("[作者A] 銀河物語 第01巻.zip", 2, 0);
+    env.write_zip_book("[作者A] 銀河物語 第1巻 [DL版].cbz", 2, 0);
+    env.write_zip_book("[作者B] 料理の本.zip", 2, 1);
+
+    let (app, mut vcx) = open_app_window(
+        cx,
+        &env,
+        PlatformHooks::headless_test(),
+        Some(env.manga_dir.clone()),
+    );
+
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_scanning() && s.total_book_count() == 3
+        })
+    }));
+
+    // 検索ボックス実クリック -> 実入力で AND / NOT 絞り込み
+    click_selector(&mut vcx, "search-box-shell");
+    vcx.simulate_input("作者A -DL版");
+    vcx.run_until_parked();
+    assert_eq!(
+        app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).filtered_book_count()),
+        1
+    );
+    assert_eq!(
+        app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).selected_book_path()),
+        Some(book_a1)
+    );
+
+    // クリアボタン実クリックで3冊に戻る
+    click_selector(&mut vcx, "btn-clear-search");
+    assert_eq!(
+        app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).filtered_book_count()),
+        3
+    );
+
+    // ソートボタン実クリック -> ドロップダウン項目クリックで切替
+    click_selector(&mut vcx, "btn-sort-dropdown");
+    click_selector(&mut vcx, "sort-opt-1");
+    assert_eq!(
+        app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).filtered_book_count()),
+        3
+    );
+
+    // 重複チェックボタン実クリックで ON / OFF
+    click_selector(&mut vcx, "btn-dup-check");
+    assert!(app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).is_duplicate_mode()));
+    click_selector(&mut vcx, "btn-dup-check");
+    assert!(!app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).is_duplicate_mode()));
+
+    // 設定ボタン実クリックで開閉
+    click_selector(&mut vcx, "btn-settings");
+    assert!(app.read_with(&vcx, |a, _| a.is_settings_open()));
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!app.read_with(&vcx, |a, _| a.is_settings_open()));
+
+    assert!(vcx.simulate_close());
+}
+
+#[gpui::test]
+async fn shelf_f2_rename_validation_error_and_fs_update(cx: &mut TestAppContext) {
+    let _locale = LocaleGuard::set(Locale::Ja);
+    let env = TestLibraryEnv::new();
+    let book1 = env.write_zip_book("[作者A] 変更前.zip", 2, 0);
+    let _book2 = env.write_zip_book("[作者B] 既存本.zip", 2, 1);
+
+    let (app, mut vcx) = open_app_window(
+        cx,
+        &env,
+        PlatformHooks::headless_test(),
+        Some(env.manga_dir.clone()),
+    );
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_scanning() && s.total_book_count() == 2
+        })
+    }));
+
+    // F2 キーでリネームモーダルを開く
+    vcx.simulate_keystrokes("f2");
+    vcx.run_until_parked();
+    assert!(app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).is_rename_modal_open()));
+
+    let rename_input = app
+        .read_with(&vcx, |a, cx| {
+            a.shelf_entity().read(cx).rename_modal_input_entity().cloned()
+        })
+        .expect("リネーム入力欄が存在すること");
+
+    // 1. 不正文字を含むファイル名 -> 確定不可かつエラー表示
+    rename_input.update(&mut vcx, |i, cx| i.set_text("bad:name", cx));
+    vcx.run_until_parked();
+    let (_, can_submit_bad, err_bad) = app
+        .read_with(&vcx, |a, cx| a.shelf_entity().read(cx).rename_modal_eval(cx))
+        .unwrap();
+    assert!(!can_submit_bad);
+    assert!(err_bad.is_some());
+
+    // 2. 既存ファイルと同名 -> 確定不可かつエラー表示
+    rename_input.update(&mut vcx, |i, cx| i.set_text("[作者B] 既存本", cx));
+    vcx.run_until_parked();
+    let (_, can_submit_dup, err_dup) = app
+        .read_with(&vcx, |a, cx| a.shelf_entity().read(cx).rename_modal_eval(cx))
+        .unwrap();
+    assert!(!can_submit_dup);
+    assert!(err_dup.is_some());
+
+    // 3. 有効名へ変更 -> 確定ボタンクリックで FS・一覧・選択追従が更新されること
+    rename_input.update(&mut vcx, |i, cx| i.set_text("[作者A] 変更後", cx));
+    vcx.run_until_parked();
+    let (_, can_submit_ok, err_ok) = app
+        .read_with(&vcx, |a, cx| a.shelf_entity().read(cx).rename_modal_eval(cx))
+        .unwrap();
+    assert!(can_submit_ok);
+    assert!(err_ok.is_none());
+
+    click_selector(&mut vcx, "rename-ok-btn");
+    let renamed_path = env.manga_dir.join("[作者A] 変更後.zip");
+    let updated = wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_rename_modal_open()
+                && s.total_book_count() == 2
+                && s.selected_book_path() == Some(renamed_path.clone())
+        })
+    });
+    assert!(updated, "リネーム確定後に一覧・選択が追従するべき");
+    assert!(!book1.exists());
+    assert!(renamed_path.exists());
+    assert!(vcx.simulate_close());
+}
+
+#[gpui::test]
+async fn shelf_external_drop_import_copy_flow(cx: &mut TestAppContext) {
+    let _locale = LocaleGuard::set(Locale::Ja);
+    let env = TestLibraryEnv::new();
+    let src_env = TestLibraryEnv::new();
+    env.write_zip_book("[既存] 1冊目.zip", 1, 0);
+    let dropped_zip = src_env.write_zip_book("[取込] 2冊目.zip", 1, 1);
+
+    let (app, mut vcx) = open_app_window(
+        cx,
+        &env,
+        PlatformHooks::headless_test(),
+        Some(env.manga_dir.clone()),
+    );
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_scanning() && s.total_book_count() == 1
+        })
+    }));
+
+    // 外部ドロップイベントで取込確認モーダルが開くこと
+    app.update_in(&mut vcx, |a, window, cx| {
+        a.trigger_external_drop(vec![dropped_zip.clone()], window, cx);
+    });
+    vcx.run_until_parked();
+    assert!(app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).is_drop_modal_open()));
+    assert_eq!(
+        app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).drop_modal_file_count()),
+        1
+    );
+
+    // コピー取込ボタン実クリック
+    click_selector(&mut vcx, "drop-copy-btn");
+    let imported_path = env.manga_dir.join("[取込] 2冊目.zip");
+    let imported = wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_drop_modal_open() && !s.is_scanning() && s.total_book_count() == 2
+        })
+    });
+    assert!(imported, "コピー取込後に本棚が2冊になるべき");
+    assert!(dropped_zip.exists(), "コピーなので元ファイルは残るべき");
+    assert!(imported_path.exists());
+    assert!(vcx.simulate_close());
+}
+
+#[gpui::test]
+async fn shelf_folder_picker_uses_simulated_path_prompt(cx: &mut TestAppContext) {
+    let _locale = LocaleGuard::set(Locale::Ja);
+    let env = TestLibraryEnv::new();
+    let other_env = TestLibraryEnv::new();
+    other_env.write_zip_book("[別作者] 別フォルダ本.zip", 1, 2);
+
+    let (app, mut vcx) = open_app_window(
+        cx,
+        &env,
+        PlatformHooks::headless_test(),
+        Some(env.manga_dir.clone()),
+    );
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| !a.shelf_entity().read(cx).is_scanning())
+    }));
+
+    let target_dir = other_env.manga_dir.clone();
+    let shelf = app.read_with(&vcx, |a, _| a.shelf_entity().clone());
+    shelf.update_in(&mut vcx, |s, window, cx| {
+        s.trigger_prompt_folder(window, cx);
+    });
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(move |_| Some(vec![target_dir]));
+
+    let switched = wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_scanning()
+                && s.current_folder() == Some(&other_env.manga_dir)
+                && s.total_book_count() == 1
+        })
+    });
+    assert!(switched, "simulate_path_prompt_response で別フォルダに切り替わるべき");
+    assert!(vcx.simulate_close());
+}
+
+#[gpui::test]
+async fn startup_missing_recent_folder_cleanup_async(cx: &mut TestAppContext) {
+    let _locale = LocaleGuard::set(Locale::Ja);
+    let env = TestLibraryEnv::new();
+    let valid_folder = env._temp_dir.path().join("ValidRecent");
+    let deleted_folder = env._temp_dir.path().join("DeletedRecent");
+    fs::create_dir_all(&valid_folder).unwrap();
+    fs::create_dir_all(&deleted_folder).unwrap();
+
+    // 履歴に削除予定フォルダと実在フォルダを登録してから削除
+    let deleted_db = manga_core::LibraryManager::get_folder_cache_file(&env.cache_dir, &deleted_folder);
+    fs::create_dir_all(deleted_db.parent().unwrap()).unwrap();
+    fs::write(&deleted_db, b"dummy").unwrap();
+    {
+        let mut mgr = env.config_manager.lock();
+        let cfg = mgr.config_mut();
+        cfg.recent_folders = vec![
+            RecentFolderEntry::new(deleted_folder.clone(), ViewMode::Spread),
+            RecentFolderEntry::new(valid_folder.clone(), ViewMode::Single),
+        ];
+        cfg.last_opened_folder = Some(deleted_folder.clone());
+        mgr.save().unwrap();
+    }
+    fs::remove_dir_all(&deleted_folder).unwrap();
+
+    let mut hooks = PlatformHooks::headless_test();
+    hooks.enable_startup_recent_cleanup = true;
+    let (app, mut vcx) = open_app_window(cx, &env, hooks, Some(valid_folder.clone()));
+
+    let cleaned = wait_until(&mut vcx, Duration::from_secs(5), |_| {
+        let mgr = env.config_manager.lock();
+        let recents = &mgr.config().recent_folders;
+        !recents.iter().any(|e| e.path == deleted_folder)
+            && recents.iter().any(|e| e.path == valid_folder)
+            && !deleted_db.exists()
+    });
+    assert!(cleaned, "起動時の非同期履歴掃除で欠落フォルダとDBが削除されるべき");
+    assert!(!app.read_with(&vcx, |a, _| a.is_reader_active()));
+    assert!(vcx.simulate_close());
+}

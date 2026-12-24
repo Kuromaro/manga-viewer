@@ -199,10 +199,10 @@ fn test_no_cache_file_created_when_no_valid_targets() {
     assert!(LibraryManager::generate_thumbnail_cache(&text_zip_path, &cache_dir).is_err());
     assert!(!non_img_db.exists());
 
-    let (generated, failed) =
+    let (generated, video_fallbacks) =
         LibraryManager::generate_thumbnails_batch(std::slice::from_ref(&text_zip_path), &cache_dir);
     assert!(generated.is_empty());
-    assert_eq!(failed.len(), 1);
+    assert_eq!(video_fallbacks.len(), 1);
     assert!(!non_img_db.exists());
 
     // 3. 有効な書籍があるフォルダでキャッシュ生成後、全書籍が削除されたら空の .redb ファイル自体も削除されること
@@ -316,6 +316,7 @@ fn test_sort_books_modified_tiebreaker_natural_order() {
 
 #[test]
 fn test_generate_thumbnails_batch_with_media_types() {
+    let _pending_guard = PENDING_META_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work_dir = tempdir().unwrap();
     let manga_dir = work_dir.path().join("manga");
     let cache_dir = work_dir.path().join("cache");
@@ -399,7 +400,7 @@ fn test_rename_book_item_prevents_overwrite() {
     assert!(result_case.is_ok(), "同一ファイルの大文字小文字変更は許可されるべきです");
 }
 
-static PENDING_META_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+use crate::store::PENDING_META_TEST_LOCK;
 
 #[test]
 fn test_clear_cache_only_removes_redb_files() {
@@ -713,9 +714,44 @@ fn test_scan_single_webm() {
     assert_eq!(books[0].media_type, 1); // MediaType::Video
     assert_eq!(books[0].page_count, Some(1));
 
-    // 2. generate_thumbnails_batch で単体WebMのバッチ処理が行われること
+    // 2. generate_thumbnails_batch で不正 WebM はデコード失敗し video_fallbacks に振り分けられること
     let (ready, fallbacks) =
         LibraryManager::generate_thumbnails_batch(std::slice::from_ref(&webm_path), &cache_dir);
-    // fake webm のため Pure Rust デコード失敗時は fallback に入るか、成功時は ready に入る
-    assert_eq!(ready.len() + fallbacks.len(), 1);
+    assert!(ready.is_empty(), "不正 WebM が ready に混入してはならない");
+    assert_eq!(fallbacks, vec![webm_path.to_string_lossy().to_string()]);
+}
+
+#[test]
+fn test_progressive_batch_cancel_and_missing_folder_scan() {
+    let _pending_guard = PENDING_META_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let work_dir = tempdir().unwrap();
+    let manga_dir = work_dir.path().join("manga");
+    let cache_dir = work_dir.path().join("cache");
+    fs::create_dir_all(&manga_dir).unwrap();
+
+    let zip1 = manga_dir.join("book1.zip");
+    let zip2 = manga_dir.join("book2.zip");
+    create_dummy_manga_zip(&zip1, "b1");
+    create_dummy_manga_zip(&zip2, "b2");
+
+    // キャンセル指定時（フォルダ変更・同一フォルダ）は即座に中断されること
+    for cancel_state in [
+        BatchCancelState::CancelledSameFolder,
+        BatchCancelState::CancelledFolderChanged,
+    ] {
+        let mut completed = 0usize;
+        let (generated, _fallbacks) = LibraryManager::generate_thumbnails_batch_progressive_cancellable(
+            &[zip1.clone(), zip2.clone()],
+            &cache_dir,
+            |_, _| completed += 1,
+            || cancel_state,
+        );
+        assert!(generated.is_empty());
+        assert_eq!(completed, 0);
+    }
+
+    // 存在しないフォルダのスキャンはエラーを返すこと
+    let missing = work_dir.path().join("missing_folder");
+    let parser = BookNameParser::default();
+    assert!(LibraryManager::scan_folder(&missing, &cache_dir, &parser).is_err());
 }

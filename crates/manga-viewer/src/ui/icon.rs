@@ -2,140 +2,71 @@ use std::time::Duration;
 
 use gpui::*;
 
-/// アプリケーション全体で使用する SVG アイコン識別子（`Icon.svelte` 準拠）
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IconName {
-    Folder,
-    FolderOpen,
-    Settings,
-    Search,
-    X,
-    ChevronDown,
-    ChevronUp,
-    ChevronRight,
-    ChevronLeft,
-    ArrowUpDown,
-    BookOpen,
-    Book,
-    Tag,
-    Edit,
-    Trash,
-    Scissors,
-    Copy,
-    Keyboard,
-    Mouse,
-    Sun,
-    Moon,
-    Monitor,
-    HardDrive,
-    Sliders,
-    Maximize,
-    Minimize,
-    Play,
-    PlayFilled,
-    Pause,
-    Check,
-    RefreshCw,
-    AlertTriangle,
-    File,
-    Flag,
-    User,
-    Star,
-    StarFilled,
-    Info,
-    Sparkles,
+/// `IconName` バリアント・`ALL` 一覧・アセットパスを単一定義から同時生成し、同期漏れを防ぐ。
+macro_rules! define_icons {
+    ($($variant:ident => $path:literal),+ $(,)?) => {
+        /// アプリケーション全体で使用する SVG アイコン識別子（`Icon.svelte` 準拠）
+        #[allow(dead_code)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum IconName {
+            $($variant),+
+        }
+
+        impl IconName {
+            /// テストおよび検証用の全バリアント配列
+            #[cfg(test)]
+            pub const ALL: &[Self] = &[$(Self::$variant),+];
+
+            /// [`crate::ui::assets::EmbeddedAssets`] 内のアセットパスを返す
+            pub const fn asset_path(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $path),+
+                }
+            }
+        }
+    };
 }
 
-impl IconName {
-    /// テストおよび検証用の全バリアント配列
-    #[cfg(test)]
-    pub const ALL: &[Self] = &[
-        Self::Folder,
-        Self::FolderOpen,
-        Self::Settings,
-        Self::Search,
-        Self::X,
-        Self::ChevronDown,
-        Self::ChevronUp,
-        Self::ChevronRight,
-        Self::ChevronLeft,
-        Self::ArrowUpDown,
-        Self::BookOpen,
-        Self::Book,
-        Self::Tag,
-        Self::Edit,
-        Self::Trash,
-        Self::Scissors,
-        Self::Copy,
-        Self::Keyboard,
-        Self::Mouse,
-        Self::Sun,
-        Self::Moon,
-        Self::Monitor,
-        Self::HardDrive,
-        Self::Sliders,
-        Self::Maximize,
-        Self::Minimize,
-        Self::Play,
-        Self::PlayFilled,
-        Self::Pause,
-        Self::Check,
-        Self::RefreshCw,
-        Self::AlertTriangle,
-        Self::File,
-        Self::Flag,
-        Self::User,
-        Self::Star,
-        Self::StarFilled,
-        Self::Info,
-        Self::Sparkles,
-    ];
-
-    /// [`crate::ui::assets::EmbeddedAssets`] 内のアセットパスを返す
-    pub const fn asset_path(self) -> &'static str {
-        match self {
-            Self::Folder => "icons/folder.svg",
-            Self::FolderOpen => "icons/folder-open.svg",
-            Self::Settings => "icons/settings.svg",
-            Self::Search => "icons/search.svg",
-            Self::X => "icons/x.svg",
-            Self::ChevronDown => "icons/chevron-down.svg",
-            Self::ChevronUp => "icons/chevron-up.svg",
-            Self::ChevronRight => "icons/chevron-right.svg",
-            Self::ChevronLeft => "icons/chevron-left.svg",
-            Self::ArrowUpDown => "icons/arrow-up-down.svg",
-            Self::BookOpen => "icons/book-open.svg",
-            Self::Book => "icons/book.svg",
-            Self::Tag => "icons/tag.svg",
-            Self::Edit => "icons/edit.svg",
-            Self::Trash => "icons/trash.svg",
-            Self::Scissors => "icons/scissors.svg",
-            Self::Copy => "icons/copy.svg",
-            Self::Keyboard => "icons/keyboard.svg",
-            Self::Mouse => "icons/mouse.svg",
-            Self::Sun => "icons/sun.svg",
-            Self::Moon => "icons/moon.svg",
-            Self::Monitor => "icons/monitor.svg",
-            Self::HardDrive => "icons/hard-drive.svg",
-            Self::Sliders => "icons/sliders.svg",
-            Self::Maximize => "icons/maximize.svg",
-            Self::Minimize => "icons/minimize.svg",
-            Self::Play => "icons/play.svg",
-            Self::PlayFilled => "icons/play-filled.svg",
-            Self::Pause => "icons/pause.svg",
-            Self::Check => "icons/check.svg",
-            Self::RefreshCw => "icons/refresh-cw.svg",
-            Self::AlertTriangle => "icons/alert-triangle.svg",
-            Self::File => "icons/file.svg",
-            Self::Flag => "icons/flag.svg",
-            Self::User => "icons/user.svg",
-            Self::Star => "icons/star.svg",
-            Self::StarFilled => "icons/star-filled.svg",
-            Self::Info => "icons/info.svg",
-            Self::Sparkles => "icons/sparkles.svg",
-        }
-    }
+define_icons! {
+    Folder => "icons/folder.svg",
+    FolderOpen => "icons/folder-open.svg",
+    Settings => "icons/settings.svg",
+    Search => "icons/search.svg",
+    X => "icons/x.svg",
+    ChevronDown => "icons/chevron-down.svg",
+    ChevronUp => "icons/chevron-up.svg",
+    ChevronRight => "icons/chevron-right.svg",
+    ChevronLeft => "icons/chevron-left.svg",
+    ArrowUpDown => "icons/arrow-up-down.svg",
+    BookOpen => "icons/book-open.svg",
+    Book => "icons/book.svg",
+    Tag => "icons/tag.svg",
+    Edit => "icons/edit.svg",
+    Trash => "icons/trash.svg",
+    Scissors => "icons/scissors.svg",
+    Copy => "icons/copy.svg",
+    Keyboard => "icons/keyboard.svg",
+    Mouse => "icons/mouse.svg",
+    Sun => "icons/sun.svg",
+    Moon => "icons/moon.svg",
+    Monitor => "icons/monitor.svg",
+    HardDrive => "icons/hard-drive.svg",
+    Sliders => "icons/sliders.svg",
+    Maximize => "icons/maximize.svg",
+    Minimize => "icons/minimize.svg",
+    Play => "icons/play.svg",
+    PlayFilled => "icons/play-filled.svg",
+    Pause => "icons/pause.svg",
+    Check => "icons/check.svg",
+    RefreshCw => "icons/refresh-cw.svg",
+    AlertTriangle => "icons/alert-triangle.svg",
+    File => "icons/file.svg",
+    Flag => "icons/flag.svg",
+    User => "icons/user.svg",
+    Star => "icons/star.svg",
+    StarFilled => "icons/star-filled.svg",
+    Info => "icons/info.svg",
+    Sparkles => "icons/sparkles.svg",
 }
 
 /// 指定サイズ・色の SVG アイコン要素を生成する

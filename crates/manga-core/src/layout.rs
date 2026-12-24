@@ -952,13 +952,15 @@ mod tests {
         assert_eq!(LayoutEngine::find_spread_index(&stepped, 3), Some(3));
     }
 
-    #[test]
-    fn test_auto_left_second_page_detection() {
-        let engine = LayoutEngine::with_options(true);
-        let portrait = vec![Some(ImageDimension::new(800, 1200)); 6];
+    fn portrait_dims(count: usize) -> Vec<Option<ImageDimension>> {
+        vec![Some(ImageDimension::new(800, 1200)); count]
+    }
 
-        // ケース 1: 2ページ目が本文（body_start: 1, pair_prev: false） -> 左側単独表示（右側白紙、左側に2ページ目）
-        let spreads_body = engine.calculate_spreads_full(
+    #[test]
+    fn test_auto_left_second_page_body_starts_left_solo() {
+        let engine = LayoutEngine::with_options(true);
+        let portrait = portrait_dims(6);
+        let spreads = engine.calculate_spreads_full(
             6,
             &portrait,
             ViewMode::Spread,
@@ -971,32 +973,31 @@ mod tests {
                 ..SpreadLayoutOptions::default()
             },
         );
-        assert_eq!(spreads_body.len(), 4);
-        assert_eq!(spreads_body[0], PageSpread::Single { page_index: 0 });
         assert_eq!(
-            spreads_body[1],
-            PageSpread::Spread {
-                right_page: None,
-                left_page: Some(1),
-            }
+            spreads,
+            vec![
+                PageSpread::Single { page_index: 0 },
+                PageSpread::Spread {
+                    right_page: None,
+                    left_page: Some(1),
+                },
+                PageSpread::Spread {
+                    right_page: Some(2),
+                    left_page: Some(3),
+                },
+                PageSpread::Spread {
+                    right_page: Some(4),
+                    left_page: Some(5),
+                },
+            ]
         );
-        assert_eq!(
-            spreads_body[2],
-            PageSpread::Spread {
-                right_page: Some(2),
-                left_page: Some(3),
-            }
-        );
-        assert_eq!(
-            spreads_body[3],
-            PageSpread::Spread {
-                right_page: Some(4),
-                left_page: Some(5),
-            }
-        );
+    }
 
-        // ケース 2: 2ページ目が袖・見返し（body_start: 2, pair_prev: true） -> 通常見開き（2右、3左）
-        let spreads_flap = engine.calculate_spreads_full(
+    #[test]
+    fn test_auto_left_second_page_flap_pairs_with_body() {
+        let engine = LayoutEngine::with_options(true);
+        let portrait = portrait_dims(6);
+        let spreads = engine.calculate_spreads_full(
             6,
             &portrait,
             ViewMode::Spread,
@@ -1009,26 +1010,28 @@ mod tests {
                 ..SpreadLayoutOptions::default()
             },
         );
-        assert_eq!(spreads_flap.len(), 4);
-        assert_eq!(spreads_flap[0], PageSpread::Single { page_index: 0 });
         assert_eq!(
-            spreads_flap[1],
-            PageSpread::Spread {
-                right_page: Some(1),
-                left_page: Some(2),
-            }
+            spreads,
+            vec![
+                PageSpread::Single { page_index: 0 },
+                PageSpread::Spread {
+                    right_page: Some(1),
+                    left_page: Some(2),
+                },
+                PageSpread::Spread {
+                    right_page: Some(3),
+                    left_page: Some(4),
+                },
+                PageSpread::Single { page_index: 5 },
+            ]
         );
-        assert_eq!(
-            spreads_flap[2],
-            PageSpread::Spread {
-                right_page: Some(3),
-                left_page: Some(4),
-            }
-        );
-        assert_eq!(spreads_flap[3], PageSpread::Single { page_index: 5 });
+    }
 
-        // ケース 3: 表紙(0) + 横長帯(1) + 袖(2) + 本文1(3)..（body_start: 3, pair_prev: true）
-        let spreads_obi_flap = engine.calculate_spreads_full(
+    #[test]
+    fn test_auto_left_second_page_skips_obi_then_pairs_flap() {
+        let engine = LayoutEngine::with_options(true);
+        let portrait = portrait_dims(6);
+        let spreads = engine.calculate_spreads_full(
             6,
             &portrait,
             ViewMode::Spread,
@@ -1041,20 +1044,23 @@ mod tests {
                 ..SpreadLayoutOptions::default()
             },
         );
-        assert_eq!(spreads_obi_flap[0], PageSpread::Single { page_index: 0 });
-        assert_eq!(spreads_obi_flap[1], PageSpread::Single { page_index: 1 });
+        assert_eq!(spreads[0], PageSpread::Single { page_index: 0 });
+        assert_eq!(spreads[1], PageSpread::Single { page_index: 1 });
         assert_eq!(
-            spreads_obi_flap[2],
+            spreads[2],
             PageSpread::Spread {
                 right_page: Some(2),
                 left_page: Some(3),
             }
         );
+    }
 
-        // ケース 4: 設定が無効 (auto_left_second_page = false) の場合:
-        // front_matter が None なら通常見開き、明示保存された Some(spec) は適用される（MV-072）
+    #[test]
+    fn test_auto_left_second_page_disabled_respects_explicit_spec() {
+        // auto_left_second_page = false 時: front_matter が None なら通常見開き、明示 Some(spec) は適用される（MV-072）
         let engine_disabled = LayoutEngine::with_options(false);
-        let spreads_disabled_auto = engine_disabled.calculate_spreads_full(
+        let portrait = portrait_dims(6);
+        let spreads_auto = engine_disabled.calculate_spreads_full(
             6,
             &portrait,
             ViewMode::Spread,
@@ -1062,13 +1068,14 @@ mod tests {
             SpreadLayoutOptions::default(),
         );
         assert_eq!(
-            spreads_disabled_auto[1],
+            spreads_auto[1],
             PageSpread::Spread {
                 right_page: Some(1),
                 left_page: Some(2),
             }
         );
-        let spreads_disabled_explicit = engine_disabled.calculate_spreads_full(
+
+        let spreads_explicit = engine_disabled.calculate_spreads_full(
             6,
             &portrait,
             ViewMode::Spread,
@@ -1082,19 +1089,22 @@ mod tests {
             },
         );
         assert_eq!(
-            spreads_disabled_explicit[1],
+            spreads_explicit[1],
             PageSpread::Spread {
                 right_page: None,
                 left_page: Some(1),
             }
         );
+    }
 
-        // ケース 5: 2ページ目が横長画像の場合 (横長単独表示)
-        let mut dims_landscape_second = vec![Some(ImageDimension::new(800, 1200)); 6];
-        dims_landscape_second[1] = Some(ImageDimension::new(1600, 1200)); // 2ページ目横長
-        let spreads_landscape = engine.calculate_spreads_full(
+    #[test]
+    fn test_auto_left_second_page_landscape_second_is_solo() {
+        let engine = LayoutEngine::with_options(true);
+        let mut dims = portrait_dims(6);
+        dims[1] = Some(ImageDimension::new(1600, 1200));
+        let spreads = engine.calculate_spreads_full(
             6,
-            &dims_landscape_second,
+            &dims,
             ViewMode::Spread,
             true,
             SpreadLayoutOptions {
@@ -1105,18 +1115,22 @@ mod tests {
                 ..SpreadLayoutOptions::default()
             },
         );
-        assert_eq!(spreads_landscape[0], PageSpread::Single { page_index: 0 });
-        assert_eq!(spreads_landscape[1], PageSpread::Single { page_index: 1 });
+        assert_eq!(spreads[0], PageSpread::Single { page_index: 0 });
+        assert_eq!(spreads[1], PageSpread::Single { page_index: 1 });
         assert_eq!(
-            spreads_landscape[2],
+            spreads[2],
             PageSpread::Spread {
                 right_page: Some(2),
                 left_page: Some(3),
             }
         );
+    }
 
-        // ケース 6: WebM動画を含む場合（常に単ページ全幅表示）
-        let spreads_video = engine.calculate_spreads_full(
+    #[test]
+    fn test_auto_left_second_page_video_pages_are_solo() {
+        let engine = LayoutEngine::with_options(true);
+        let portrait = portrait_dims(6);
+        let spreads = engine.calculate_spreads_full(
             6,
             &portrait,
             ViewMode::Spread,
@@ -1126,30 +1140,36 @@ mod tests {
                     body_start: 1,
                     pair_prev_with_body: false,
                 }),
-                video_pages: &[1, 3], // インデックス1と3がWebM動画
+                video_pages: &[1, 3],
                 ..SpreadLayoutOptions::default()
             },
         );
-        assert_eq!(spreads_video[0], PageSpread::Single { page_index: 0 });
-        assert_eq!(spreads_video[1], PageSpread::Single { page_index: 1 });
-        assert_eq!(spreads_video[2], PageSpread::Single { page_index: 2 });
-        assert_eq!(spreads_video[3], PageSpread::Single { page_index: 3 });
         assert_eq!(
-            spreads_video[4],
-            PageSpread::Spread {
-                right_page: Some(4),
-                left_page: Some(5),
-            }
+            spreads,
+            vec![
+                PageSpread::Single { page_index: 0 },
+                PageSpread::Single { page_index: 1 },
+                PageSpread::Single { page_index: 2 },
+                PageSpread::Single { page_index: 3 },
+                PageSpread::Spread {
+                    right_page: Some(4),
+                    left_page: Some(5),
+                },
+            ]
         );
+    }
 
-        // ケース 7: anchor_page が手動指定されている場合（手動アンカーが最優先され、自動袖判定と競合しない）
-        let spreads_anchor = engine.calculate_spreads_full(
+    #[test]
+    fn test_auto_left_second_page_manual_anchor_takes_precedence() {
+        let engine = LayoutEngine::with_options(true);
+        let portrait = portrait_dims(6);
+        let spreads = engine.calculate_spreads_full(
             6,
             &portrait,
             ViewMode::Spread,
             true,
             SpreadLayoutOptions {
-                anchor_page: Some(2), // 2ページ目を基準にする
+                anchor_page: Some(2),
                 front_matter: Some(FrontMatterSpec {
                     body_start: 1,
                     pair_prev_with_body: false,
@@ -1157,35 +1177,32 @@ mod tests {
                 ..SpreadLayoutOptions::default()
             },
         );
-        // anchor = Some(2) なので 2ページ目を右ページとする見開きが構成され、
-        // 遡った 0 と 1 がペア [0, 1] となり、Bodyオフセット（白紙挿入）は適用されない
         assert_eq!(
-            spreads_anchor[0],
-            PageSpread::Spread {
-                right_page: Some(0),
-                left_page: Some(1),
-            }
+            spreads,
+            vec![
+                PageSpread::Spread {
+                    right_page: Some(0),
+                    left_page: Some(1),
+                },
+                PageSpread::Spread {
+                    right_page: Some(2),
+                    left_page: Some(3),
+                },
+                PageSpread::Spread {
+                    right_page: Some(4),
+                    left_page: Some(5),
+                },
+            ]
         );
-        assert_eq!(
-            spreads_anchor[1],
-            PageSpread::Spread {
-                right_page: Some(2),
-                left_page: Some(3),
-            }
-        );
-        assert_eq!(
-            spreads_anchor[2],
-            PageSpread::Spread {
-                right_page: Some(4),
-                left_page: Some(5),
-            }
-        );
+    }
 
-        // ケース 8: 2ページのみの書籍（表紙 + 本文1枚）
-        let portrait_2 = vec![Some(ImageDimension::new(800, 1200)); 2];
-        let spreads_minimal = engine.calculate_spreads_full(
+    #[test]
+    fn test_auto_left_second_page_two_page_book() {
+        let engine = LayoutEngine::with_options(true);
+        let portrait = portrait_dims(2);
+        let spreads = engine.calculate_spreads_full(
             2,
-            &portrait_2,
+            &portrait,
             ViewMode::Spread,
             true,
             SpreadLayoutOptions {
@@ -1196,14 +1213,15 @@ mod tests {
                 ..SpreadLayoutOptions::default()
             },
         );
-        assert_eq!(spreads_minimal.len(), 2);
-        assert_eq!(spreads_minimal[0], PageSpread::Single { page_index: 0 });
         assert_eq!(
-            spreads_minimal[1],
-            PageSpread::Spread {
-                right_page: None,
-                left_page: Some(1),
-            }
+            spreads,
+            vec![
+                PageSpread::Single { page_index: 0 },
+                PageSpread::Spread {
+                    right_page: None,
+                    left_page: Some(1),
+                },
+            ]
         );
     }
 
