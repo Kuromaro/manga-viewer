@@ -249,7 +249,7 @@ impl LayoutEngine {
                         });
                     } else {
                         spreads.push(PageSpread::Single { page_index: prev });
-                        if is_force_single(body_start) {
+                        if is_force_single(body_start) || body_start == total_pages - 1 {
                             spreads.push(PageSpread::Single { page_index: body_start });
                         } else {
                             spreads.push(PageSpread::Spread {
@@ -259,8 +259,8 @@ impl LayoutEngine {
                         }
                     }
                 } else {
-                    // body_start == 1: 2ページ目が本文1
-                    if is_force_single(1) {
+                    // body_start == 1: 2ページ目が本文1（最終ページの場合は中央単独表示）
+                    if is_force_single(1) || body_start == total_pages - 1 {
                         spreads.push(PageSpread::Single { page_index: 1 });
                     } else {
                         spreads.push(PageSpread::Spread {
@@ -1217,10 +1217,114 @@ mod tests {
             spreads,
             vec![
                 PageSpread::Single { page_index: 0 },
+                PageSpread::Single { page_index: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_last_page_after_front_matter_becomes_single() {
+        let engine = LayoutEngine::with_options(true);
+        let portrait = portrait_dims(5);
+
+        // ケース B: 動画ページ連続後に最終ページが body_start になる場合
+        let spreads_video = engine.calculate_spreads_full(
+            5,
+            &portrait,
+            ViewMode::Spread,
+            true,
+            SpreadLayoutOptions {
+                front_matter: Some(FrontMatterSpec {
+                    body_start: 4,
+                    pair_prev_with_body: false,
+                }),
+                video_pages: &[1, 2, 3],
+                ..SpreadLayoutOptions::default()
+            },
+        );
+        assert_eq!(
+            spreads_video,
+            vec![
+                PageSpread::Single { page_index: 0 },
+                PageSpread::Single { page_index: 1 },
+                PageSpread::Single { page_index: 2 },
+                PageSpread::Single { page_index: 3 },
+                PageSpread::Single { page_index: 4 },
+            ]
+        );
+
+        // ケース C: pair_prev_with_body = true でも直前ページが横長または動画の場合
+        let mut dims_3p = portrait_dims(3);
+        dims_3p[1] = Some(ImageDimension::new(1600, 1200));
+        let spreads_landscape_prev = engine.calculate_spreads_full(
+            3,
+            &dims_3p,
+            ViewMode::Spread,
+            true,
+            SpreadLayoutOptions {
+                front_matter: Some(FrontMatterSpec {
+                    body_start: 2,
+                    pair_prev_with_body: true,
+                }),
+                ..SpreadLayoutOptions::default()
+            },
+        );
+        assert_eq!(
+            spreads_landscape_prev,
+            vec![
+                PageSpread::Single { page_index: 0 },
+                PageSpread::Single { page_index: 1 },
+                PageSpread::Single { page_index: 2 },
+            ]
+        );
+
+        // ケース D: body_start が最終ページ番号以上にクランプされる場合
+        let spreads_clamped = engine.calculate_spreads_full(
+            4,
+            &portrait_dims(4),
+            ViewMode::Spread,
+            true,
+            SpreadLayoutOptions {
+                front_matter: Some(FrontMatterSpec {
+                    body_start: 5,
+                    pair_prev_with_body: false,
+                }),
+                ..SpreadLayoutOptions::default()
+            },
+        );
+        assert_eq!(
+            spreads_clamped,
+            vec![
+                PageSpread::Single { page_index: 0 },
+                PageSpread::Single { page_index: 1 },
+                PageSpread::Single { page_index: 2 },
+                PageSpread::Single { page_index: 3 },
+            ]
+        );
+
+        // 中間ページの左単独開始は従来どおり維持されること
+        let spreads_mid = engine.calculate_spreads_full(
+            3,
+            &portrait_dims(3),
+            ViewMode::Spread,
+            true,
+            SpreadLayoutOptions {
+                front_matter: Some(FrontMatterSpec {
+                    body_start: 1,
+                    pair_prev_with_body: false,
+                }),
+                ..SpreadLayoutOptions::default()
+            },
+        );
+        assert_eq!(
+            spreads_mid,
+            vec![
+                PageSpread::Single { page_index: 0 },
                 PageSpread::Spread {
                     right_page: None,
                     left_page: Some(1),
                 },
+                PageSpread::Single { page_index: 2 },
             ]
         );
     }

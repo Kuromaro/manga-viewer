@@ -1,6 +1,6 @@
 [package]
 name = "manga-core"
-version = "5.5.2"
+version = "5.6.0"
 edition = "2021"
 description = "Core engine for manga viewer (ZIP/CBZ/7z/CB7/EPUB/PDF parsing, spread layout, thumbnail caching, natural sorting)"
 authors = ["Kuromaro"]
@@ -52,6 +52,7 @@ thiserror = "2.0"
 quick-xml = "0.42"
 regex = "1"
 flate2 = "1"
+crc32fast = "1.5"
 
 [dev-dependencies]
 # 単体テスト用サンドボックス

@@ -1188,3 +1188,31 @@ fn test_prefetch_page_and_cover_served_signal() {
     archive.wait_until_cover_served(std::time::Duration::from_secs(5));
     assert!(t0.elapsed() < std::time::Duration::from_secs(1));
 }
+
+#[test]
+fn test_crc32_matches_reference_and_standard_vector() {
+    fn ref_crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    assert_eq!(zip::compute_crc32(b""), 0x0000_0000);
+    assert_eq!(zip::compute_crc32(b"123456789"), 0xCBF4_3926);
+    assert!(zip::verify_crc32(b"123456789", 0xCBF4_3926));
+    assert!(!zip::verify_crc32(b"123456780", 0xCBF4_3926));
+
+    // 8 バイト境界を含む全長さで従来ビット演算実装と完全一致すること
+    for len in 0..=40usize {
+        let sample: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37).wrapping_add(11)).collect();
+        let expected = ref_crc32(&sample);
+        assert_eq!(zip::compute_crc32(&sample), expected, "len={len}");
+        assert!(zip::verify_crc32(&sample, expected), "len={len}");
+    }
+}

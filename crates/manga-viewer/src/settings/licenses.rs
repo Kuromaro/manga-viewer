@@ -65,6 +65,12 @@ pub const RUST_THIRD_PARTY_LICENSES: &[RustCrateLicense] = &[
         description: "Deflate / Zlib 高速圧縮・展開エンジン",
     },
     RustCrateLicense {
+        name: "crc32fast",
+        version: "1.5.3",
+        license: "MIT OR Apache-2.0",
+        description: "SIMD 最適化高速 CRC32 (IEEE) チェックサム検証",
+    },
+    RustCrateLicense {
         name: "sevenz-rust2",
         version: "0.27.0",
         license: "Apache-2.0",

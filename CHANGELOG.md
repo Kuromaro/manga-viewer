@@ -4,6 +4,32 @@
 
 ## [Unreleased]
 
+## [v2.13.0] - 2026-12-25
+
+### ⚡ パフォーマンス・メモリ改善 (`manga-core` `v5.6.0`)
+- **ZIP CRC32 検証の SIMD 高速化 (`crc32fast`)**:
+  - `manga-core` の Stored / Deflate ZIP 検証で使用していたビット単位 CRC32 実装を `crc32fast`（`1.5.3`、`MIT OR Apache-2.0`）へ置換し、`pub fn compute_crc32` を追加しました。
+  - 実測（HDD ベンチマーク `4000×6000` Stored PNG 68.7 MiB）で CRC32 計算が `321.65 ms → 1.65 ms`（約 195 倍）、抽出処理全体が `338.71 ms → 9.22 ms`（約 36.7 倍）に高速化されました。
+- **`ArchiveBackend::Zip` の `archive.lock()` 競合解消**:
+  - 非暗号化 Deflate エントリの展開および `get_dimensions_batch_with_cancel` の Deflate ヘッダ 2KB 展開・寸法解析をロック外へ移動し、1 ページごとの短時間ロック取得・即解放へ変更しました。
+  - オープン直後の `dimension_scan` 同時競合（`4000×6000` Deflate CBZ）が `117.16 ms → 1.65 ms`（約 71 倍）に改善されました。
+- **Stored ZIP のゼロコピーデコード**:
+  - `MangaArchive::decode_page` が Stored ZIP エントリを `mmap` スライス上で直接 CRC32 検証・デコードし、`slice.to_vec()` の一時ヒープコピーを排除しました（`prefetched_page` キャッシュも参照）。
+- **`RGB8` / `L8` のままの Mitchell 縮小（ピークメモリ半減・縮小約 2 倍高速化）**:
+  - `dynamic_image_to_render_image_fitted` で縮小前の無条件 `into_rgba8()` 膨張をやめ、`ImageLuma8`（`U8`）・`ImageRgb8`（`U8x3`）のまま SIMD Mitchell 縮小し、縮小後バッファだけを `BGRA` 変換するよう変更しました（`RGBA8` / 透過画像は従来経路を維持）。
+  - `4000×6000` 同時読み込み時のピークメモリ増加が `+488.7 MiB → +256.2 MiB`（約 -48%）、Mitchell 縮小時間が `37.34 ms → 18.85 ms`（約 2 倍高速）に改善されました。
+
+### 🐛 バグ修正
+- **両開き時の最終ページ中央単独表示統一**:
+  - 両開き表示で最終ページが片側白紙ダミー付きの半面表示にならないよう、中央単独表示へ統一しました。
+
+### 🔧 依存関係・ライセンス同期
+- `manga-core/Cargo.toml` に既存 `Cargo.lock` 内の `crc32fast = "1.5"`（`1.5.3`）を直接依存として追加し、`settings/licenses.rs` の `RUST_THIRD_PARTY_LICENSES` へ同期しました（新規ダウンロード・外部クレート追加 0 件）。
+
+### 🧪 テスト
+- `manga-core` に `test_crc32_matches_reference_and_standard_vector` を追加しました。
+- `manga-viewer` に `downscales_rgb8_and_luma8_without_expanding_before_resize` を追加しました。
+
 ## [v2.12.2] - 2026-12-25
 
 ### 🐛 バグ修正・パフォーマンス改善 (`manga-core` `v5.5.2` 据え置き)

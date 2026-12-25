@@ -31,17 +31,16 @@ pub struct ZipEntryLocation {
     pub crc32: u32,
 }
 
+/// IEEE 802.3 CRC32 チェックサムを高速計算する（`crc32fast` SIMD アクセラレーション）
+#[inline]
+pub fn compute_crc32(data: &[u8]) -> u32 {
+    crc32fast::hash(data)
+}
+
 /// IEEE 802.3 CRC32 チェックサムを検証する
+#[inline]
 pub fn verify_crc32(data: &[u8], expected: u32) -> bool {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc == expected
+    compute_crc32(data) == expected
 }
 
 /// `ZipError` を適切な `CoreError`（暗号化 ZIP は `PasswordProtectedZip`）へ変換する

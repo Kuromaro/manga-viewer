@@ -35,9 +35,9 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 - **Convenient file operations**: Drag-and-drop import (move/copy) for all 9 supported formats, custom rename dialog (`F2`) with bracket suggestions (`[` / `(`), formatting helpers, and 64-step Undo/Redo, reveal in Explorer (`Ctrl+E`), and delete confirmation dialog.
 
 ### 4. Comfortable Reading UI & Layout
-- **Seamless center-gutter spread stage & front-matter detection**: Automatically displays covers and landscape pages singly, and pads narrow right-side pages on the right edge. Supports `S` (advance 1 page), `V` (toggle spread / single page), and `T` (set current page as cover), saved per book.
+- **Seamless center-gutter spread stage & front-matter detection**: Automatically displays covers, final pages, and landscape pages centered singly, and pads narrow right-side pages on the right edge. Supports `S` (advance 1 page), `V` (toggle spread / single page), and `T` (set current page as cover), saved per book.
 - **Floating island pill HUD**: Top header bar unified with the shelf header (with fullscreen and close buttons) and bottom floating pill HUD (monospace page counter, RTL seek bar, settings flyout, tooltips with shortcuts), auto-hiding cursor while reading, and fast 85ms key-repeat page turning.
-- **D3D11 shared-texture video/ugoira & O(1) Mitchell downsampling for still images (512 MiB budget)**: Renders D3D11VA video and ugoira via D3D11 shared textures (`PaintSurface`), while downscaling still images to the physical stage size using SIMD Mitchell filtering for predictable O(1) memory usage. This prevents black flashes and memory spikes during rapid page flipping and book switching on high-resolution manga (page cache limit: 24 pages / estimated 512 MiB).
+- **D3D11 shared-texture video/ugoira & O(1) Mitchell downsampling for still images (512 MiB budget)**: Renders D3D11VA video and ugoira via D3D11 shared textures (`PaintSurface`), while downscaling still images in their native `RGB8`/`L8` format to the physical stage size via SIMD Mitchell filtering before converting to `BGRA` for predictable O(1) memory and low peak RAM. Combined with zero-copy Stored ZIP decoding, SIMD CRC32 (`crc32fast`) verification, and reduced ZIP lock contention, rapid page flipping and book switching stay responsive even on high-resolution manga (page cache limit: 24 pages / estimated 512 MiB).
 
 ### 5. Customization, About & Security
 - **Native Windows 11 look (Mica / Mica Alt & integrated custom titlebar)**: Integrates the titlebar into the shelf header with native window dragging, Snap Layouts, and caption buttons. Choose between **Mica**, **Mica Alt**, or **Solid** backgrounds for the shelf (the reader stays pure black for focused reading).
@@ -132,7 +132,7 @@ Download either package from the GitHub **Releases** page:
 - **Core Engine (Rust / `manga-core`)**:
   - `redb` / `sha2`: Pure Rust embedded KVS for single-file cache, settings, and metadata persistence
   - `memmap2`: Zero-copy virtual memory mapping
-  - `zip` (`deflate-flate2` / `flate2`): ZIP / CBZ / EPUB archive parsing and fast extraction
+  - `zip` (`deflate-flate2` / `flate2`) / `crc32fast`: ZIP / CBZ / EPUB archive parsing, low-contention fast extraction, and SIMD CRC32 verification
   - `sevenz-rust2`: Pure Rust 7z / CB7 archive parsing and extraction (AES-256 / Bzip2 / PPMd)
   - `lopdf`: Pure Rust PDF embedded image extraction and empty-password decryption
   - `image` / `fast_image_resize` / `zune-jpeg`: Image decoding, fast resizing, and JPEG encoding

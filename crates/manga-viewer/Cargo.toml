@@ -1,6 +1,6 @@
 [package]
 name = "manga-viewer"
-version = "2.12.2"
+version = "2.13.0"
 edition = "2021"
 description = "Fast, lightweight native Windows manga and comic viewer built with Rust and GPUI"
 authors = ["Kuromaro"]

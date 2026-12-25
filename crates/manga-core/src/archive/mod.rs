@@ -406,6 +406,74 @@ pub(crate) fn open_file_for_shared_read(path: &Path) -> std::io::Result<File> {
     }
 }
 
+/// ロック内から安全に取り出せる ZIP エントリメタ情報
+struct ResolvedZipEntryMeta {
+    size: u64,
+    loc: zip::ZipEntryLocation,
+    deflated_span: Option<(usize, usize)>,
+}
+
+fn resolve_zip_entry_meta<R: std::io::Read>(
+    zip_file: &::zip::read::ZipFile<'_, R>,
+    mmap_len: usize,
+) -> ResolvedZipEntryMeta {
+    let size = zip_file.size();
+    let data_start_opt = zip_file.data_start();
+    let unencrypted = !zip_file.encrypted();
+    let is_stored = unencrypted
+        && zip_file.compression() == ::zip::CompressionMethod::Stored
+        && zip_file.compressed_size() == size
+        && data_start_opt.is_some();
+    let loc = zip::ZipEntryLocation {
+        data_start: data_start_opt.unwrap_or(0),
+        uncompressed_size: size,
+        is_stored,
+        crc32: zip_file.crc32(),
+    };
+    let deflated_span = if unencrypted
+        && zip_file.compression() == ::zip::CompressionMethod::Deflated
+    {
+        let start = data_start_opt.and_then(|v| usize::try_from(v).ok());
+        let len = usize::try_from(zip_file.compressed_size()).ok();
+        match (start, len) {
+            (Some(s), Some(l)) => s
+                .checked_add(l)
+                .filter(|&end| end <= mmap_len)
+                .map(|end| (s, end)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    ResolvedZipEntryMeta {
+        size,
+        loc,
+        deflated_span,
+    }
+}
+
+fn decompress_deflated_checked(
+    compressed_slice: &[u8],
+    entry_name: &str,
+    size_hint: u64,
+    expected_crc: u32,
+) -> CoreResult<Vec<u8>> {
+    let mut decoder = flate2::read::DeflateDecoder::new(compressed_slice);
+    let bytes = read_entry_limited(
+        &mut decoder,
+        entry_name,
+        size_hint,
+        MAX_ENTRY_UNCOMPRESSED_SIZE,
+    )?;
+    if !zip::verify_crc32(&bytes, expected_crc) {
+        return Err(CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Deflated ZIP entry CRC32 mismatch: {}", entry_name),
+        )));
+    }
+    Ok(bytes)
+}
+
 /// 画像デコード時のメモリ爆弾を防ぐための `image::Limits` を構築する
 pub(crate) fn build_image_decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
@@ -710,33 +778,23 @@ impl MangaArchive {
                 let mut zip_file = zip_guard
                     .by_name(&entry.name)
                     .map_err(|e| zip::map_zip_error(e, &self.path))?;
-                let size = zip_file.size();
-                if size > MAX_ENTRY_UNCOMPRESSED_SIZE {
+                let meta = resolve_zip_entry_meta(&zip_file, mmap.len());
+                if meta.size > MAX_ENTRY_UNCOMPRESSED_SIZE {
                     return Err(CoreError::ZipBombDetected {
                         entry_name: entry.name.clone(),
                         max_size: MAX_ENTRY_UNCOMPRESSED_SIZE,
                     });
                 }
-                let data_start_opt = zip_file.data_start();
-                let is_stored = zip_file.compression() == ::zip::CompressionMethod::Stored
-                    && zip_file.compressed_size() == size
-                    && data_start_opt.is_some();
-                let loc = zip::ZipEntryLocation {
-                    data_start: data_start_opt.unwrap_or(0),
-                    uncompressed_size: size,
-                    is_stored,
-                    crc32: zip_file.crc32(),
-                };
                 if let Ok(mut loc_write) = locations.write() {
                     if let Some(slot) = loc_write.get_mut(page_index) {
-                        *slot = Some(loc);
+                        *slot = Some(meta.loc);
                     }
                 }
-                if is_stored {
+                if meta.loc.is_stored {
                     drop(zip_file);
                     drop(zip_guard);
-                    if let Some(slice) = zip::stored_entry_slice(mmap, loc) {
-                        if zip::verify_crc32(slice, loc.crc32) {
+                    if let Some(slice) = zip::stored_entry_slice(mmap, meta.loc) {
+                        if zip::verify_crc32(slice, meta.loc.crc32) {
                             return Ok(slice.to_vec());
                         }
                         return Err(CoreError::Io(std::io::Error::new(
@@ -751,14 +809,25 @@ impl MangaArchive {
                     return read_entry_limited(
                         &mut zip_file,
                         &entry.name,
-                        size,
+                        meta.size,
                         MAX_ENTRY_UNCOMPRESSED_SIZE,
+                    );
+                }
+                if let Some((start, end)) = meta.deflated_span {
+                    let expected_crc = meta.loc.crc32;
+                    drop(zip_file);
+                    drop(zip_guard);
+                    return decompress_deflated_checked(
+                        &mmap[start..end],
+                        &entry.name,
+                        meta.size,
+                        expected_crc,
                     );
                 }
                 read_entry_limited(
                     &mut zip_file,
                     &entry.name,
-                    size,
+                    meta.size,
                     MAX_ENTRY_UNCOMPRESSED_SIZE,
                 )
             }
@@ -944,7 +1013,6 @@ impl MangaArchive {
                 archive,
             } => {
                 let mut results = Vec::with_capacity(page_indices.len());
-                let mut zip_guard_opt = None;
 
                 for &page_index in page_indices {
                     if let Some(cancel) = cancel_token {
@@ -975,38 +1043,48 @@ impl MangaArchive {
                     let header_slice: &[u8] = if let Some(s) = stored_header {
                         s
                     } else {
-                        if zip_guard_opt.is_none() {
-                            zip_guard_opt = Some(archive.lock().map_err(|_| {
+                        // ページ単位で短時間だけロックし、展開・画像ヘッダ解析はロック外で行って先読みとの競合を防ぐ
+                        let (meta, fallback_header) = {
+                            let mut zip_guard = archive.lock().map_err(|_| {
                                 CoreError::Io(std::io::Error::other(
                                     "Failed to lock cached ZipArchive",
                                 ))
-                            })?);
-                        }
-                        let zip_arc = zip_guard_opt.as_mut().unwrap();
-                        let mut zip_file = match zip_arc.by_name(&entry.name) {
-                            Ok(f) => f,
-                            Err(_) => continue,
-                        };
-                        let size = zip_file.size();
-                        let data_start_opt = zip_file.data_start();
-                        let is_stored = zip_file.compression() == ::zip::CompressionMethod::Stored
-                            && zip_file.compressed_size() == size
-                            && data_start_opt.is_some();
-                        let loc = zip::ZipEntryLocation {
-                            data_start: data_start_opt.unwrap_or(0),
-                            uncompressed_size: size,
-                            is_stored,
-                            crc32: zip_file.crc32(),
+                            })?;
+                            let mut zip_file = match zip_guard.by_name(&entry.name) {
+                                Ok(f) => f,
+                                Err(_) => continue,
+                            };
+                            let meta = resolve_zip_entry_meta(&zip_file, mmap.len());
+                            let fallback_header =
+                                if meta.loc.is_stored || meta.deflated_span.is_some() {
+                                    None
+                                } else {
+                                    let mut buf = Vec::with_capacity(2048);
+                                    let mut take = (&mut zip_file).take(2048);
+                                    let _ = take.read_to_end(&mut buf);
+                                    Some(buf)
+                                };
+                            (meta, fallback_header)
                         };
                         if let Ok(mut loc_write) = locations.write() {
                             if let Some(slot) = loc_write.get_mut(page_index) {
-                                *slot = Some(loc);
+                                *slot = Some(meta.loc);
                             }
                         }
-                        header_buf = Vec::with_capacity(2048);
-                        let mut take = (&mut zip_file).take(2048);
-                        let _ = take.read_to_end(&mut header_buf);
-                        &header_buf
+                        if let Some(slice) = zip::stored_entry_slice(mmap, meta.loc) {
+                            &slice[..slice.len().min(2048)]
+                        } else if let Some((start, end)) = meta.deflated_span {
+                            header_buf = Vec::with_capacity(2048);
+                            let mut decoder =
+                                flate2::read::DeflateDecoder::new(&mmap[start..end]).take(2048);
+                            let _ = decoder.read_to_end(&mut header_buf);
+                            &header_buf
+                        } else if let Some(buf) = fallback_header {
+                            header_buf = buf;
+                            &header_buf
+                        } else {
+                            continue;
+                        }
                     };
 
                     if let Ok(reader) =
@@ -1078,21 +1156,123 @@ impl MangaArchive {
         Ok(())
     }
 
-    /// 指定されたページをデコードして DynamicImage を生成する（セキュリティ検証付き）
-    pub fn decode_page(&self, page_index: usize) -> CoreResult<DynamicImage> {
-        let bytes = self.extract_page_bytes(page_index)?;
-        let mut reader = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
+    fn decode_image_bytes_checked(bytes: &[u8]) -> CoreResult<DynamicImage> {
+        let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
         reader.limits(build_image_decode_limits());
         let (w, h) = reader.into_dimensions()?;
         Self::validate_image_dimensions(w, h)?;
 
-        let mut reader = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
+        let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
         reader.limits(build_image_decode_limits());
         let img = reader.decode()?;
         let (width, height) = img.dimensions();
         Self::validate_image_dimensions(width, height)?;
 
         Ok(img)
+    }
+
+    /// 指定されたページをデコードして DynamicImage を生成する（セキュリティ検証付き）
+    /// Stored ZIP エントリは `mmap` スライスからコピーせずに直接 CRC32 検証・デコードする。
+    pub fn decode_page(&self, page_index: usize) -> CoreResult<DynamicImage> {
+        if let Ok(guard) = self.prefetched_page.lock() {
+            if let Some((cached_idx, ref bytes_arc)) = *guard {
+                if cached_idx == page_index {
+                    return Self::decode_image_bytes_checked(bytes_arc.as_slice());
+                }
+            }
+        }
+
+        if let ArchiveBackend::Zip {
+            mmap,
+            locations,
+            archive,
+        } = &self.backend
+        {
+            if let Some(entry) = self.entries.get(page_index) {
+                if entry.uncompressed_size > MAX_ENTRY_UNCOMPRESSED_SIZE {
+                    return Err(CoreError::ZipBombDetected {
+                        entry_name: entry.name.clone(),
+                        max_size: MAX_ENTRY_UNCOMPRESSED_SIZE,
+                    });
+                }
+                let cached_loc = locations
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(page_index).and_then(|l| *l));
+                let loc = match cached_loc {
+                    Some(l) => Some(l),
+                    None => {
+                        let (meta, fallback_bytes) = {
+                            let mut zip_guard = archive.lock().map_err(|_| {
+                                CoreError::Io(std::io::Error::other(
+                                    "Failed to lock cached ZipArchive",
+                                ))
+                            })?;
+                            let mut zip_file = zip_guard
+                                .by_name(&entry.name)
+                                .map_err(|e| zip::map_zip_error(e, &self.path))?;
+                            let meta = resolve_zip_entry_meta(&zip_file, mmap.len());
+                            if meta.size > MAX_ENTRY_UNCOMPRESSED_SIZE {
+                                return Err(CoreError::ZipBombDetected {
+                                    entry_name: entry.name.clone(),
+                                    max_size: MAX_ENTRY_UNCOMPRESSED_SIZE,
+                                });
+                            }
+                            let fallback_bytes =
+                                if meta.loc.is_stored || meta.deflated_span.is_some() {
+                                    None
+                                } else {
+                                    Some(read_entry_limited(
+                                        &mut zip_file,
+                                        &entry.name,
+                                        meta.size,
+                                        MAX_ENTRY_UNCOMPRESSED_SIZE,
+                                    )?)
+                                };
+                            (meta, fallback_bytes)
+                        };
+                        if let Ok(mut loc_write) = locations.write() {
+                            if let Some(slot) = loc_write.get_mut(page_index) {
+                                *slot = Some(meta.loc);
+                            }
+                        }
+                        if let Some((start, end)) = meta.deflated_span {
+                            let bytes = decompress_deflated_checked(
+                                &mmap[start..end],
+                                &entry.name,
+                                meta.size,
+                                meta.loc.crc32,
+                            )?;
+                            return Self::decode_image_bytes_checked(&bytes);
+                        }
+                        if let Some(bytes) = fallback_bytes {
+                            return Self::decode_image_bytes_checked(&bytes);
+                        }
+                        Some(meta.loc)
+                    }
+                };
+                if let Some(loc) = loc {
+                    if loc.uncompressed_size > MAX_ENTRY_UNCOMPRESSED_SIZE {
+                        return Err(CoreError::ZipBombDetected {
+                            entry_name: entry.name.clone(),
+                            max_size: MAX_ENTRY_UNCOMPRESSED_SIZE,
+                        });
+                    }
+                    if let Some(slice) = zip::stored_entry_slice(mmap, loc) {
+                        if !zip::verify_crc32(slice, loc.crc32) {
+                            return Err(CoreError::Io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("Stored ZIP entry CRC32 mismatch: {}", entry.name),
+                            )));
+                        }
+                        return Self::decode_image_bytes_checked(slice);
+                    }
+                }
+            }
+        }
+
+        let bytes = self.extract_page_bytes(page_index)?;
+        Self::decode_image_bytes_checked(&bytes)
     }
 
     /// アーカイブから最初に見つかった有効な画像バイト列を高速に抽出する（Early Exit・1シーク最適化）
