@@ -298,7 +298,6 @@ impl SettingsModal {
             cfg.theme = self.draft.theme;
             cfg.language = self.draft.language;
             cfg.window_material = self.draft.window_material;
-            cfg.spread_mode = self.draft.spread_mode;
             cfg.auto_left_second_page = self.draft.auto_left_second_page;
             cfg.key_bindings = self.draft.key_bindings.clone();
             cfg.mouse_bindings = self.draft.mouse_bindings.clone();

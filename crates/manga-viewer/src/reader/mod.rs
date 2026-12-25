@@ -35,9 +35,9 @@ use crate::reader::loader::load_book_settings_from_store;
 use crate::ui::image_cache::TextureGcQueue;
 use crate::ui::theme::ThemeTokens;
 
-const PREFETCH_AHEAD: usize = 4;
+const PREFETCH_AHEAD: usize = 6;
 const PREFETCH_BEHIND: usize = 2;
-const PREFETCH_WORKER_COUNT: usize = 3;
+const PREFETCH_WORKER_COUNT: usize = 4;
 const PAGE_CACHE_LIMIT: usize = 24;
 /// リーダーのページキャッシュ推定バイト予算上限（512 MiB: 物理縮小後サイズで WQHD/4K 見開き 24 枚を安全保持）
 const PAGE_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
@@ -47,6 +47,49 @@ const WHEEL_COOLDOWN_MS: u64 = 75;
 const SCRUB_PREFETCH_THROTTLE_MS: u64 = 85;
 const CURSOR_HIDE_DELAY_MS: u64 = 2000;
 const RESIZE_REDECODE_DEBOUNCE_MS: u64 = 180;
+
+pub(super) fn build_paired_spread_flags(total_pages: usize, spreads: &[PageSpread]) -> Vec<bool> {
+    let mut flags = vec![false; total_pages];
+    for spread in spreads {
+        if let PageSpread::Spread {
+            right_page,
+            left_page,
+        } = spread
+        {
+            if let Some(rp) = right_page {
+                if let Some(slot) = flags.get_mut(*rp) {
+                    *slot = true;
+                }
+            }
+            if let Some(lp) = left_page {
+                if let Some(slot) = flags.get_mut(*lp) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    flags
+}
+
+pub(super) fn compute_target_box_for_page(
+    stage_box: (u32, u32),
+    view_mode: ViewMode,
+    in_paired_spread: bool,
+    page_dim: Option<ImageDimension>,
+) -> Option<(u32, u32)> {
+    let (w, h) = stage_box;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if view_mode == ViewMode::Spread && in_paired_spread {
+        if let Some(dim) = page_dim {
+            if dim.width > 0 && dim.height > 0 && dim.width <= dim.height {
+                return Some((w.div_ceil(2), h));
+            }
+        }
+    }
+    Some((w, h))
+}
 
 /// 元の画像寸法とターゲット物理ボックスから、期待されるキャッシュ済み描画寸法を返す。
 pub(super) fn expected_fitted_dimensions(
@@ -296,6 +339,7 @@ pub struct ReaderView {
     hooks: crate::platform::hooks::PlatformHooks,
 
     book_path: Option<PathBuf>,
+    cached_book_title: SharedString,
     archive: Option<Arc<MangaArchive>>,
     total_pages: usize,
     dimensions: Vec<Option<ImageDimension>>,
@@ -306,6 +350,7 @@ pub struct ReaderView {
     is_manual_offset_adjusted: bool,
     anchor_page: Option<usize>,
     spreads: Vec<PageSpread>,
+    page_in_paired_spread: Vec<bool>,
     current_spread_idx: usize,
 
     page_cache: HashMap<usize, VisualFrame>,
@@ -348,7 +393,8 @@ pub struct ReaderView {
     last_key_nav_at: Instant,
     last_wheel_at: Instant,
     last_scrub_sync_at: Instant,
-    cursor_hide_gen: Arc<AtomicU64>,
+    cursor_hide_deadline: Arc<Mutex<Option<Instant>>>,
+    cursor_hide_running: Arc<AtomicBool>,
 }
 
 impl EventEmitter<ReaderEvent> for ReaderView {}
@@ -386,7 +432,8 @@ impl ReaderView {
         let generation = Arc::new(AtomicU64::new(0));
         let open_req_gen = Arc::new(AtomicU64::new(0));
         let ugoira_anim_gen = Arc::new(AtomicU64::new(0));
-        let cursor_hide_gen = Arc::new(AtomicU64::new(0));
+        let cursor_hide_deadline = Arc::new(Mutex::new(None));
+        let cursor_hide_running = Arc::new(AtomicBool::new(false));
         let resize_debounce_gen = Arc::new(AtomicU64::new(0));
         let video_target_box = Arc::new(AtomicU64::new(0));
 
@@ -452,83 +499,129 @@ impl ReaderView {
             });
         }
 
-        // ページ画像受信タスク
+        // ページ画像受信タスク（バッチ取り込み＋現在画面への影響がある場合のみ再描画）
         cx.spawn(async move |this, cx| {
-            while let Ok((gen_id, page_idx, res)) = page_rx.recv_async().await {
+            while let Ok(first) = page_rx.recv_async().await {
+                let mut batch = Vec::with_capacity(16);
+                batch.push(first);
+                while batch.len() < 16 {
+                    match page_rx.try_recv() {
+                        Ok(item) => batch.push(item),
+                        Err(_) => break,
+                    }
+                }
                 let ok = this
                     .update(cx, |view, cx| {
-                        if view.generation.load(Ordering::SeqCst) != gen_id {
-                            if let PageLoadOutcome::Loaded(img, _, _) = res {
-                                img.retire(&view.gc);
-                            }
-                            return;
-                        }
-                        view.loading_pages.remove(&page_idx);
-                        match res {
-                            PageLoadOutcome::Loaded(img, dim_opt, target_box) => {
-                                view.page_errors.remove(&page_idx);
-                                let orig_dim = dim_opt.or_else(|| {
-                                    view.dimensions.get(page_idx).copied().flatten()
-                                });
-                                let target_box_matches = is_cached_frame_fresh_for_box(
-                                    &img,
-                                    target_box,
-                                    orig_dim,
-                                    view.target_box_for_page(page_idx),
-                                );
-                                if let Some(prev) = view.page_cache.insert(page_idx, img) {
-                                    prev.retire(&view.gc);
+                        let cur_gen = view.generation.load(Ordering::SeqCst);
+                        let mut cache_inserted = false;
+                        let mut needs_notify = false;
+                        let mut needs_resync = false;
+
+                        for (gen_id, page_idx, res) in batch {
+                            if cur_gen != gen_id {
+                                if let PageLoadOutcome::Loaded(img, _, _) = res {
+                                    img.retire(&view.gc);
                                 }
-                                view.page_cache_phys_size.insert(page_idx, target_box);
-                                if let Some(dim) = dim_opt {
-                                    view.record_fallback_dimension(dim);
-                                    if let Some(slot) = view.dimensions.get_mut(page_idx) {
-                                        if slot.is_none() {
-                                            *slot = Some(dim);
-                                            view.recompute_spreads();
+                                continue;
+                            }
+                            view.loading_pages.remove(&page_idx);
+                            let in_current = view
+                                .spreads
+                                .get(view.current_spread_idx)
+                                .is_some_and(|s| s.page_indices().contains(&page_idx));
+                            match res {
+                                PageLoadOutcome::Loaded(img, dim_opt, target_box) => {
+                                    view.page_errors.remove(&page_idx);
+                                    let orig_dim = dim_opt.or_else(|| {
+                                        view.dimensions.get(page_idx).copied().flatten()
+                                    });
+                                    let target_box_matches = is_cached_frame_fresh_for_box(
+                                        &img,
+                                        target_box,
+                                        orig_dim,
+                                        view.target_box_for_page(page_idx),
+                                    );
+                                    if let Some(prev) = view.page_cache.insert(page_idx, img) {
+                                        prev.retire(&view.gc);
+                                    }
+                                    view.page_cache_phys_size.insert(page_idx, target_box);
+                                    cache_inserted = true;
+                                    if in_current {
+                                        needs_notify = true;
+                                    }
+                                    if let Some(dim) = dim_opt {
+                                        view.record_fallback_dimension(dim);
+                                        if let Some(slot) = view.dimensions.get_mut(page_idx) {
+                                            if slot.is_none() {
+                                                let prev_spreads = view.spreads.clone();
+                                                let prev_idx = view.current_spread_idx;
+                                                *slot = Some(dim);
+                                                view.recompute_spreads();
+                                                if view.spreads != prev_spreads
+                                                    || view.current_spread_idx != prev_idx
+                                                {
+                                                    needs_notify = true;
+                                                    if view.spreads.get(view.current_spread_idx)
+                                                        != prev_spreads.get(prev_idx)
+                                                    {
+                                                        needs_resync = true;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
+                                    if !target_box_matches
+                                        && view.prefetch_queue.is_job_relevant(gen_id, page_idx)
+                                    {
+                                        needs_resync = true;
+                                    }
                                 }
-                                let anchor = view.current_anchor_page();
-                                let protected = view
-                                    .spreads
-                                    .get(view.current_spread_idx)
-                                    .map(|s| s.page_indices())
-                                    .unwrap_or_default();
-                                retain_page_cache_by_distance(
-                                    &mut view.page_cache,
-                                    &view.gc,
-                                    PAGE_CACHE_LIMIT,
-                                    PAGE_CACHE_MAX_BYTES,
-                                    anchor,
-                                    &protected,
-                                );
-                                view.page_cache_phys_size
-                                    .retain(|&p, _| view.page_cache.contains_key(&p));
-                                if !target_box_matches
-                                    && view.prefetch_queue.is_job_relevant(gen_id, page_idx)
-                                {
-                                    view.sync_media_or_prefetch();
+                                PageLoadOutcome::Failed(e) => {
+                                    view.page_errors.insert(
+                                        page_idx,
+                                        format!(
+                                            "{}: {}",
+                                            i18n::t().reader_page_load_error_prefix,
+                                            e
+                                        ),
+                                    );
+                                    if in_current {
+                                        needs_notify = true;
+                                    }
                                 }
-                            }
-                            PageLoadOutcome::Failed(e) => {
-                                view.page_errors
-                                    .insert(
-                                page_idx,
-                                format!("{}: {}", i18n::t().reader_page_load_error_prefix, e),
-                            );
-                            }
-                            PageLoadOutcome::Skipped => {
-                                let in_current = view
-                                    .spreads
-                                    .get(view.current_spread_idx)
-                                    .is_some_and(|s| s.page_indices().contains(&page_idx));
-                                if in_current && !view.page_cache.contains_key(&page_idx) {
-                                    view.sync_media_or_prefetch();
+                                PageLoadOutcome::Skipped => {
+                                    if in_current && !view.page_cache.contains_key(&page_idx) {
+                                        needs_resync = true;
+                                        needs_notify = true;
+                                    }
                                 }
                             }
                         }
-                        cx.notify();
+
+                        if cache_inserted {
+                            let anchor = view.current_anchor_page();
+                            let protected = view
+                                .spreads
+                                .get(view.current_spread_idx)
+                                .map(|s| s.page_indices())
+                                .unwrap_or_default();
+                            retain_page_cache_by_distance(
+                                &mut view.page_cache,
+                                &view.gc,
+                                PAGE_CACHE_LIMIT,
+                                PAGE_CACHE_MAX_BYTES,
+                                anchor,
+                                &protected,
+                            );
+                            view.page_cache_phys_size
+                                .retain(|&p, _| view.page_cache.contains_key(&p));
+                        }
+                        if needs_resync {
+                            view.sync_media_or_prefetch();
+                        }
+                        if needs_notify {
+                            cx.notify();
+                        }
                     })
                     .is_ok();
                 if !ok {
@@ -696,6 +789,7 @@ impl ReaderView {
             theme,
             hooks,
             book_path: None,
+            cached_book_title: SharedString::default(),
             archive: None,
             total_pages: 0,
             dimensions: Vec::new(),
@@ -706,6 +800,7 @@ impl ReaderView {
             is_manual_offset_adjusted: false,
             anchor_page: None,
             spreads: Vec::new(),
+            page_in_paired_spread: Vec::new(),
             current_spread_idx: 0,
             page_cache: HashMap::new(),
             page_cache_phys_size: HashMap::new(),
@@ -740,7 +835,8 @@ impl ReaderView {
             last_key_nav_at: Instant::now() - Duration::from_secs(1),
             last_wheel_at: Instant::now() - Duration::from_secs(1),
             last_scrub_sync_at: Instant::now() - Duration::from_secs(1),
-            cursor_hide_gen,
+            cursor_hide_deadline,
+            cursor_hide_running,
         }
     }
 
@@ -806,6 +902,21 @@ impl ReaderView {
         }
     }
 
+    fn format_book_title(path: &Path) -> SharedString {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map(|fname| {
+                let parsed = BookNameParser::parse_fast(fname);
+                if parsed.title.is_empty() {
+                    fname.to_string()
+                } else {
+                    parsed.title
+                }
+            })
+            .unwrap_or_default()
+            .into()
+    }
+
     pub fn open_book(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let has_prev_content = self.archive.is_some()
             || self.ugoira_state.is_some()
@@ -819,6 +930,7 @@ impl ReaderView {
         let req_id = self.open_req_gen.fetch_add(1, Ordering::SeqCst) + 1;
         if !has_prev_content {
             self.release_active_resources(false);
+            self.cached_book_title = Self::format_book_title(&path);
             self.book_path = Some(path.clone());
             self.status_message = Some(i18n::t().reader_opening_book.to_string());
         } else {
@@ -838,7 +950,7 @@ impl ReaderView {
             let vm = path
                 .parent()
                 .and_then(|p| mgr.config().find_folder_view_mode(p))
-                .unwrap_or(mgr.config().spread_mode);
+                .unwrap_or_default();
             (
                 mgr.effective_cache_dir(),
                 vm,
@@ -896,6 +1008,7 @@ impl ReaderView {
                     Ok((archive, saved_opt, first_page_opt)) => {
                         view.release_active_resources(false);
                         let gen_id = view.generation.load(Ordering::SeqCst);
+                        view.cached_book_title = Self::format_book_title(&path);
                         view.book_path = Some(path);
                         let total = archive.page_count();
                         view.total_pages = total;
@@ -1076,6 +1189,8 @@ impl ReaderView {
         self.last_known_portrait_dim = None;
         self.video_pages.clear();
         self.spreads.clear();
+        self.page_in_paired_spread.clear();
+        self.cached_book_title = SharedString::default();
         self.current_spread_idx = 0;
         self.front_matter = None;
         self.is_manual_offset_adjusted = false;
@@ -1174,6 +1289,7 @@ impl ReaderView {
         }
         if self.total_pages == 0 {
             self.spreads.clear();
+            self.page_in_paired_spread.clear();
             self.current_spread_idx = 0;
             return;
         }
@@ -1199,6 +1315,7 @@ impl ReaderView {
                 video_pages: &self.video_pages,
             },
         );
+        self.page_in_paired_spread = build_paired_spread_flags(self.total_pages, &self.spreads);
         self.current_spread_idx =
             LayoutEngine::find_spread_index(&self.spreads, current_page).unwrap_or(0);
     }
@@ -1213,24 +1330,13 @@ impl ReaderView {
     }
 
     fn target_box_for_page(&self, page_idx: usize) -> Option<(u32, u32)> {
-        let (w, h) = self.current_stage_target_box()?;
-        if self.view_mode == ViewMode::Spread {
-            let in_paired_spread = self.spreads.iter().any(|spread| match spread {
-                PageSpread::Spread {
-                    right_page,
-                    left_page,
-                } => *right_page == Some(page_idx) || *left_page == Some(page_idx),
-                PageSpread::Single { .. } => false,
-            });
-            if in_paired_spread {
-                if let Some(dim) = self.dimensions.get(page_idx).copied().flatten() {
-                    if dim.width > 0 && dim.height > 0 && dim.width <= dim.height {
-                        return Some((w.div_ceil(2), h));
-                    }
-                }
-            }
-        }
-        Some((w, h))
+        let in_paired = self
+            .page_in_paired_spread
+            .get(page_idx)
+            .copied()
+            .unwrap_or(false);
+        let page_dim = self.dimensions.get(page_idx).copied().flatten();
+        compute_target_box_for_page(self.stage_phys_size, self.view_mode, in_paired, page_dim)
     }
 
     fn update_stage_phys_size(&mut self, new_phys: (u32, u32), cx: &mut Context<Self>) {
@@ -1479,17 +1585,40 @@ impl ReaderView {
 
     fn schedule_cursor_hide(&self, cx: &mut Context<Self>) {
         if self.show_top_hud || self.show_bottom_hud || self.should_pin_hud() {
+            *self.cursor_hide_deadline.lock() = None;
             return;
         }
-        let gen = self.cursor_hide_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let gen_ref = Arc::clone(&self.cursor_hide_gen);
+        *self.cursor_hide_deadline.lock() =
+            Some(Instant::now() + Duration::from_millis(CURSOR_HIDE_DELAY_MS));
+        if self
+            .cursor_hide_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let deadline_ref = Arc::clone(&self.cursor_hide_deadline);
+        let running_ref = Arc::clone(&self.cursor_hide_running);
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(CURSOR_HIDE_DELAY_MS))
-                .await;
+            loop {
+                let wait_dur = {
+                    let mut guard = deadline_ref.lock();
+                    let Some(dl) = *guard else {
+                        running_ref.store(false, Ordering::SeqCst);
+                        return;
+                    };
+                    let now = Instant::now();
+                    if now >= dl {
+                        *guard = None;
+                        running_ref.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                    dl.duration_since(now)
+                };
+                cx.background_executor().timer(wait_dur).await;
+            }
             let _ = this.update(cx, |view, _| {
-                if gen_ref.load(Ordering::SeqCst) == gen
-                    && !view.show_top_hud
+                if !view.show_top_hud
                     && !view.show_bottom_hud
                     && !view.should_pin_hud()
                     && view.archive.is_some()
@@ -1601,20 +1730,7 @@ impl Render for ReaderView {
         self.update_stage_phys_size((phys_w, phys_h), cx);
         self.recover_stale_gpu_frames_if_needed();
 
-        let book_title = self
-            .book_path
-            .as_deref()
-            .and_then(Path::file_name)
-            .and_then(|n| n.to_str())
-            .map(|fname| {
-                let parsed = BookNameParser::parse_fast(fname);
-                if parsed.title.is_empty() {
-                    fname.to_string()
-                } else {
-                    parsed.title
-                }
-            })
-            .unwrap_or_default();
+        let book_title = self.cached_book_title.clone();
 
         let is_ugoira = self.ugoira_state.is_some();
         let current_spread = self.spreads.get(self.current_spread_idx).cloned();
@@ -1801,33 +1917,43 @@ impl Render for ReaderView {
             div().size_full().into_any_element()
         };
 
-        let (mb, back_key_hint, step_next_key, view_mode_key, fullscreen_key, cover_key_hint) = {
-            let mgr = self.config_manager.lock();
-            let cfg = mgr.config();
-            let mb = cfg.mouse_bindings.clone();
-            let kb = &cfg.key_bindings;
-            (
-                mb,
-                kb.viewer_back_to_shelf
-                    .first()
-                    .map(|k| format_key_display(k)),
-                kb.viewer_step_next_page
-                    .first()
-                    .map(|k| format_key_display(k)),
-                kb.viewer_cycle_view_mode
-                    .first()
-                    .map(|k| format_key_display(k)),
-                kb.viewer_toggle_fullscreen
-                    .first()
-                    .map(|k| format_key_display(k)),
-                kb.viewer_set_cover_page
-                    .first()
-                    .map(|k| format_key_display(k)),
-            )
-        };
+        let show_top = self.show_top_hud && self.book_path.is_some();
+        let show_bottom = (self.show_bottom_hud || self.should_pin_hud()) && self.total_pages > 0;
 
-        let cover_options =
-            resolve_cover_menu_options(current_spread.as_ref(), self.current_first_page(), cover_key_hint);
+        let (back_key_hint, step_next_key, view_mode_key, fullscreen_key, cover_key_hint) =
+            if show_top || show_bottom {
+                let mgr = self.config_manager.lock();
+                let kb = &mgr.config().key_bindings;
+                (
+                    kb.viewer_back_to_shelf
+                        .first()
+                        .map(|k| format_key_display(k)),
+                    kb.viewer_step_next_page
+                        .first()
+                        .map(|k| format_key_display(k)),
+                    kb.viewer_cycle_view_mode
+                        .first()
+                        .map(|k| format_key_display(k)),
+                    kb.viewer_toggle_fullscreen
+                        .first()
+                        .map(|k| format_key_display(k)),
+                    kb.viewer_set_cover_page
+                        .first()
+                        .map(|k| format_key_display(k)),
+                )
+            } else {
+                (None, None, None, None, None)
+            };
+
+        let cover_options = if show_bottom {
+            resolve_cover_menu_options(
+                current_spread.as_ref(),
+                self.current_first_page(),
+                cover_key_hint,
+            )
+        } else {
+            Vec::new()
+        };
 
         let progress_ratio = if self.total_pages > 1 {
             (scrubber_page as f32 / (self.total_pages - 1) as f32).clamp(0.0, 1.0)
@@ -1835,8 +1961,6 @@ impl Render for ReaderView {
             1.0
         };
 
-        let show_top = self.show_top_hud && self.book_path.is_some();
-        let show_bottom = (self.show_bottom_hud || self.should_pin_hud()) && self.total_pages > 0;
         let is_fullscreen = window.is_fullscreen();
         let is_maximized = window.is_maximized();
 
@@ -1958,6 +2082,7 @@ impl Render for ReaderView {
                     {
                         return;
                     }
+                    let mb = this.config_manager.lock().config().mouse_bindings.clone();
                     if let Some(act) = resolve_mouse_button_action(MouseButton::Right, &mb) {
                         this.execute_action(act, window, cx);
                     }
@@ -2021,7 +2146,7 @@ impl Render for ReaderView {
             .when(show_top, |el| {
                 el.child(render_top_bar(
                     TopBarProps {
-                        book_title: book_title.into(),
+                        book_title,
                         back_key_hint,
                         fullscreen_key,
                         is_fullscreen,
@@ -2231,5 +2356,46 @@ mod tests {
             Some(orig),
             Some((1920, 2160)),
         ));
+    }
+
+    #[test]
+    fn page_in_paired_spread_lookup_matches_target_box() {
+        use manga_core::{ImageDimension, LayoutEngine, ViewMode};
+
+        let dims = vec![
+            Some(ImageDimension::new(1000, 1400)),
+            Some(ImageDimension::new(1000, 1400)),
+            Some(ImageDimension::new(1000, 1400)),
+            Some(ImageDimension::new(2000, 1400)),
+        ];
+        // 表紙(0)単独、1-2見開き(縦長)、3単独(横長)
+        let spreads = LayoutEngine::new().calculate_spreads(4, &dims, ViewMode::Spread, true);
+        let flags = super::build_paired_spread_flags(4, &spreads);
+        assert_eq!(flags, vec![false, true, true, false]);
+
+        assert_eq!(
+            super::compute_target_box_for_page((2000, 1400), ViewMode::Spread, flags[0], dims[0]),
+            Some((2000, 1400))
+        );
+        assert_eq!(
+            super::compute_target_box_for_page((2000, 1400), ViewMode::Spread, flags[1], dims[1]),
+            Some((1000, 1400))
+        );
+        assert_eq!(
+            super::compute_target_box_for_page((2000, 1400), ViewMode::Spread, flags[2], dims[2]),
+            Some((1000, 1400))
+        );
+        assert_eq!(
+            super::compute_target_box_for_page((2000, 1400), ViewMode::Spread, flags[3], dims[3]),
+            Some((2000, 1400))
+        );
+        assert_eq!(
+            super::compute_target_box_for_page((2000, 1400), ViewMode::Single, flags[1], dims[1]),
+            Some((2000, 1400))
+        );
+        assert_eq!(
+            super::compute_target_box_for_page((0, 1400), ViewMode::Spread, flags[1], dims[1]),
+            None
+        );
     }
 }

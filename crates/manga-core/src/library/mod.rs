@@ -76,9 +76,10 @@ pub enum BatchCancelState {
 }
 
 /// 本棚の並び順
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SortOrder {
     /// ファイル名の自然順（デフォルト）
+    #[default]
     NameNatural,
     /// 更新日時の新しい順（降順）
     ModifiedDesc,

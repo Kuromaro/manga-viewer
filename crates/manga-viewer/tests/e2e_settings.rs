@@ -49,6 +49,14 @@ async fn settings_tabs_theme_language_and_ng_keywords_via_ui_clicks(cx: &mut Tes
 
     // 外観タブへ戻ってテーマカード（Light=2 / Dark=1）と言語カード（En=2 / Ja=1）を実クリック
     click_selector(&mut vcx, "settings-tab-0");
+    assert!(
+        vcx.debug_bounds("toggle-spread-mode").is_none(),
+        "グローバル表示モードトグルは削除されていること"
+    );
+    assert!(
+        vcx.debug_bounds("toggle-auto-left").is_some(),
+        "見開き開始位置の自動調整トグルは残っていること"
+    );
     click_selector(&mut vcx, "theme-card-2");
     assert!(!app.read_with(&vcx, |a, _| a.theme_is_dark()));
     click_selector(&mut vcx, "theme-card-1");

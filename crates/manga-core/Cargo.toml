@@ -1,6 +1,6 @@
 [package]
 name = "manga-core"
-version = "5.6.0"
+version = "6.0.0"
 edition = "2021"
 description = "Core engine for manga viewer (ZIP/CBZ/7z/CB7/EPUB/PDF parsing, spread layout, thumbnail caching, natural sorting)"
 authors = ["Kuromaro"]

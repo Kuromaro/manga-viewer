@@ -4,6 +4,40 @@
 
 ## [Unreleased]
 
+## [v2.14.0] - 2026-12-25
+
+### ⚡ パフォーマンス・メモリ改善 (`manga-core` `v6.0.0`)
+- **ZIP/CBZ (`Deflated`) のロックフリー並列展開キャッシュ**:
+  - `ArchiveBackend::Zip::locations` に `CachedZipEntryLocation`（`loc` + `deflated_span`）を導入し、`extract_page_bytes`・`extract_page_range`・`decode_page`・`get_dimensions_batch_with_cancel` で `Stored` だけでなく `Deflated` も `Mutex<ZipArchive>` をロックせず `mmap` スライスから直接展開・ヘッダ読取できるようになりました。
+  - 実測（HDD ベンチマーク Tier 2 S1）で `4000×6000` Deflate CBZ の `scan` が `117.16 ms → 1.94 ms`（-98.3%）、`p0..4` が `571.99 ms → 383.63 ms`（-32.9%）、`100p` Heavy Deflate CBZ の `scan` が `27.23 ms → 9.97 ms`（-63.4%）に高速化されました。
+- **ページデコードの 1 パス化・ゼロコピー化・PDF の PNG 往復排除**:
+  - `decode_image_bytes_checked` を 1 パス化（JPEG は `zune-jpeg` 直接デコード、非 JPEG は `ImageReader::into_decoder()` → 寸法検証 → `DynamicImage::from_decoder()`）。
+  - 7z の `decode_page` は `extract_page_bytes_arc` 経由で `Arc<Vec<u8>>` からコピーゼロでデコードするよう改善しました。
+  - PDF に `decode_pdf_page_image` を追加し、生ピクセル／回転／`/SMask` 付きページの PNG エンコード・デコード往復と単純 JPEG のクローンを排除しました。
+- **RGB8 / Luma8 → BGRA8 変換とうごイラ系デコードの最適化**:
+  - `dynamic_image_to_render_image_fitted` の `Luma8` / `Rgb8` → BGRA8 変換を `vec![0u8; ...]` + `as_chunks_mut::<4>()` の `zip` ループへ変更し、実測で変換時間が **-30.3%〜-45.3%** 高速化されました。
+  - `decode_bytes_to_visual_frame` を `into_decoder()` の 1 パスデコード＋Windows GPU 経路での元チャンネル数縮小後に RGBA8 変換する方式へ更新し、うごイラ 40 フレーム（`2000×2000`）の初回フレーム表示（`ttff`）が `52.12 ms → 29.10 ms`（-44.2%）、総デコード時間が `530.83 ms → 282.20 ms`（-46.8%）に改善されました。
+- **リーダー UI 描画・イベント・先読み・寸法スキャンの最適化**:
+  - 書籍タイトル（`BookNameParser::parse_fast`）を `open_book` 時にキャッシュし、`render()` 内の `config_manager.lock()` とキーヒント整形を HUD 表示時のみに限定しました。
+  - カーソル自動非表示タイマーを単一タスク・デッドライン更新方式に変更し、`page_rx` 受信を最大 16 件バッチ取り込み＋必要時のみ `cx.notify()` へ削減しました。
+  - `page_in_paired_spread` による `target_box_for_page` の O(1) 判定化、`PREFETCH_AHEAD` `4 → 6` / `PREFETCH_WORKER_COUNT` `3 → 4` 調整、および `spawn_dimension_scan` の段階チャンクスキャン（0p 除外・初回 16p・以降 48p）を実施しました。
+  - Tier 2 S3（`4000×6000` 85ms 高速捲り）で読み込み待ち率 `8.0% → 0.0%`・`wait_p95` `73.05 ms → 0.00 ms` を達成しました。
+
+### ✨ 機能・UX 改善（破壊的設定変更を含む）
+- **本棚ソート順のフォルダ別保存とフォルダ履歴 10 件制限の撤廃 (`manga-core` `v6.0.0` MAJOR)**:
+  - `AppConfig` からグローバルな `sort_order` を廃止し、`RecentFolderEntry` に `sort_order` を追加してフォルダ単位で並び順を記憶するよう変更しました（レガシー TOML 読み込み互換対応）。
+  - フォルダ別設定（表示モード・ソート順）を保持するため、`recent_folders` の最大 10 件制限を撤廃しました。
+- **グローバル表示モード設定の廃止と本棚ヘッダーボタン配置変更**:
+  - `AppConfig` から `spread_mode` を廃止し、外観設定タブからグローバル表示モード項目を削除しました（未設定フォルダの既定値は見開き表示）。
+  - 本棚ヘッダーのソートボタンと重複チェックボタンの配置を入れ替えました。
+
+### 🧪 テスト
+- `manga-core` に Deflated ZIP キャッシュ再利用・`decode_image_bytes_checked`・PDF 直接デコード・7z ゼロコピー `decode_page` の各テストを追加しました。
+- `manga-viewer` に `decode_bytes_to_visual_frame` 1 パスデコード・`build_paired_spread_flags` / `compute_target_box_for_page` O(1) 整合性テストを追加しました。
+
+### 🔧 依存関係
+- 依存クレートの追加・更新はありません（`RUST_THIRD_PARTY_LICENSES` 同期不要）。
+
 ## [v2.13.0] - 2026-12-25
 
 ### ⚡ パフォーマンス・メモリ改善 (`manga-core` `v5.6.0`)

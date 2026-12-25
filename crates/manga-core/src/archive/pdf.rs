@@ -1138,12 +1138,17 @@ pub enum PdfExtractedImage {
     Decoded(DynamicImage),
 }
 
-/// PDFの指定された画像XObjectからサムネイル生成用の画像を抽出する（PNG 往復を排除）
-pub fn extract_pdf_image_for_thumbnail(
-    doc: &lopdf::Document,
+enum PdfImageSource<'a> {
+    EncodedRef(&'a [u8]),
+    EncodedOwned(Vec<u8>),
+    Decoded(DynamicImage),
+}
+
+fn resolve_pdf_image_source<'a>(
+    doc: &'a lopdf::Document,
     info: &PdfPageImageInfo,
     entry_name: &str,
-) -> CoreResult<PdfExtractedImage> {
+) -> CoreResult<PdfImageSource<'a>> {
     let obj = doc.get_object(info.object_id)?;
     let stream = obj.as_stream()?;
 
@@ -1163,11 +1168,11 @@ pub fn extract_pdf_image_for_thumbnail(
 
     if is_direct_jpeg {
         if info.rotation == 0 && smask.is_none() {
-            return Ok(PdfExtractedImage::EncodedBytes(stream.content.clone()));
+            return Ok(PdfImageSource::EncodedRef(&stream.content));
         }
         let img = decode_embedded_pdf_image_with_limits(&stream.content)?;
         let processed = apply_smask_and_rotation(img, smask, info.rotation);
-        return Ok(PdfExtractedImage::Decoded(processed));
+        return Ok(PdfImageSource::Decoded(processed));
     }
 
     let decompressed = decompress_pdf_stream(stream, &filters, entry_name)?;
@@ -1176,11 +1181,11 @@ pub fn extract_pdf_image_for_thumbnail(
         || decompressed.starts_with(&[0x89, b'P', b'N', b'G'])
     {
         if info.rotation == 0 && smask.is_none() {
-            return Ok(PdfExtractedImage::EncodedBytes(decompressed));
+            return Ok(PdfImageSource::EncodedOwned(decompressed));
         }
         let img = decode_embedded_pdf_image_with_limits(&decompressed)?;
         let processed = apply_smask_and_rotation(img, smask, info.rotation);
-        return Ok(PdfExtractedImage::Decoded(processed));
+        return Ok(PdfImageSource::Decoded(processed));
     }
 
     let dyn_img = decode_raw_pdf_pixels(
@@ -1192,7 +1197,39 @@ pub fn extract_pdf_image_for_thumbnail(
         entry_name,
     )?;
     let processed = apply_smask_and_rotation(dyn_img, smask, info.rotation);
-    Ok(PdfExtractedImage::Decoded(processed))
+    Ok(PdfImageSource::Decoded(processed))
+}
+
+/// PDFの指定された画像XObjectから `DynamicImage` を直接デコードする（PNG 往復と JPEG クローンを排除）
+pub(crate) fn decode_pdf_page_image(
+    doc: &lopdf::Document,
+    info: &PdfPageImageInfo,
+    entry_name: &str,
+) -> CoreResult<DynamicImage> {
+    match resolve_pdf_image_source(doc, info, entry_name)? {
+        PdfImageSource::EncodedRef(bytes) => super::MangaArchive::decode_image_bytes_checked(bytes),
+        PdfImageSource::EncodedOwned(bytes) => {
+            super::MangaArchive::decode_image_bytes_checked(&bytes)
+        }
+        PdfImageSource::Decoded(processed) => {
+            let (w, h) = processed.dimensions();
+            super::MangaArchive::validate_image_dimensions(w, h)?;
+            Ok(processed)
+        }
+    }
+}
+
+/// PDFの指定された画像XObjectからサムネイル生成用の画像を抽出する（PNG 往復を排除）
+pub fn extract_pdf_image_for_thumbnail(
+    doc: &lopdf::Document,
+    info: &PdfPageImageInfo,
+    entry_name: &str,
+) -> CoreResult<PdfExtractedImage> {
+    match resolve_pdf_image_source(doc, info, entry_name)? {
+        PdfImageSource::EncodedRef(bytes) => Ok(PdfExtractedImage::EncodedBytes(bytes.to_vec())),
+        PdfImageSource::EncodedOwned(bytes) => Ok(PdfExtractedImage::EncodedBytes(bytes)),
+        PdfImageSource::Decoded(processed) => Ok(PdfExtractedImage::Decoded(processed)),
+    }
 }
 
 /// PDFファイルから先頭ページのサムネイル用画像と総画像ページ数を抽出する（PNG 往復なし）

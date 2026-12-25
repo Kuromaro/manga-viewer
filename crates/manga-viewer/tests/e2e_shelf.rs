@@ -4,7 +4,7 @@ use std::fs;
 use std::time::Duration;
 
 use gpui::{px, size, TestAppContext};
-use manga_core::{RecentFolderEntry, ViewMode};
+use manga_core::{RecentFolderEntry, SortOrder, ViewMode};
 use manga_viewer::i18n::{Locale, LocaleGuard};
 use manga_viewer::platform::hooks::PlatformHooks;
 
@@ -88,6 +88,18 @@ async fn shelf_search_sort_duplicate_and_settings_via_ui_clicks(cx: &mut TestApp
     assert_eq!(
         app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).filtered_book_count()),
         3
+    );
+
+    // ソートボタンが重複チェックボタンより左側にあること
+    let sort_bounds = vcx
+        .debug_bounds("btn-sort-dropdown")
+        .expect("btn-sort-dropdown bounds");
+    let dup_bounds = vcx
+        .debug_bounds("btn-dup-check")
+        .expect("btn-dup-check bounds");
+    assert!(
+        sort_bounds.origin.x < dup_bounds.origin.x,
+        "ソートボタンは重複チェックボタンの左側に配置されるべき"
     );
 
     // ソートボタン実クリック -> ドロップダウン項目クリックで切替
@@ -310,5 +322,171 @@ async fn startup_missing_recent_folder_cleanup_async(cx: &mut TestAppContext) {
     });
     assert!(cleaned, "起動時の非同期履歴掃除で欠落フォルダとDBが削除されるべき");
     assert!(!app.read_with(&vcx, |a, _| a.is_reader_active()));
+    assert!(vcx.simulate_close());
+}
+
+#[gpui::test]
+async fn shelf_hides_sort_button_without_folder_and_persists_per_folder_sort(
+    cx: &mut TestAppContext,
+) {
+    use std::time::{Duration as StdDuration, UNIX_EPOCH};
+
+    let _locale = LocaleGuard::set(Locale::Ja);
+    let env = TestLibraryEnv::new();
+
+    // フォルダ未選択時はソートボタン・表示モード切替ボタンが非表示であること
+    let (app_empty, mut vcx_empty) =
+        open_app_window(cx, &env, PlatformHooks::headless_test(), None);
+    vcx_empty.run_until_parked();
+    assert!(
+        vcx_empty.debug_bounds("btn-sort-dropdown").is_none(),
+        "フォルダ未選択時はソートボタンを非表示にすべき"
+    );
+    assert!(
+        vcx_empty.debug_bounds("btn-folder-view-mode").is_none(),
+        "フォルダ未選択時は表示モード切替ボタンを非表示にすべき"
+    );
+    let _ = app_empty;
+    assert!(vcx_empty.simulate_close());
+
+    // 空フォルダ選択時でもソートボタン・表示モード切替ボタンは表示されること
+    let folder_empty = env._temp_dir.path().join("FolderEmpty");
+    fs::create_dir_all(&folder_empty).unwrap();
+    let (app_zero, mut vcx_zero) = open_app_window(
+        cx,
+        &env,
+        PlatformHooks::headless_test(),
+        Some(folder_empty.clone()),
+    );
+    assert!(wait_until(&mut vcx_zero, Duration::from_secs(5), |cx| {
+        app_zero.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_scanning() && s.current_folder() == Some(&folder_empty)
+        })
+    }));
+    assert!(
+        vcx_zero.debug_bounds("btn-sort-dropdown").is_some(),
+        "空フォルダでもソートボタンを表示すべき"
+    );
+    assert!(
+        vcx_zero.debug_bounds("btn-folder-view-mode").is_some(),
+        "空フォルダでも表示モード切替ボタンを表示すべき"
+    );
+    assert!(vcx_zero.simulate_close());
+
+    // フォルダA / B に「名前順」と「更新日時順」が逆転する2冊ずつを作成
+    let folder_a = env._temp_dir.path().join("FolderA");
+    let folder_b = env._temp_dir.path().join("FolderB");
+    fs::create_dir_all(&folder_a).unwrap();
+    fs::create_dir_all(&folder_b).unwrap();
+
+    let a_old = folder_a.join("01_alpha.zip");
+    let a_new = folder_a.join("02_beta.zip");
+    common::write_test_zip(&a_old, 2, 0);
+    common::write_test_zip(&a_new, 2, 1);
+    fs::File::options()
+        .write(true)
+        .open(&a_old)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + StdDuration::from_secs(1_700_000_100))
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&a_new)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + StdDuration::from_secs(1_700_000_200))
+        .unwrap();
+
+    let b_old = folder_b.join("01_gamma.zip");
+    let b_new = folder_b.join("02_delta.zip");
+    common::write_test_zip(&b_old, 2, 0);
+    common::write_test_zip(&b_new, 2, 1);
+    fs::File::options()
+        .write(true)
+        .open(&b_old)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + StdDuration::from_secs(1_700_000_100))
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&b_new)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + StdDuration::from_secs(1_700_000_200))
+        .unwrap();
+
+    let (app, mut vcx) = open_app_window(
+        cx,
+        &env,
+        PlatformHooks::headless_test(),
+        Some(folder_a.clone()),
+    );
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_scanning() && s.total_book_count() == 2
+        })
+    }));
+
+    // 初期状態は NameNatural
+    assert_eq!(
+        app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).book_paths_in_order()),
+        vec![a_old.clone(), a_new.clone()]
+    );
+    assert!(vcx.debug_bounds("btn-sort-dropdown").is_some());
+
+    // フォルダA を「更新日時 (新しい順)」(sort-opt-1) に変更
+    click_selector(&mut vcx, "btn-sort-dropdown");
+    click_selector(&mut vcx, "sort-opt-1");
+    assert_eq!(
+        app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).book_paths_in_order()),
+        vec![a_new.clone(), a_old.clone()]
+    );
+
+    // フォルダB へ切替 -> 未設定なので NameNatural にフォールバック
+    app.update(&mut vcx, |a, cx| {
+        a.shelf_entity().update(cx, |s, cx| s.load_folder(folder_b.clone(), cx));
+    });
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_scanning()
+                && s.current_folder() == Some(&folder_b)
+                && s.total_book_count() == 2
+        })
+    }));
+    assert_eq!(
+        app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).book_paths_in_order()),
+        vec![b_old.clone(), b_new.clone()]
+    );
+
+    // フォルダB を「更新日時 (古い順)」(sort-opt-2) に変更
+    click_selector(&mut vcx, "btn-sort-dropdown");
+    click_selector(&mut vcx, "sort-opt-2");
+    assert_eq!(
+        env.config_manager.lock().config().get_folder_sort_order(&folder_a),
+        SortOrder::ModifiedDesc
+    );
+    assert_eq!(
+        env.config_manager.lock().config().get_folder_sort_order(&folder_b),
+        SortOrder::ModifiedAsc
+    );
+
+    // フォルダA へ戻る -> ModifiedDesc が復元される
+    app.update(&mut vcx, |a, cx| {
+        a.shelf_entity().update(cx, |s, cx| s.load_folder(folder_a.clone(), cx));
+    });
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_scanning()
+                && s.current_folder() == Some(&folder_a)
+                && s.total_book_count() == 2
+        })
+    }));
+    assert_eq!(
+        app.read_with(&vcx, |a, cx| a.shelf_entity().read(cx).book_paths_in_order()),
+        vec![a_new, a_old]
+    );
+
     assert!(vcx.simulate_close());
 }

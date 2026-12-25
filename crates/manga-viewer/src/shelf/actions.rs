@@ -599,7 +599,7 @@ impl ShelfView {
                         if let Some(slot) = self.all_books.iter_mut().find(|b| b.path == old_path) {
                             *slot = updated_item;
                         }
-                        let sort_order = self.config_snapshot().sort_order;
+                        let sort_order = self.current_sort_order();
                         LibraryManager::sort_books(&mut self.all_books, sort_order);
                         self.refresh_duplicates_if_active();
                         self.rebuild_filtered_indices(cx);

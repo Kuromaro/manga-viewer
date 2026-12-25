@@ -159,8 +159,6 @@ pub struct Strings {
     pub appearance_material_solid_desc: &'static str,
     pub appearance_reading_title: &'static str,
     pub appearance_reading_desc: &'static str,
-    pub appearance_spread_mode_title: &'static str,
-    pub appearance_spread_mode_desc: &'static str,
     pub appearance_auto_left_title: &'static str,
     pub appearance_auto_left_desc: &'static str,
 

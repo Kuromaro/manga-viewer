@@ -185,7 +185,7 @@ impl Default for KeyBindings {
     }
 }
 
-/// 最近開いたフォルダの履歴エントリ（フォルダごとの表示モード設定を含む）
+/// 最近開いたフォルダの履歴エントリ（フォルダごとの表示モード・ソート順設定を含む）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentFolderEntry {
     /// フォルダのパス
@@ -193,12 +193,25 @@ pub struct RecentFolderEntry {
     /// このフォルダに対して記憶された表示モード
     #[serde(default)]
     pub view_mode: ViewMode,
+    /// このフォルダに対して記憶された本棚の並び順
+    #[serde(default)]
+    pub sort_order: SortOrder,
 }
 
 impl RecentFolderEntry {
-    /// 指定されたパスと表示モードから [`RecentFolderEntry`] を生成する
+    /// 指定されたパスと表示モードから [`RecentFolderEntry`] を生成する（ソート順は既定の自然順）
     pub fn new(path: PathBuf, view_mode: ViewMode) -> Self {
-        Self { path, view_mode }
+        Self {
+            path,
+            view_mode,
+            sort_order: SortOrder::default(),
+        }
+    }
+
+    /// ソート順を指定した [`RecentFolderEntry`] を返す
+    pub fn with_sort_order(mut self, sort_order: SortOrder) -> Self {
+        self.sort_order = sort_order;
+        self
     }
 }
 
@@ -210,16 +223,12 @@ pub struct AppConfig {
     pub last_opened_folder: Option<PathBuf>,
     /// ユーザー指定のカスタムキャッシュディレクトリ
     pub custom_cache_dir: Option<PathBuf>,
-    /// 本棚の並び替え順序
-    pub sort_order: SortOrder,
     /// 外観テーマ
     pub theme: ThemeMode,
     /// 表示言語
     pub language: Language,
     /// ウィンドウ背景マテリアル
     pub window_material: WindowMaterial,
-    /// 見開き表示モード
-    pub spread_mode: ViewMode,
     /// 2ページ目が本文の場合に左側単独で開始するか（袖・見返し自動判別 / 見開き左右ズレ自動防止）
     pub auto_left_second_page: bool,
     /// 自動キーワード抽出から除外するNGワード
@@ -234,7 +243,7 @@ pub struct AppConfig {
     pub mouse_bindings: MouseBindings,
     /// ウィンドウ状態
     pub window_state: Option<WindowState>,
-    /// 最近開いたフォルダ履歴（最大10件）
+    /// 最近開いたフォルダ履歴（フォルダごとの設定を保持するため件数上限なし）
     pub recent_folders: Vec<RecentFolderEntry>,
 }
 
@@ -276,9 +285,9 @@ impl AppConfig {
         None
     }
 
-    /// 指定されたフォルダの表示モードを取得（履歴にあればその設定、なければアプリ全体のデフォルト）
+    /// 指定されたフォルダの表示モードを取得（履歴にあればその設定、なければ既定の見開き表示）
     pub fn get_folder_view_mode(&self, folder_path: &Path) -> ViewMode {
-        self.find_folder_view_mode(folder_path).unwrap_or(self.spread_mode)
+        self.find_folder_view_mode(folder_path).unwrap_or_default()
     }
 
     /// 指定されたフォルダの表示モードを更新（履歴にあれば更新、なければ先頭に追加）
@@ -288,21 +297,48 @@ impl AppConfig {
             self.recent_folders[pos].view_mode = mode;
         } else {
             self.recent_folders.insert(0, RecentFolderEntry::new(folder_path, mode));
-            if self.recent_folders.len() > 10 {
-                self.recent_folders.truncate(10);
-            }
         }
     }
 
-    /// フォルダを開いた際に履歴に追加・先頭移動（既存の表示モード設定は維持）
+    /// 指定されたフォルダのソート順を取得（履歴にあればその設定、なければ None）
+    pub fn find_folder_sort_order(&self, folder_path: &Path) -> Option<SortOrder> {
+        let target_norm = normalize_folder_path(folder_path);
+        for entry in &self.recent_folders {
+            if normalize_folder_path(&entry.path) == target_norm {
+                return Some(entry.sort_order);
+            }
+        }
+        None
+    }
+
+    /// 指定されたフォルダのソート順を取得（履歴にあればその設定、なければ既定の自然順）
+    pub fn get_folder_sort_order(&self, folder_path: &Path) -> SortOrder {
+        self.find_folder_sort_order(folder_path).unwrap_or_default()
+    }
+
+    /// 指定されたフォルダのソート順を更新（履歴にあれば更新、なければ先頭に追加）
+    pub fn set_folder_sort_order(&mut self, folder_path: PathBuf, order: SortOrder) {
+        let target_norm = normalize_folder_path(&folder_path);
+        if let Some(pos) = self.recent_folders.iter().position(|e| normalize_folder_path(&e.path) == target_norm) {
+            self.recent_folders[pos].sort_order = order;
+        } else {
+            self.recent_folders.insert(
+                0,
+                RecentFolderEntry::new(folder_path, ViewMode::default()).with_sort_order(order),
+            );
+        }
+    }
+
+    /// フォルダを開いた際に履歴に追加・先頭移動（既存の表示モード・ソート順設定は維持）
     pub fn touch_recent_folder(&mut self, folder_path: PathBuf) {
         let existing_mode = self.get_folder_view_mode(&folder_path);
+        let existing_sort = self.get_folder_sort_order(&folder_path);
         let target_norm = normalize_folder_path(&folder_path);
         self.recent_folders.retain(|e| normalize_folder_path(&e.path) != target_norm);
-        self.recent_folders.insert(0, RecentFolderEntry::new(folder_path, existing_mode));
-        if self.recent_folders.len() > 10 {
-            self.recent_folders.truncate(10);
-        }
+        self.recent_folders.insert(
+            0,
+            RecentFolderEntry::new(folder_path, existing_mode).with_sort_order(existing_sort),
+        );
     }
 
     /// フォルダ履歴から削除
@@ -359,11 +395,9 @@ impl Default for AppConfig {
         Self {
             last_opened_folder: None,
             recent_folders: Vec::new(),
-            sort_order: SortOrder::NameNatural,
             theme: ThemeMode::default(),
             language: Language::default(),
             window_material: WindowMaterial::default(),
-            spread_mode: ViewMode::Spread,
             auto_left_second_page: true,
             ng_keywords: vec![
                 "DL版".to_string(),
@@ -705,7 +739,6 @@ mod tests {
         // 設定を変更
         manager.config_mut().theme = ThemeMode::Dark;
         manager.config_mut().auto_left_second_page = false;
-        manager.config_mut().sort_order = SortOrder::ModifiedDesc;
         manager.config_mut().last_opened_folder = Some(PathBuf::from("E:\\Manga"));
         manager.config_mut().window_state = Some(WindowState {
             x: 100,
@@ -717,6 +750,9 @@ mod tests {
         manager
             .config_mut()
             .set_folder_view_mode(PathBuf::from("E:\\Manga"), ViewMode::Single);
+        manager
+            .config_mut()
+            .set_folder_sort_order(PathBuf::from("E:\\Manga"), SortOrder::ModifiedDesc);
         manager.save().unwrap();
 
         // settings.toml が生成されていること
@@ -728,7 +764,6 @@ mod tests {
 
         assert_eq!(manager2.config().theme, ThemeMode::Dark);
         assert!(!manager2.config().auto_left_second_page);
-        assert_eq!(manager2.config().sort_order, SortOrder::ModifiedDesc);
         assert_eq!(
             manager2.config().last_opened_folder,
             Some(PathBuf::from("E:\\Manga"))
@@ -748,6 +783,18 @@ mod tests {
                 .config()
                 .find_folder_view_mode(Path::new("E:\\Manga")),
             Some(ViewMode::Single)
+        );
+        assert_eq!(
+            manager2
+                .config()
+                .find_folder_sort_order(Path::new("E:\\Manga")),
+            Some(SortOrder::ModifiedDesc)
+        );
+        assert_eq!(
+            manager2
+                .config()
+                .get_folder_sort_order(Path::new("E:\\Unknown")),
+            SortOrder::NameNatural
         );
     }
 
@@ -903,5 +950,125 @@ mod tests {
 
         fs::write(dir.path().join(StoragePaths::INSTALLED_MARKER_FILE), "").unwrap();
         assert!(!StoragePaths::should_use_portable_dir(dir.path()));
+    }
+
+    #[test]
+    fn test_folder_sort_order_legacy_toml_and_unlimited_history() {
+        // 旧設定TOML（廃止されたグローバル sort_order あり、recent_folders 側に sort_order なし）からの互換読込
+        let legacy_toml = r#"
+sort_order = "ModifiedDesc"
+
+[[recent_folders]]
+path = 'E:\LegacyManga'
+view_mode = "Single"
+"#;
+        let legacy_cfg: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(
+            legacy_cfg.find_folder_view_mode(Path::new(r"E:\LegacyManga")),
+            Some(ViewMode::Single)
+        );
+        assert_eq!(
+            legacy_cfg.find_folder_sort_order(Path::new(r"E:\LegacyManga")),
+            Some(SortOrder::NameNatural)
+        );
+        assert_eq!(
+            legacy_cfg.get_folder_sort_order(Path::new(r"e:/legacymanga/")),
+            SortOrder::NameNatural
+        );
+        assert_eq!(
+            legacy_cfg.get_folder_sort_order(Path::new(r"E:\Unregistered")),
+            SortOrder::NameNatural
+        );
+
+        // 10件を超えるフォルダを登録しても切り捨てられず、最古エントリの設定も保持される
+        let mut cfg = AppConfig::default();
+        for i in 0..15 {
+            let p = PathBuf::from(format!(r"E:\Shelf\{i}"));
+            let vm = if i % 2 == 0 {
+                ViewMode::Spread
+            } else {
+                ViewMode::Single
+            };
+            let sort = match i % 3 {
+                0 => SortOrder::NameNatural,
+                1 => SortOrder::ModifiedDesc,
+                _ => SortOrder::ModifiedAsc,
+            };
+            cfg.set_folder_view_mode(p.clone(), vm);
+            cfg.set_folder_sort_order(p, sort);
+        }
+        assert_eq!(cfg.recent_folders.len(), 15);
+        assert_eq!(
+            cfg.get_folder_view_mode(Path::new(r"E:\Shelf\0")),
+            ViewMode::Spread
+        );
+        assert_eq!(
+            cfg.get_folder_sort_order(Path::new(r"E:\Shelf\0")),
+            SortOrder::NameNatural
+        );
+        assert_eq!(
+            cfg.get_folder_view_mode(Path::new(r"E:\Shelf\1")),
+            ViewMode::Single
+        );
+        assert_eq!(
+            cfg.get_folder_sort_order(Path::new(r"E:\Shelf\1")),
+            SortOrder::ModifiedDesc
+        );
+
+        // touch_recent_folder / set_folder_view_mode / set_folder_sort_order を組み合わせても相互に設定が失われない
+        let target = PathBuf::from(r"E:\Shelf\2");
+        cfg.touch_recent_folder(PathBuf::from(r"e:/shelf/2/"));
+        assert_eq!(cfg.recent_folders.len(), 15);
+        assert_eq!(
+            cfg.get_folder_view_mode(&target),
+            ViewMode::Spread
+        );
+        assert_eq!(
+            cfg.get_folder_sort_order(&target),
+            SortOrder::ModifiedAsc
+        );
+        cfg.set_folder_view_mode(target.clone(), ViewMode::Single);
+        assert_eq!(
+            cfg.get_folder_sort_order(&target),
+            SortOrder::ModifiedAsc
+        );
+        cfg.set_folder_sort_order(target.clone(), SortOrder::ModifiedDesc);
+        assert_eq!(cfg.get_folder_view_mode(&target), ViewMode::Single);
+        assert_eq!(
+            cfg.get_folder_sort_order(&target),
+            SortOrder::ModifiedDesc
+        );
+    }
+
+    #[test]
+    fn test_global_spread_mode_removed_and_legacy_toml_fallback() {
+        // 旧設定TOML（廃止されたグローバル spread_mode あり、recent_folders 側に view_mode なし）からの互換読込
+        let legacy_toml = r#"
+spread_mode = "Single"
+
+[[recent_folders]]
+path = 'E:\LegacyViewMode'
+"#;
+        let mut legacy_cfg: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(
+            legacy_cfg.find_folder_view_mode(Path::new(r"E:\LegacyViewMode")),
+            Some(ViewMode::Spread)
+        );
+        assert_eq!(
+            legacy_cfg.get_folder_view_mode(Path::new(r"E:\Unregistered")),
+            ViewMode::Spread
+        );
+
+        // 未登録フォルダにソート順だけ設定した場合、初期 view_mode は既定の Spread になる
+        let new_folder = PathBuf::from(r"E:\NewSortOnly");
+        legacy_cfg.set_folder_sort_order(new_folder.clone(), SortOrder::ModifiedDesc);
+        assert_eq!(
+            legacy_cfg.find_folder_view_mode(&new_folder),
+            Some(ViewMode::Spread)
+        );
+        assert_eq!(
+            legacy_cfg.find_folder_sort_order(&new_folder),
+            Some(SortOrder::ModifiedDesc)
+        );
     }
 }

@@ -408,6 +408,14 @@ impl ShelfView {
     }
 
     #[doc(hidden)]
+    pub fn book_paths_in_order(&self) -> Vec<PathBuf> {
+        self.filtered_indices
+            .iter()
+            .filter_map(|&idx| self.all_books.get(idx).map(|b| b.path.clone()))
+            .collect()
+    }
+
+    #[doc(hidden)]
     pub fn current_folder(&self) -> Option<&PathBuf> {
         self.folder.as_ref()
     }
@@ -605,6 +613,13 @@ impl ShelfView {
 
     fn config_snapshot(&self) -> AppConfig {
         self.config_manager.lock().config().clone()
+    }
+
+    fn current_sort_order(&self) -> SortOrder {
+        let Some(folder) = self.folder.as_ref() else {
+            return SortOrder::default();
+        };
+        self.config_manager.lock().config().get_folder_sort_order(folder)
     }
 
     fn search_dropdown_items(&self, cfg: &AppConfig) -> Vec<SearchDropdownItem> {
@@ -904,7 +919,7 @@ impl ShelfView {
             mgr.config_mut().touch_recent_folder(folder.clone());
             (
                 mgr.effective_cache_dir(),
-                mgr.config().sort_order,
+                mgr.config().get_folder_sort_order(&folder),
                 mgr.config().ng_keywords.clone(),
             )
         };
@@ -1089,11 +1104,16 @@ impl ShelfView {
     }
 
     fn set_sort_order(&mut self, order: SortOrder, cx: &mut Context<Self>) {
+        let Some(folder) = self.folder.clone() else {
+            self.sort_dropdown_open = false;
+            cx.notify();
+            return;
+        };
         let cur_path = self.selected_book().map(|b| b.path.clone());
         self.sort_dropdown_open = false;
         {
             let mut mgr = self.config_manager.lock();
-            mgr.config_mut().sort_order = order;
+            mgr.config_mut().set_folder_sort_order(folder, order);
         }
         self.save_config_async(cx);
         LibraryManager::sort_books(&mut self.all_books, order);
@@ -1766,8 +1786,13 @@ impl Render for ShelfView {
                 el.child(self.render_search_dropdown(&cfg, theme, cx))
             })
             // ソート選択ドロップダウン
-            .when(self.sort_dropdown_open, |el| {
-                el.child(self.render_sort_dropdown(cfg.sort_order, theme, cx))
+            .when(self.sort_dropdown_open && self.folder.is_some(), |el| {
+                let current_sort = self
+                    .folder
+                    .as_ref()
+                    .map(|p| cfg.get_folder_sort_order(p))
+                    .unwrap_or_default();
+                el.child(self.render_sort_dropdown(current_sort, theme, cx))
             })
             // 書籍右クリックコンテキストメニュー
             .when_some(self.context_menu.clone(), |el, ctx_state| {

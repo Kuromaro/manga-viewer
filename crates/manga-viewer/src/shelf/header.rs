@@ -132,7 +132,7 @@ impl ShelfView {
             .folder
             .as_ref()
             .map(|p| cfg.get_folder_view_mode(p))
-            .unwrap_or(cfg.spread_mode);
+            .unwrap_or_default();
 
         let all_count = self.all_books.len();
         let filtered_count = self.filtered_indices.len();
@@ -155,7 +155,12 @@ impl ShelfView {
         };
 
         let s = i18n::t();
-        let sort_label = match cfg.sort_order {
+        let current_sort = self
+            .folder
+            .as_ref()
+            .map(|p| cfg.get_folder_sort_order(p))
+            .unwrap_or_default();
+        let sort_label = match current_sort {
             SortOrder::NameNatural => s.shelf_sort_name_short,
             SortOrder::ModifiedDesc => s.shelf_sort_mod_desc_short,
             SortOrder::ModifiedAsc => s.shelf_sort_mod_asc_short,
@@ -377,8 +382,8 @@ impl ShelfView {
                                 )
                             }),
                     )
-                    // 表示モード切替（見開き ↔ 単頁）
-                    .when(self.folder.is_some() && all_count > 0, |el| {
+                    // 表示モード切替（見開き ↔ 単頁・フォルダ選択時のみ表示）
+                    .when(self.folder.is_some(), |el| {
                         let (vm_icon, vm_tip) = match current_folder_mode {
                             ViewMode::Single => {
                                 (IconName::File, i18n::t().shelf_view_single_tooltip)
@@ -395,6 +400,31 @@ impl ShelfView {
                             theme,
                             cx.listener(|this, _, window, cx| {
                                 this.toggle_current_folder_view_mode(window, cx);
+                            }),
+                        ))
+                    })
+                    // ソート選択（アイコンのみ・フォルダ選択時のみ表示）
+                    .when(self.folder.is_some(), |el| {
+                        el.child(header_icon_button(
+                            "btn-sort-dropdown",
+                            icon(
+                                IconName::ArrowUpDown,
+                                px(15.),
+                                if self.sort_dropdown_open {
+                                    theme.accent
+                                } else {
+                                    theme.text_secondary
+                                },
+                            )
+                            .into_any_element(),
+                            i18n::fmt_sort_label(sort_label),
+                            self.sort_dropdown_open,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.sort_dropdown_open = !this.sort_dropdown_open;
+                                this.recent_dropdown_open = false;
+                                this.search_dropdown_open = false;
+                                cx.notify();
                             }),
                         ))
                     })
@@ -433,29 +463,6 @@ impl ShelfView {
                             }),
                         ))
                     })
-                    // ソート選択（アイコンのみ）
-                    .child(header_icon_button(
-                        "btn-sort-dropdown",
-                        icon(
-                            IconName::ArrowUpDown,
-                            px(15.),
-                            if self.sort_dropdown_open {
-                                theme.accent
-                            } else {
-                                theme.text_secondary
-                            },
-                        )
-                        .into_any_element(),
-                        i18n::fmt_sort_label(sort_label),
-                        self.sort_dropdown_open,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.sort_dropdown_open = !this.sort_dropdown_open;
-                            this.recent_dropdown_open = false;
-                            this.search_dropdown_open = false;
-                            cx.notify();
-                        }),
-                    ))
                     .child(header_separator(theme))
                     // 設定ボタン
                     .child(header_icon_button(
@@ -720,10 +727,14 @@ impl ShelfView {
 
         let mut flat_idx = 0usize;
         let has_books = !self.all_books.is_empty();
-        let has_view_toggle = self.folder.is_some() && has_books;
+        let has_sort_btn = self.folder.is_some();
+        let has_view_toggle = self.folder.is_some();
         let search_right_px = SORT_DROPDOWN_RIGHT_PX
-            + ICON_BTN_SIZE_PX
-            + HEADER_GAP_PX
+            + if has_sort_btn {
+                ICON_BTN_SIZE_PX + HEADER_GAP_PX
+            } else {
+                0.0
+            }
             + if has_books {
                 ICON_BTN_SIZE_PX + HEADER_GAP_PX
             } else {
@@ -1013,6 +1024,12 @@ impl ShelfView {
             (SortOrder::ModifiedAsc, i18n::t().shelf_sort_mod_asc_full),
         ];
 
+        let sort_right_px = SORT_DROPDOWN_RIGHT_PX
+            + if !self.all_books.is_empty() {
+                ICON_BTN_SIZE_PX + HEADER_GAP_PX
+            } else {
+                0.0
+            };
         div()
             .id("sort-backdrop")
             .absolute()
@@ -1032,7 +1049,7 @@ impl ShelfView {
             .child(
                 div()
                     .absolute()
-                    .right(px(SORT_DROPDOWN_RIGHT_PX))
+                    .right(px(sort_right_px))
                     .top(px(DROPDOWN_TOP_PX))
                     .w(px(195.))
                     .p(px(5.))

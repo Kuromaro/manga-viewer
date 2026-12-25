@@ -58,8 +58,6 @@ pub const STRINGS: Strings = Strings {
     appearance_material_solid_desc: "従来の不透明背景",
     appearance_reading_title: "ビューアー表示",
     appearance_reading_desc: "漫画表示時のレイアウト動作を設定します",
-    appearance_spread_mode_title: "見開き表示で開く",
-    appearance_spread_mode_desc: "書籍を開いた際の基本レイアウトを2ページ見開きにします（1ページ目は表紙単独、横長画像は常に全幅表示）。本ごと・フォルダごとの個別設定がある場合はそちらが優先されます。",
     appearance_auto_left_title: "見開きの開始位置を自動調整",
     appearance_auto_left_desc: "表紙の次のページを自動判別し、本文なら左側単独（右側白紙）から開始して見開きズレを防ぎます。",
 

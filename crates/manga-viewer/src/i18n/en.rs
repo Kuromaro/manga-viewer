@@ -58,8 +58,6 @@ pub const STRINGS: Strings = Strings {
     appearance_material_solid_desc: "Classic opaque background",
     appearance_reading_title: "Reader Display",
     appearance_reading_desc: "Configure the default page layout behavior",
-    appearance_spread_mode_title: "Open in spread view",
-    appearance_spread_mode_desc: "Uses a two-page spread layout by default (page 1 as solo cover, wide images always full-width). Per-book and per-folder settings take precedence.",
     appearance_auto_left_title: "Auto-adjust spread start position",
     appearance_auto_left_desc: "Detects whether page 2 starts main content and shows it alone on the left to prevent spread misalignment.",
 

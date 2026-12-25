@@ -4,7 +4,7 @@ use std::sync::Arc;
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use gpui::{img, px, AnyElement, IntoElement, ObjectFit, RenderImage, Styled, StyledImage};
-use image::{DynamicImage, Frame, ImageBuffer, ImageReader, Limits, Rgba};
+use image::{DynamicImage, Frame, ImageBuffer, ImageDecoder, ImageReader, Limits, Rgba};
 use manga_core::{MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS};
 use smallvec::SmallVec;
 
@@ -246,9 +246,10 @@ pub fn dynamic_image_to_render_image_fitted(
             let (src_w, src_h) = gray.dimensions();
             let (w, h, raw) =
                 fit_raw_mitchell(gray.into_raw(), src_w, src_h, target_box, PixelType::U8, 1);
-            let mut out = Vec::with_capacity(raw.len().saturating_mul(4));
-            for g in raw {
-                out.extend_from_slice(&[g, g, g, 255]);
+            let mut out = vec![0u8; raw.len().saturating_mul(4)];
+            let (dst_pixels, _) = out.as_chunks_mut::<4>();
+            for (dst, g) in dst_pixels.iter_mut().zip(raw) {
+                *dst = [g, g, g, 255];
             }
             ImageBuffer::from_raw(w, h, out).expect("luma8->bgra buffer length mismatch")
         }
@@ -256,10 +257,11 @@ pub fn dynamic_image_to_render_image_fitted(
             let (src_w, src_h) = rgb.dimensions();
             let (w, h, raw) =
                 fit_raw_mitchell(rgb.into_raw(), src_w, src_h, target_box, PixelType::U8x3, 3);
-            let (pixels, _) = raw.as_chunks::<3>();
-            let mut out = Vec::with_capacity(pixels.len().saturating_mul(4));
-            for &[r, g, b] in pixels {
-                out.extend_from_slice(&[b, g, r, 255]);
+            let (src_pixels, _) = raw.as_chunks::<3>();
+            let mut out = vec![0u8; src_pixels.len().saturating_mul(4)];
+            let (dst_pixels, _) = out.as_chunks_mut::<4>();
+            for (dst, &[r, g, b]) in dst_pixels.iter_mut().zip(src_pixels) {
+                *dst = [b, g, r, 255];
             }
             ImageBuffer::from_raw(w, h, out).expect("rgb8->bgra buffer length mismatch")
         }
@@ -351,6 +353,50 @@ pub fn probe_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
+/// `DynamicImage` を必要に応じて元チャンネル数のまま Mitchell 縮小し、RGBA8 バッファへ変換する（GPU アップロード用）。
+#[cfg(windows)]
+fn dynamic_image_to_rgba8_fitted(
+    img: DynamicImage,
+    target_box: Option<(u32, u32)>,
+) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
+    match img {
+        DynamicImage::ImageLuma8(gray) => {
+            let (src_w, src_h) = gray.dimensions();
+            let (w, h, raw) =
+                fit_raw_mitchell(gray.into_raw(), src_w, src_h, target_box, PixelType::U8, 1);
+            let mut out = vec![0u8; raw.len().saturating_mul(4)];
+            let (dst_pixels, _) = out.as_chunks_mut::<4>();
+            for (dst, g) in dst_pixels.iter_mut().zip(raw) {
+                *dst = [g, g, g, 255];
+            }
+            ImageBuffer::from_raw(w, h, out).expect("luma8->rgba buffer length mismatch")
+        }
+        DynamicImage::ImageRgb8(rgb) => {
+            let (src_w, src_h) = rgb.dimensions();
+            let (w, h, raw) =
+                fit_raw_mitchell(rgb.into_raw(), src_w, src_h, target_box, PixelType::U8x3, 3);
+            let (src_pixels, _) = raw.as_chunks::<3>();
+            let mut out = vec![0u8; src_pixels.len().saturating_mul(4)];
+            let (dst_pixels, _) = out.as_chunks_mut::<4>();
+            for (dst, &[r, g, b]) in dst_pixels.iter_mut().zip(src_pixels) {
+                *dst = [r, g, b, 255];
+            }
+            ImageBuffer::from_raw(w, h, out).expect("rgb8->rgba buffer length mismatch")
+        }
+        other => {
+            let mut rgba = other.into_rgba8();
+            if let Some((max_w, max_h)) = target_box {
+                if let Some((dst_w, dst_h)) =
+                    compute_downscale_target(rgba.width(), rgba.height(), max_w, max_h)
+                {
+                    rgba = resize_rgba_mitchell(rgba, dst_w, dst_h);
+                }
+            }
+            rgba
+        }
+    }
+}
+
 /// エンコード済み画像バイト列を `VisualFrame` へデコードする（GPU 優先・CPU フォールバック）。
 /// `gpu_cap_box` はうごイラ等の VRAM 予算上限時のみ指定し、通常静止画では `None`（元解像度アップロード）。
 pub fn decode_bytes_to_visual_frame(
@@ -358,9 +404,6 @@ pub fn decode_bytes_to_visual_frame(
     cpu_target_box: Option<(u32, u32)>,
     gpu_cap_box: Option<(u32, u32)>,
 ) -> Result<VisualFrame, String> {
-    // デコード前にヘッダから寸法・総画素数上限を確認し、巨大画像の無駄な展開を防ぐ
-    let _ = probe_image_dimensions(bytes)?;
-
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
@@ -370,18 +413,24 @@ pub fn decode_bytes_to_visual_frame(
     limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
     reader.limits(limits);
 
-    let img = reader.decode().map_err(|e| e.to_string())?;
+    let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 {
+        return Err("画像寸法が 0 です".to_string());
+    }
+    if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
+        return Err(format!("画像寸法が上限を超えています: {}x{}", w, h));
+    }
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(format!("画像画素数が上限を超えています: {}x{}", w, h));
+    }
+
+    let img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
         if let Some(gpu) = crate::media::gpu_context::GpuMediaContext::get_or_init() {
-            let mut rgba = img.into_rgba8();
-            if let Some((max_w, max_h)) = gpu_cap_box {
-                if let Some((dst_w, dst_h)) =
-                    compute_downscale_target(rgba.width(), rgba.height(), max_w, max_h)
-                {
-                    rgba = resize_rgba_mitchell(rgba, dst_w, dst_h);
-                }
-            }
+            let rgba = dynamic_image_to_rgba8_fitted(img, gpu_cap_box);
             let (w, h) = rgba.dimensions();
             if let Ok(handle) = gpu.upload_rgba8_shared(w, h, rgba.as_raw()) {
                 return Ok(VisualFrame::GpuSurface {
@@ -519,5 +568,47 @@ mod tests {
             .0
             .iter()
             .all(|px| *px == [77, 77, 77, 255]));
+    }
+
+    #[test]
+    fn decode_bytes_to_visual_frame_single_pass_handles_png_jpeg_and_luma() {
+        let mut png_bytes = Vec::new();
+        ImageBuffer::from_pixel(40, 20, Rgba([10u8, 20, 30, 255]))
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let f_png = decode_bytes_to_visual_frame(&png_bytes, Some((20, 20)), Some((20, 20))).unwrap();
+        assert_eq!(f_png.dimensions(), Some((20, 10)));
+
+        let mut jpg_bytes = Vec::new();
+        ImageBuffer::from_pixel(40, 20, image::Rgb([15u8, 25, 35]))
+            .write_to(&mut Cursor::new(&mut jpg_bytes), image::ImageFormat::Jpeg)
+            .unwrap();
+        let f_jpg = decode_bytes_to_visual_frame(&jpg_bytes, Some((20, 20)), Some((20, 20))).unwrap();
+        assert_eq!(f_jpg.dimensions(), Some((20, 10)));
+
+        let mut luma_bytes = Vec::new();
+        ImageBuffer::from_pixel(40, 20, image::Luma([88u8]))
+            .write_to(&mut Cursor::new(&mut luma_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let f_luma =
+            decode_bytes_to_visual_frame(&luma_bytes, Some((20, 20)), Some((20, 20))).unwrap();
+        assert_eq!(f_luma.dimensions(), Some((20, 10)));
+
+        #[cfg(windows)]
+        {
+            let rgba = dynamic_image_to_rgba8_fitted(
+                DynamicImage::ImageRgb8(ImageBuffer::from_pixel(40, 20, image::Rgb([12, 34, 56]))),
+                Some((20, 20)),
+            );
+            assert_eq!(rgba.dimensions(), (20, 10));
+            assert_eq!(rgba.get_pixel(0, 0).0, [12, 34, 56, 255]);
+
+            let rgba_g = dynamic_image_to_rgba8_fitted(
+                DynamicImage::ImageLuma8(ImageBuffer::from_pixel(40, 20, image::Luma([77]))),
+                Some((20, 20)),
+            );
+            assert_eq!(rgba_g.dimensions(), (20, 10));
+            assert_eq!(rgba_g.get_pixel(0, 0).0, [77, 77, 77, 255]);
+        }
     }
 }

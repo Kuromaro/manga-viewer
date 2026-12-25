@@ -1216,3 +1216,257 @@ fn test_crc32_matches_reference_and_standard_vector() {
         assert!(zip::verify_crc32(&sample, expected), "len={len}");
     }
 }
+
+#[test]
+fn test_deflated_zip_cached_span_lock_free_and_crc_validation() {
+    use image::{ImageBuffer, ImageFormat, Luma, Rgb};
+    use std::io::Cursor;
+
+    let mut rgb_png = Vec::new();
+    let img_rgb = ImageBuffer::from_pixel(12, 16, Rgb([10u8, 20, 30]));
+    img_rgb
+        .write_to(&mut Cursor::new(&mut rgb_png), ImageFormat::Png)
+        .unwrap();
+
+    let mut gray_jpg = Vec::new();
+    let img_gray = ImageBuffer::from_pixel(16, 10, Luma([120u8]));
+    img_gray
+        .write_to(&mut Cursor::new(&mut gray_jpg), ImageFormat::Jpeg)
+        .unwrap();
+
+    let mut rgb_jpg = Vec::new();
+    let img_rjpg = ImageBuffer::from_pixel(14, 18, Rgb([200u8, 50, 80]));
+    img_rjpg
+        .write_to(&mut Cursor::new(&mut rgb_jpg), ImageFormat::Jpeg)
+        .unwrap();
+
+    let mut temp_file = tempfile::Builder::new().suffix(".zip").tempfile().unwrap();
+    {
+        let mut zw = ::zip::ZipWriter::new(temp_file.as_file_mut());
+        let opts = ::zip::write::SimpleFileOptions::default()
+            .compression_method(::zip::CompressionMethod::Deflated);
+        zw.start_file("001.png", opts).unwrap();
+        zw.write_all(&rgb_png).unwrap();
+        zw.start_file("002.jpg", opts).unwrap();
+        zw.write_all(&gray_jpg).unwrap();
+        zw.start_file("003.jpg", opts).unwrap();
+        zw.write_all(&rgb_jpg).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let temp_path = temp_file.into_temp_path();
+    let archive = MangaArchive::open(&temp_path).unwrap();
+    // 1 回目（キャッシュ構築）と 2 回目（ロックフリー Deflated スパン参照）の両方で一致すること
+    for _ in 0..2 {
+        let dims = archive.get_dimensions_batch(&[0, 1, 2]).unwrap();
+        assert_eq!(dims.len(), 3);
+        assert_eq!(dims[0], (0, ImageDimension::new(12, 16)));
+        assert_eq!(dims[1], (1, ImageDimension::new(16, 10)));
+        assert_eq!(dims[2], (2, ImageDimension::new(14, 18)));
+
+        let p0 = archive.decode_page(0).unwrap();
+        assert_eq!(p0.dimensions(), (12, 16));
+        let p1 = archive.decode_page(1).unwrap();
+        assert_eq!(p1.dimensions(), (16, 10));
+        let p2 = archive.decode_page(2).unwrap();
+        assert_eq!(p2.dimensions(), (14, 18));
+
+        let range = archive
+            .extract_page_range(0, Some(ByteRangeSpec::FromTo { start: 0, end: Some(7) }))
+            .unwrap();
+        assert_eq!(range.data, &rgb_png[..8]);
+        assert_eq!(range.total_len, rgb_png.len() as u64);
+    }
+
+    // 7z 相当の 1 パス decode_image_bytes_checked 検証（JPEG RGB / JPEG Luma / PNG）
+    assert_eq!(
+        MangaArchive::decode_image_bytes_checked(&rgb_png)
+            .unwrap()
+            .dimensions(),
+        (12, 16)
+    );
+    assert_eq!(
+        MangaArchive::decode_image_bytes_checked(&gray_jpg)
+            .unwrap()
+            .dimensions(),
+        (16, 10)
+    );
+    assert_eq!(
+        MangaArchive::decode_image_bytes_checked(&rgb_jpg)
+            .unwrap()
+            .dimensions(),
+        (14, 18)
+    );
+
+    // Deflated CRC32 不一致時の異常系エラー検証
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&rgb_png).unwrap();
+    let deflated = enc.finish().unwrap();
+    let good_crc = zip::compute_crc32(&rgb_png);
+    let ok = decompress_deflated_checked(&deflated, "001.png", rgb_png.len() as u64, good_crc)
+        .unwrap();
+    assert_eq!(ok, rgb_png);
+    let err = decompress_deflated_checked(
+        &deflated,
+        "001.png",
+        rgb_png.len() as u64,
+        good_crc ^ 0x0000_0001,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("CRC32 mismatch"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn test_pdf_decode_page_direct_matches_expected_dimensions_and_alpha() {
+    use flate2::{write::ZlibEncoder, Compression};
+    use image::{ImageBuffer, ImageFormat, Rgb};
+    use lopdf::{dictionary, Document, Object, Stream};
+    use std::io::Cursor;
+
+    let mut jpeg_bytes = Vec::new();
+    ImageBuffer::from_pixel(10, 14, Rgb([20u8, 40, 60]))
+        .write_to(&mut Cursor::new(&mut jpeg_bytes), ImageFormat::Jpeg)
+        .unwrap();
+
+    // 1) 直接 JPEG ページ（回転なし・SMask なし）
+    // 2) FlateDecode 生ピクセルページ（SMask あり）
+    // 3) 90度回転 JPEG ページ
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+
+    let jpg_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 10,
+            "Height" => 14,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        },
+        jpeg_bytes.clone(),
+    ));
+    let page1_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 10.into(), 14.into()],
+        "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => jpg_id } },
+    });
+
+    let mut enc_rgb = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc_rgb.write_all(&[255u8, 0, 0].repeat(4 * 6)).unwrap();
+    let raw_rgb_z = enc_rgb.finish().unwrap();
+
+    let mut enc_mask = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc_mask.write_all(&[128u8; 4 * 6]).unwrap();
+    let mask_z = enc_mask.finish().unwrap();
+    let smask_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 4,
+            "Height" => 6,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8,
+            "Filter" => "FlateDecode",
+        },
+        mask_z,
+    ));
+    let raw_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 4,
+            "Height" => 6,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "FlateDecode",
+            "SMask" => smask_id,
+        },
+        raw_rgb_z,
+    ));
+    let page2_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 4.into(), 6.into()],
+        "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => raw_id } },
+    });
+
+    let rot_jpg_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 10,
+            "Height" => 14,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        },
+        jpeg_bytes,
+    ));
+    let page3_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Rotate" => 90,
+        "MediaBox" => vec![0.into(), 0.into(), 14.into(), 10.into()],
+        "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => rot_jpg_id } },
+    });
+
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page1_id.into(), page2_id.into(), page3_id.into()],
+            "Count" => 3,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let temp_pdf = tempfile::Builder::new().suffix(".pdf").tempfile().unwrap();
+    let temp_pdf_path = temp_pdf.into_temp_path();
+    doc.save(&temp_pdf_path).unwrap();
+
+    let archive = MangaArchive::open(&temp_pdf_path).unwrap();
+    assert_eq!(archive.page_count(), 3);
+
+    let img0 = archive.decode_page(0).unwrap();
+    assert_eq!(img0.dimensions(), (10, 14));
+
+    let img1 = archive.decode_page(1).unwrap();
+    assert_eq!(img1.dimensions(), (4, 6));
+    assert_eq!(img1.to_rgba8().get_pixel(0, 0).0, [255, 0, 0, 128]);
+
+    let img2 = archive.decode_page(2).unwrap();
+    assert_eq!(img2.dimensions(), (14, 10));
+}
+
+#[test]
+fn test_decode_page_sevenz_zero_copy_matches_dimensions() {
+    use image::{ImageBuffer, ImageFormat, Rgb};
+    use std::io::Cursor;
+
+    let mut png_bytes = Vec::new();
+    ImageBuffer::from_pixel(8, 12, Rgb([50u8, 100, 150]))
+        .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .unwrap();
+
+    let archive_path = tempfile::Builder::new().suffix(".7z").tempfile().unwrap();
+    let archive_temp_path = archive_path.into_temp_path();
+    let mut writer = sevenz_rust2::ArchiveWriter::create(&archive_temp_path).unwrap();
+    let entry = sevenz_rust2::ArchiveEntry::new_file("001.png");
+    writer
+        .push_archive_entry(entry, Some(Cursor::new(png_bytes.as_slice())))
+        .unwrap();
+    writer.finish().unwrap();
+
+    let archive = MangaArchive::open(&archive_temp_path).unwrap();
+    let img = archive.decode_page(0).unwrap();
+    assert_eq!(img.dimensions(), (8, 12));
+}

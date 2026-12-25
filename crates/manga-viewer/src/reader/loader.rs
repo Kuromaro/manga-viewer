@@ -25,31 +25,88 @@ impl ReaderView {
         let cancel = Arc::new(AtomicBool::new(false));
         self.dimension_scan_cancel = Some(Arc::clone(&cancel));
         let gen_ref = Arc::clone(&self.generation);
+        let start_idx = if self.dimensions.first().copied().flatten().is_some() {
+            1
+        } else {
+            0
+        };
         let total = self.total_pages;
+        if start_idx >= total {
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            let dims = cx
-                .background_executor()
-                .spawn(async move {
-                    let indices: Vec<usize> = (0..total).collect();
-                    archive.get_dimensions_batch_with_cancel(&indices, Some(&cancel))
-                })
-                .await;
+            let mut cursor = start_idx;
+            let mut is_first_chunk = true;
+            while cursor < total {
+                if cancel.load(Ordering::Relaxed) || gen_ref.load(Ordering::SeqCst) != gen_id {
+                    break;
+                }
+                let chunk_len = if is_first_chunk { 16 } else { 48 };
+                is_first_chunk = false;
+                let end = (cursor + chunk_len).min(total);
+                let indices: Vec<usize> = (cursor..end).collect();
+                cursor = end;
 
-            if let Ok(dims) = dims {
-                let _ = this.update(cx, |view, cx| {
-                    if gen_ref.load(Ordering::SeqCst) != gen_id {
-                        return;
+                let archive_chunk = Arc::clone(&archive);
+                let cancel_chunk = Arc::clone(&cancel);
+                let dims = cx
+                    .background_executor()
+                    .spawn(async move {
+                        archive_chunk.get_dimensions_batch_with_cancel(&indices, Some(&cancel_chunk))
+                    })
+                    .await;
+
+                if let Ok(dims) = dims {
+                    if dims.is_empty() {
+                        continue;
                     }
-                    for (idx, dim) in dims {
-                        view.record_fallback_dimension(dim);
-                        if let Some(slot) = view.dimensions.get_mut(idx) {
-                            *slot = Some(dim);
-                        }
+                    let alive = this
+                        .update(cx, |view, cx| {
+                            if gen_ref.load(Ordering::SeqCst) != gen_id {
+                                return;
+                            }
+                            let prev_spreads = view.spreads.clone();
+                            let prev_idx = view.current_spread_idx;
+                            let prev_cur_dims: Vec<Option<manga_core::ImageDimension>> = prev_spreads
+                                .get(prev_idx)
+                                .map(|s| {
+                                    s.page_indices()
+                                        .into_iter()
+                                        .map(|p| view.dimensions.get(p).copied().flatten())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+
+                            for (idx, dim) in dims {
+                                view.record_fallback_dimension(dim);
+                                if let Some(slot) = view.dimensions.get_mut(idx) {
+                                    *slot = Some(dim);
+                                }
+                            }
+                            view.recompute_spreads();
+                            let new_cur_dims: Vec<Option<manga_core::ImageDimension>> = view
+                                .spreads
+                                .get(view.current_spread_idx)
+                                .map(|s| {
+                                    s.page_indices()
+                                        .into_iter()
+                                        .map(|p| view.dimensions.get(p).copied().flatten())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if view.spreads != prev_spreads
+                                || view.current_spread_idx != prev_idx
+                                || new_cur_dims != prev_cur_dims
+                            {
+                                view.sync_media_or_prefetch();
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
                     }
-                    view.recompute_spreads();
-                    view.sync_media_or_prefetch();
-                    cx.notify();
-                });
+                }
             }
         })
         .detach();
@@ -179,50 +236,51 @@ impl ReaderView {
         let max_p = current_pages.iter().copied().max().unwrap_or(0);
 
         let mut planned_bytes: u64 = 0;
-        let estimate_page_bytes = |page_idx: usize| -> u64 {
+        let estimate_page_bytes = |page_idx: usize, desired_box: Option<(u32, u32)>| -> u64 {
             if let Some(frame) = self.page_cache.get(&page_idx) {
                 return frame.estimated_bytes();
             }
             if let Some(Some(dim)) = self.dimensions.get(page_idx) {
-                let desired_box = self.target_box_for_page(page_idx);
                 let (w, h) = super::expected_fitted_dimensions(*dim, desired_box);
                 return (w as u64).saturating_mul(h as u64).saturating_mul(4);
             }
             0
         };
 
-        let mut targets = Vec::new();
+        let mut targets: Vec<(usize, Option<(u32, u32)>)> = Vec::new();
         for p in current_pages {
-            planned_bytes = planned_bytes.saturating_add(estimate_page_bytes(p));
-            targets.push(p);
+            let desired_box = self.target_box_for_page(p);
+            planned_bytes = planned_bytes.saturating_add(estimate_page_bytes(p, desired_box));
+            targets.push((p, desired_box));
         }
         for offset in 1..=PREFETCH_AHEAD {
             let p = max_p + offset;
             if p < self.total_pages {
-                let est = estimate_page_bytes(p);
+                let desired_box = self.target_box_for_page(p);
+                let est = estimate_page_bytes(p, desired_box);
                 if planned_bytes.saturating_add(est) > super::PAGE_CACHE_MAX_BYTES {
                     break;
                 }
                 planned_bytes = planned_bytes.saturating_add(est);
-                targets.push(p);
+                targets.push((p, desired_box));
             }
         }
         for offset in 1..=PREFETCH_BEHIND {
             if let Some(p) = min_p.checked_sub(offset) {
-                let est = estimate_page_bytes(p);
+                let desired_box = self.target_box_for_page(p);
+                let est = estimate_page_bytes(p, desired_box);
                 if planned_bytes.saturating_add(est) > super::PAGE_CACHE_MAX_BYTES {
                     break;
                 }
                 planned_bytes = planned_bytes.saturating_add(est);
-                targets.push(p);
+                targets.push((p, desired_box));
             }
         }
 
-        let active_targets: HashSet<usize> = targets.iter().copied().collect();
+        let active_targets: HashSet<usize> = targets.iter().map(|&(p, _)| p).collect();
         let gen_id = self.generation.load(Ordering::SeqCst);
         let mut jobs = Vec::new();
-        for page_idx in targets {
-            let desired_box = self.target_box_for_page(page_idx);
+        for (page_idx, desired_box) in targets {
             let is_cached_fresh = if let Some(cached) = self.page_cache.get(&page_idx) {
                 super::is_cached_frame_fresh_for_box(
                     cached,

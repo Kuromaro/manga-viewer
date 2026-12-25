@@ -1,8 +1,8 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use manga_core::{Language, ThemeMode, ViewMode, WindowMaterial};
+use manga_core::{Language, ThemeMode, WindowMaterial};
 
-use super::super::ui_helpers::{group_divider, section_header, settings_group_card};
+use super::super::ui_helpers::{section_header, settings_group_card};
 use super::super::SettingsModal;
 use crate::i18n;
 use crate::platform::windows::is_mica_supported;
@@ -13,7 +13,6 @@ use crate::ui::theme::ThemeTokens;
 impl SettingsModal {
     pub(in crate::settings) fn render_appearance(&self, theme: ThemeTokens, cx: &Context<Self>) -> AnyElement {
         let ent = cx.entity().clone();
-        let ent_spread = ent.clone();
         let ent_auto = ent.clone();
 
         let s = i18n::t();
@@ -384,56 +383,6 @@ impl SettingsModal {
                     ))
                     .child(
                         settings_group_card(theme)
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(16.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(3.))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.text)
-                                                    .child(s.appearance_spread_mode_title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .text_color(theme.text_secondary)
-                                                    .child(s.appearance_spread_mode_desc),
-                                            ),
-                                    )
-                                    .child(toggle_switch(
-                                        "toggle-spread-mode",
-                                        self.draft.spread_mode == ViewMode::Spread,
-                                        theme,
-                                        move |_, cx| {
-                                            ent_spread.update(cx, |this, cx| {
-                                                this.draft.spread_mode =
-                                                    if this.draft.spread_mode == ViewMode::Spread {
-                                                        ViewMode::Single
-                                                    } else {
-                                                        ViewMode::Spread
-                                                    };
-                                                this.commit_draft(cx);
-                                                cx.notify();
-                                            });
-                                        },
-                                    )),
-                            )
-                            .child(group_divider(theme))
                             .child(
                                 div()
                                     .w_full()
