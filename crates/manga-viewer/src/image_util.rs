@@ -257,37 +257,12 @@ pub fn decode_bytes_to_render_image_fitted(
     Ok(dynamic_image_to_render_image_fitted(img, target_box))
 }
 
-/// `DynamicImage` を可能な限り GPU 共有テクスチャ（元解像度・CPU スワップ/縮小なし）へ変換し、
-/// 未初期化環境（ヘッドレス E2E 等）では `target_box` 縮小付き CPU `RenderImage` へフォールバックする。
+/// `DynamicImage` をターゲット物理ボックスへ Mitchell 縮小した `VisualFrame::CpuImage` へ変換する。
+/// （静止画ページキャッシュを原稿解像度に依存しない O(1) メモリに保ち、高解像度原稿での VRAM 枯渇と黒瞬断を防ぐ）
 pub fn dynamic_image_to_visual_frame(
     img: DynamicImage,
     target_box: Option<(u32, u32)>,
 ) -> VisualFrame {
-    #[cfg(windows)]
-    {
-        if let Some(gpu) = crate::media::gpu_context::GpuMediaContext::get_or_init() {
-            // `into_rgba8()` で既に RGBA8 の場合の一時複製を避ける
-            let rgba = img.into_rgba8();
-            let (w, h) = rgba.dimensions();
-            if let Ok(handle) = gpu.upload_rgba8_shared(w, h, rgba.as_raw()) {
-                return VisualFrame::GpuSurface {
-                    handle,
-                    params: gpui::WindowsSurfaceParams {
-                        format: gpui::WindowsSurfaceFormat::Rgba8Unorm,
-                        color_space: gpui::WindowsSurfaceColorSpace::Srgb,
-                        filter: gpui::WindowsSurfaceFilter::Mitchell,
-                        ..Default::default()
-                    },
-                    width: w,
-                    height: h,
-                };
-            }
-            return VisualFrame::CpuImage(dynamic_image_to_render_image_fitted(
-                DynamicImage::ImageRgba8(rgba),
-                target_box,
-            ));
-        }
-    }
     VisualFrame::CpuImage(dynamic_image_to_render_image_fitted(img, target_box))
 }
 

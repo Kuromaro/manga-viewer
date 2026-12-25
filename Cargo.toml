@@ -14,16 +14,16 @@ opt-level = 2
 debug = false
 
 [patch.crates-io]
-gpui = { git = "https://github.com/Kuromaro/gpui.git", rev = "9daf730b0e6a38dba5702f5ffae62aaece5f4359" }
-gpui-macros = { git = "https://github.com/Kuromaro/gpui.git", rev = "9daf730b0e6a38dba5702f5ffae62aaece5f4359" }
-gpui_bench_metrics = { git = "https://github.com/Kuromaro/gpui.git", rev = "9daf730b0e6a38dba5702f5ffae62aaece5f4359" }
-gpui_derive_refineable = { git = "https://github.com/Kuromaro/gpui.git", rev = "9daf730b0e6a38dba5702f5ffae62aaece5f4359" }
-gpui_http_client = { git = "https://github.com/Kuromaro/gpui.git", rev = "9daf730b0e6a38dba5702f5ffae62aaece5f4359" }
-gpui_platform = { git = "https://github.com/Kuromaro/gpui.git", rev = "9daf730b0e6a38dba5702f5ffae62aaece5f4359" }
-gpui_platform_windows = { git = "https://github.com/Kuromaro/gpui.git", rev = "9daf730b0e6a38dba5702f5ffae62aaece5f4359" }
-gpui_refineable = { git = "https://github.com/Kuromaro/gpui.git", rev = "9daf730b0e6a38dba5702f5ffae62aaece5f4359" }
-gpui_renderer_d3d11 = { git = "https://github.com/Kuromaro/gpui.git", rev = "9daf730b0e6a38dba5702f5ffae62aaece5f4359" }
-gpui_scheduler = { git = "https://github.com/Kuromaro/gpui.git", rev = "9daf730b0e6a38dba5702f5ffae62aaece5f4359" }
-gpui_shared_string = { git = "https://github.com/Kuromaro/gpui.git", rev = "9daf730b0e6a38dba5702f5ffae62aaece5f4359" }
-gpui_sum_tree = { git = "https://github.com/Kuromaro/gpui.git", rev = "9daf730b0e6a38dba5702f5ffae62aaece5f4359" }
-gpui_util = { git = "https://github.com/Kuromaro/gpui.git", rev = "9daf730b0e6a38dba5702f5ffae62aaece5f4359" }
+gpui = { git = "https://github.com/Kuromaro/gpui.git", rev = "46ee1ede6ee09ca380d0707304a2bca841348339" }
+gpui-macros = { git = "https://github.com/Kuromaro/gpui.git", rev = "46ee1ede6ee09ca380d0707304a2bca841348339" }
+gpui_bench_metrics = { git = "https://github.com/Kuromaro/gpui.git", rev = "46ee1ede6ee09ca380d0707304a2bca841348339" }
+gpui_derive_refineable = { git = "https://github.com/Kuromaro/gpui.git", rev = "46ee1ede6ee09ca380d0707304a2bca841348339" }
+gpui_http_client = { git = "https://github.com/Kuromaro/gpui.git", rev = "46ee1ede6ee09ca380d0707304a2bca841348339" }
+gpui_platform = { git = "https://github.com/Kuromaro/gpui.git", rev = "46ee1ede6ee09ca380d0707304a2bca841348339" }
+gpui_platform_windows = { git = "https://github.com/Kuromaro/gpui.git", rev = "46ee1ede6ee09ca380d0707304a2bca841348339" }
+gpui_refineable = { git = "https://github.com/Kuromaro/gpui.git", rev = "46ee1ede6ee09ca380d0707304a2bca841348339" }
+gpui_renderer_d3d11 = { git = "https://github.com/Kuromaro/gpui.git", rev = "46ee1ede6ee09ca380d0707304a2bca841348339" }
+gpui_scheduler = { git = "https://github.com/Kuromaro/gpui.git", rev = "46ee1ede6ee09ca380d0707304a2bca841348339" }
+gpui_shared_string = { git = "https://github.com/Kuromaro/gpui.git", rev = "46ee1ede6ee09ca380d0707304a2bca841348339" }
+gpui_sum_tree = { git = "https://github.com/Kuromaro/gpui.git", rev = "46ee1ede6ee09ca380d0707304a2bca841348339" }
+gpui_util = { git = "https://github.com/Kuromaro/gpui.git", rev = "46ee1ede6ee09ca380d0707304a2bca841348339" }

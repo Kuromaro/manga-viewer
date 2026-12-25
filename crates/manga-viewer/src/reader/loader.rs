@@ -184,9 +184,9 @@ impl ReaderView {
                 return frame.estimated_bytes();
             }
             if let Some(Some(dim)) = self.dimensions.get(page_idx) {
-                return (dim.width as u64)
-                    .saturating_mul(dim.height as u64)
-                    .saturating_mul(4);
+                let desired_box = self.target_box_for_page(page_idx);
+                let (w, h) = super::expected_fitted_dimensions(*dim, desired_box);
+                return (w as u64).saturating_mul(h as u64).saturating_mul(4);
             }
             0
         };
@@ -218,19 +218,22 @@ impl ReaderView {
             }
         }
 
+        let active_targets: HashSet<usize> = targets.iter().copied().collect();
         let gen_id = self.generation.load(Ordering::SeqCst);
-        let prefetch_gen = self.prefetch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut jobs = Vec::new();
         for page_idx in targets {
             let desired_box = self.target_box_for_page(page_idx);
             let is_cached_fresh = if let Some(cached) = self.page_cache.get(&page_idx) {
-                // デバイスロスト復旧後の古い世代サーフェスは再デコードし、有効な GPU サーフェスはリサイズ時も再利用
-                cached.is_valid_for_current_device()
-                    && (cached.is_gpu()
-                        || self.page_cache_phys_size.get(&page_idx).copied() == Some(desired_box))
+                super::is_cached_frame_fresh_for_box(
+                    cached,
+                    self.page_cache_phys_size.get(&page_idx).copied().flatten(),
+                    self.dimensions.get(page_idx).copied().flatten(),
+                    desired_box,
+                )
             } else {
                 false
             };
-            if is_cached_fresh || self.loading_pages.contains(&page_idx) {
+            if is_cached_fresh || self.prefetch_queue.is_in_flight(gen_id, page_idx) {
                 continue;
             }
             if archive
@@ -241,14 +244,23 @@ impl ReaderView {
                 continue;
             }
             self.loading_pages.insert(page_idx);
-            let _ = self.prefetch_tx.send(PrefetchJob {
+            jobs.push(PrefetchJob {
                 gen_id,
-                prefetch_gen,
                 archive: Arc::clone(&archive),
                 page_idx,
                 is_current: current_set.contains(&page_idx),
                 target_box: desired_box,
             });
+        }
+        let queued_pages: HashSet<usize> = jobs.iter().map(|j| j.page_idx).collect();
+        for dropped in self
+            .prefetch_queue
+            .replace_jobs(gen_id, active_targets, jobs)
+        {
+            if !queued_pages.contains(&dropped) && !self.prefetch_queue.is_in_flight(gen_id, dropped)
+            {
+                self.loading_pages.remove(&dropped);
+            }
         }
     }
 

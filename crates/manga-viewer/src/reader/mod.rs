@@ -2,7 +2,7 @@ pub mod hud;
 mod loader;
 mod stage;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -39,8 +39,8 @@ const PREFETCH_AHEAD: usize = 4;
 const PREFETCH_BEHIND: usize = 2;
 const PREFETCH_WORKER_COUNT: usize = 3;
 const PAGE_CACHE_LIMIT: usize = 24;
-/// リーダーのページキャッシュ推定バイト予算上限（高解像度漫画でのメモリ膨張防止: 256 MiB）
-const PAGE_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// リーダーのページキャッシュ推定バイト予算上限（512 MiB: 物理縮小後サイズで WQHD/4K 見開き 24 枚を安全保持）
+const PAGE_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const HUD_EDGE_ZONE_PX: f32 = 76.0;
 const KEY_REPEAT_THROTTLE_MS: u64 = 85;
 const WHEEL_COOLDOWN_MS: u64 = 75;
@@ -48,13 +48,187 @@ const SCRUB_PREFETCH_THROTTLE_MS: u64 = 85;
 const CURSOR_HIDE_DELAY_MS: u64 = 2000;
 const RESIZE_REDECODE_DEBOUNCE_MS: u64 = 180;
 
+/// 元の画像寸法とターゲット物理ボックスから、期待されるキャッシュ済み描画寸法を返す。
+pub(super) fn expected_fitted_dimensions(
+    orig: ImageDimension,
+    target_box: Option<(u32, u32)>,
+) -> (u32, u32) {
+    if let Some((max_w, max_h)) = target_box {
+        if let Some((dst_w, dst_h)) =
+            crate::image_util::compute_downscale_target(orig.width, orig.height, max_w, max_h)
+        {
+            return (dst_w, dst_h);
+        }
+    }
+    (orig.width, orig.height)
+}
+
+/// キャッシュ済みフレームが現在の `desired_box` に対して再デコード不要か判定する。
+pub(super) fn is_cached_frame_fresh_for_box(
+    cached: &VisualFrame,
+    cached_box: Option<(u32, u32)>,
+    orig_dim: Option<ImageDimension>,
+    desired_box: Option<(u32, u32)>,
+) -> bool {
+    if !cached.is_valid_for_current_device() {
+        return false;
+    }
+    if cached.is_gpu() || cached_box == desired_box {
+        return true;
+    }
+    if let (Some(orig), Some(actual)) = (orig_dim, cached.dimensions()) {
+        if orig.width > 0 && orig.height > 0 {
+            return actual == expected_fitted_dimensions(orig, desired_box);
+        }
+    }
+    false
+}
+
 struct PrefetchJob {
     gen_id: u64,
-    prefetch_gen: u64,
     archive: Arc<MangaArchive>,
     page_idx: usize,
     is_current: bool,
     target_box: Option<(u32, u32)>,
+}
+
+struct PrefetchQueueState {
+    gen_id: u64,
+    closed: bool,
+    active_targets: HashSet<usize>,
+    in_flight: HashSet<(u64, usize)>,
+    current: VecDeque<PrefetchJob>,
+    prefetch: VecDeque<PrefetchJob>,
+}
+
+/// 現在ページ最優先・待機ジョブ昇格・キャンセル時即パージ・終了通知付きの共有先読みキュー。
+/// `prefetch_gen` 更新による `loading_pages` 残留ブロックや旧本 `Arc<MangaArchive>` の滞留を防ぐ。
+#[derive(Clone)]
+struct PrefetchQueue {
+    state: Arc<(std::sync::Mutex<PrefetchQueueState>, std::sync::Condvar)>,
+}
+
+impl PrefetchQueue {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((
+                std::sync::Mutex::new(PrefetchQueueState {
+                    gen_id: 0,
+                    closed: false,
+                    active_targets: HashSet::new(),
+                    in_flight: HashSet::new(),
+                    current: VecDeque::new(),
+                    prefetch: VecDeque::new(),
+                }),
+                std::sync::Condvar::new(),
+            )),
+        }
+    }
+
+    /// 待機中の旧ジョブを破棄し、新しいターゲット集合・優先度付きジョブ群で置き換える。
+    /// 同一 `gen_id` で破棄された待機ジョブのページ番号一覧を返す。
+    fn replace_jobs(
+        &self,
+        gen_id: u64,
+        active_targets: HashSet<usize>,
+        jobs: Vec<PrefetchJob>,
+    ) -> Vec<usize> {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *guard;
+        if state.closed {
+            return Vec::new();
+        }
+        let mut dropped = Vec::new();
+        for job in state.current.drain(..).chain(state.prefetch.drain(..)) {
+            if job.gen_id == gen_id {
+                dropped.push(job.page_idx);
+            }
+        }
+        state.gen_id = gen_id;
+        state.active_targets = active_targets;
+        for job in jobs {
+            if state.in_flight.contains(&(job.gen_id, job.page_idx)) {
+                continue;
+            }
+            if job.is_current {
+                state.current.push_back(job);
+            } else {
+                state.prefetch.push_back(job);
+            }
+        }
+        self.state.1.notify_all();
+        dropped
+    }
+
+    /// 世代更新時に待機中の全ジョブ（旧本 `Arc<MangaArchive>` 参照）を即解放する。
+    fn clear_for_generation(&self, new_gen_id: u64) {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *guard;
+        state.gen_id = new_gen_id;
+        state.active_targets.clear();
+        state.current.clear();
+        state.prefetch.clear();
+        self.state.1.notify_all();
+    }
+
+    /// 新しい本を開き始める間、旧本の待機中先読みジョブだけを破棄して帯域・メモリ競合を抑える。
+    fn clear_pending_only(&self) -> Vec<usize> {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *guard;
+        let dropped: Vec<usize> = state
+            .current
+            .drain(..)
+            .chain(state.prefetch.drain(..))
+            .map(|j| j.page_idx)
+            .collect();
+        state.active_targets.clear();
+        dropped
+    }
+
+    /// キューを閉じて待機中の全ワーカースレッドを終了させ、待機ジョブ参照を即解放する。
+    fn close(&self) {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *guard;
+        state.closed = true;
+        state.active_targets.clear();
+        state.current.clear();
+        state.prefetch.clear();
+        self.state.1.notify_all();
+    }
+
+    fn pop(&self) -> Option<PrefetchJob> {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if guard.closed {
+                return None;
+            }
+            if let Some(job) = guard.current.pop_front().or_else(|| guard.prefetch.pop_front()) {
+                guard.in_flight.insert((job.gen_id, job.page_idx));
+                return Some(job);
+            }
+            guard = self.state.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn finish_job(&self, gen_id: u64, page_idx: usize) {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.in_flight.remove(&(gen_id, page_idx));
+    }
+
+    fn is_in_flight(&self, gen_id: u64, page_idx: usize) -> bool {
+        let guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.in_flight.contains(&(gen_id, page_idx))
+    }
+
+    fn is_gen_current(&self, gen_id: u64) -> bool {
+        let guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.gen_id == gen_id
+    }
+
+    fn is_job_relevant(&self, gen_id: u64, page_idx: usize) -> bool {
+        let guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.gen_id == gen_id && guard.active_targets.contains(&page_idx)
+    }
 }
 
 enum PageLoadOutcome {
@@ -145,10 +319,9 @@ pub struct ReaderView {
     generation: Arc<AtomicU64>,
     open_req_gen: Arc<AtomicU64>,
     is_opening_book: bool,
-    prefetch_gen: Arc<AtomicU64>,
+    prefetch_queue: PrefetchQueue,
     front_matter_cancel: Option<Arc<AtomicBool>>,
     dimension_scan_cancel: Option<Arc<AtomicBool>>,
-    prefetch_tx: flume::Sender<PrefetchJob>,
 
     // うごイラ再生状態
     ugoira_state: Option<UgoiraPlayerState>,
@@ -207,56 +380,74 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> Self {
         let (page_tx, page_rx) = flume::unbounded::<PageLoadResult>();
-        let (prefetch_tx, prefetch_rx) = flume::unbounded::<PrefetchJob>();
+        let prefetch_queue = PrefetchQueue::new();
         let (ugoira_tx, ugoira_rx) = flume::unbounded::<UgoiraEvent>();
         let (video_tx, video_rx) = flume::bounded::<VideoFrameEvent>(2);
         let generation = Arc::new(AtomicU64::new(0));
         let open_req_gen = Arc::new(AtomicU64::new(0));
-        let prefetch_gen = Arc::new(AtomicU64::new(0));
         let ugoira_anim_gen = Arc::new(AtomicU64::new(0));
         let cursor_hide_gen = Arc::new(AtomicU64::new(0));
         let resize_debounce_gen = Arc::new(AtomicU64::new(0));
         let video_target_box = Arc::new(AtomicU64::new(0));
 
-        // ページ先読みデコード用 有界ワーカースレッドプール（最大 2 回自動リトライ付き）
+        // ページ先読みデコード用 有界ワーカースレッドプール（現在ページ優先・待機昇格・最大 2 回自動リトライ）
         for _ in 0..PREFETCH_WORKER_COUNT {
-            let rx = prefetch_rx.clone();
+            let queue = prefetch_queue.clone();
             let gen_ref = Arc::clone(&generation);
-            let pgen_ref = Arc::clone(&prefetch_gen);
             let tx = page_tx.clone();
             std::thread::spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    if gen_ref.load(Ordering::SeqCst) != job.gen_id {
-                        let _ = tx.send((job.gen_id, job.page_idx, PageLoadOutcome::Skipped));
-                        continue;
-                    }
-                    if !job.is_current && pgen_ref.load(Ordering::SeqCst) != job.prefetch_gen {
-                        let _ = tx.send((job.gen_id, job.page_idx, PageLoadOutcome::Skipped));
-                        continue;
-                    }
-                    let mut res = job.archive.decode_page(job.page_idx).map(|dyn_img| {
-                        let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
-                        let render_img = dynamic_image_to_visual_frame(dyn_img, job.target_box);
-                        (render_img, Some(dim), job.target_box)
-                    });
-                    if res.is_err() && gen_ref.load(Ordering::SeqCst) == job.gen_id {
-                        std::thread::sleep(Duration::from_millis(40));
+                while let Some(job) = queue.pop() {
+                    if gen_ref.load(Ordering::SeqCst) != job.gen_id
+                        || !queue.is_job_relevant(job.gen_id, job.page_idx)
+                    {
+                        queue.finish_job(job.gen_id, job.page_idx);
                         if gen_ref.load(Ordering::SeqCst) == job.gen_id {
-                            res = job.archive.decode_page(job.page_idx).map(|dyn_img| {
-                                let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
-                                let render_img =
-                                    dynamic_image_to_visual_frame(dyn_img, job.target_box);
-                                (render_img, Some(dim), job.target_box)
-                            });
+                            let _ = tx.send((job.gen_id, job.page_idx, PageLoadOutcome::Skipped));
+                        }
+                        continue;
+                    }
+                    let mut decoded = job.archive.decode_page(job.page_idx);
+                    if decoded.is_err()
+                        && gen_ref.load(Ordering::SeqCst) == job.gen_id
+                        && queue.is_job_relevant(job.gen_id, job.page_idx)
+                    {
+                        std::thread::sleep(Duration::from_millis(40));
+                        if gen_ref.load(Ordering::SeqCst) == job.gen_id
+                            && queue.is_job_relevant(job.gen_id, job.page_idx)
+                        {
+                            decoded = job.archive.decode_page(job.page_idx);
                         }
                     }
-                    let outcome = match res {
-                        Ok((img, dim, target_box)) => {
-                            PageLoadOutcome::Loaded(img, dim, target_box)
+                    // デコード完了後・縮小処理前に世代・アクティブターゲットを再確認する
+                    if gen_ref.load(Ordering::SeqCst) != job.gen_id
+                        || !queue.is_job_relevant(job.gen_id, job.page_idx)
+                    {
+                        drop(decoded);
+                        queue.finish_job(job.gen_id, job.page_idx);
+                        if gen_ref.load(Ordering::SeqCst) == job.gen_id {
+                            let _ = tx.send((job.gen_id, job.page_idx, PageLoadOutcome::Skipped));
+                        }
+                        continue;
+                    }
+                    let outcome = match decoded {
+                        Ok(dyn_img) => {
+                            let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
+                            let render_img = dynamic_image_to_visual_frame(dyn_img, job.target_box);
+                            if gen_ref.load(Ordering::SeqCst) != job.gen_id
+                                || !queue.is_gen_current(job.gen_id)
+                            {
+                                drop(render_img);
+                                queue.finish_job(job.gen_id, job.page_idx);
+                                continue;
+                            }
+                            PageLoadOutcome::Loaded(render_img, Some(dim), job.target_box)
                         }
                         Err(e) => PageLoadOutcome::Failed(e.to_string()),
                     };
-                    let _ = tx.send((job.gen_id, job.page_idx, outcome));
+                    queue.finish_job(job.gen_id, job.page_idx);
+                    if gen_ref.load(Ordering::SeqCst) == job.gen_id {
+                        let _ = tx.send((job.gen_id, job.page_idx, outcome));
+                    }
                 }
             });
         }
@@ -276,7 +467,15 @@ impl ReaderView {
                         match res {
                             PageLoadOutcome::Loaded(img, dim_opt, target_box) => {
                                 view.page_errors.remove(&page_idx);
-                                let is_gpu = img.is_gpu();
+                                let orig_dim = dim_opt.or_else(|| {
+                                    view.dimensions.get(page_idx).copied().flatten()
+                                });
+                                let target_box_matches = is_cached_frame_fresh_for_box(
+                                    &img,
+                                    target_box,
+                                    orig_dim,
+                                    view.target_box_for_page(page_idx),
+                                );
                                 if let Some(prev) = view.page_cache.insert(page_idx, img) {
                                     prev.retire(&view.gc);
                                 }
@@ -306,7 +505,9 @@ impl ReaderView {
                                 );
                                 view.page_cache_phys_size
                                     .retain(|&p, _| view.page_cache.contains_key(&p));
-                                if !is_gpu && target_box != view.target_box_for_page(page_idx) {
+                                if !target_box_matches
+                                    && view.prefetch_queue.is_job_relevant(gen_id, page_idx)
+                                {
                                     view.sync_media_or_prefetch();
                                 }
                             }
@@ -516,10 +717,9 @@ impl ReaderView {
             generation,
             open_req_gen,
             is_opening_book: false,
-            prefetch_gen,
+            prefetch_queue,
             front_matter_cancel: None,
             dimension_scan_cancel: None,
-            prefetch_tx,
             ugoira_state: None,
             ugoira_tx,
             ugoira_anim_gen,
@@ -621,6 +821,11 @@ impl ReaderView {
             self.release_active_resources(false);
             self.book_path = Some(path.clone());
             self.status_message = Some(i18n::t().reader_opening_book.to_string());
+        } else {
+            // 新本オープン中は旧本の待機中先読みジョブを即解放し、帯域・メモリ競合を抑える
+            for dropped in self.prefetch_queue.clear_pending_only() {
+                self.loading_pages.remove(&dropped);
+            }
         }
         self.show_top_hud = false;
         self.show_bottom_hud = false;
@@ -642,6 +847,7 @@ impl ReaderView {
         };
 
         let open_req_ref = Arc::clone(&self.open_req_gen);
+        let open_req_bg = Arc::clone(&self.open_req_gen);
         let open_target_box = self.current_stage_target_box();
         let path_bg = path.clone();
         cx.spawn(async move |this, cx| {
@@ -649,6 +855,9 @@ impl ReaderView {
                 .background_executor()
                 .spawn(async move {
                     let archive = Arc::new(MangaArchive::open(&path_bg)?);
+                    if open_req_bg.load(Ordering::SeqCst) != req_id {
+                        return Ok::<_, manga_core::CoreError>((archive, None, None));
+                    }
                     let saved_settings = load_book_settings_from_store(&cache_dir, &path_bg);
                     let first_page_opt = if archive.ugoira_metadata().is_none()
                         && archive.page_count() > 0
@@ -657,13 +866,16 @@ impl ReaderView {
                             .first()
                             .is_some_and(|e| is_video_entry(&e.name))
                     {
-                        archive.decode_page(0).ok().map(|dyn_img| {
+                        archive.decode_page(0).ok().and_then(|dyn_img| {
+                            if open_req_bg.load(Ordering::SeqCst) != req_id {
+                                return None;
+                            }
                             let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
-                            (
+                            Some((
                                 dynamic_image_to_visual_frame(dyn_img, open_target_box),
                                 dim,
                                 open_target_box,
-                            )
+                            ))
                         })
                     } else {
                         None
@@ -835,7 +1047,8 @@ impl ReaderView {
     }
 
     fn release_active_resources(&mut self, wait_archive: bool) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        let new_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.prefetch_queue.clear_for_generation(new_gen);
         if let Some(tok) = self.front_matter_cancel.take() {
             tok.store(true, Ordering::Relaxed);
         }
@@ -1321,7 +1534,7 @@ impl ReaderView {
         let Some(spread) = self.spreads.get(self.current_spread_idx) else {
             return true;
         };
-        spread.page_indices().into_iter().any(|p| {
+        spread.page_indices().into_iter().all(|p| {
             self.page_cache.contains_key(&p) || self.page_errors.contains_key(&p)
         })
     }
@@ -1857,6 +2070,12 @@ impl Render for ReaderView {
     }
 }
 
+impl Drop for ReaderView {
+    fn drop(&mut self) {
+        self.prefetch_queue.close();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1898,5 +2117,119 @@ mod tests {
         assert!(cache2.contains_key(&3));
         assert!(!cache2.contains_key(&4));
         assert_eq!(gc2.pending_len(), 1);
+    }
+
+    #[test]
+    fn prefetch_queue_prioritizes_current_promotes_waiting_and_purges_stale_jobs() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        let queue = super::PrefetchQueue::new();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let zip_path = tmp_dir.path().join("book.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            zw.start_file("001.png", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zw, b"dummy").unwrap();
+            zw.finish().unwrap();
+        }
+        let archive = Arc::new(manga_core::MangaArchive::open(&zip_path).unwrap());
+
+        let make_job = |gen_id, page_idx, is_current| super::PrefetchJob {
+            gen_id,
+            archive: Arc::clone(&archive),
+            page_idx,
+            is_current,
+            target_box: None,
+        };
+
+        // 待機中の先読み (page 2, 3) のうち page 2 に到達して is_current=true へ昇格
+        let initial_targets: HashSet<usize> = [1, 2, 3].into_iter().collect();
+        let dropped = queue.replace_jobs(
+            1,
+            initial_targets,
+            vec![
+                make_job(1, 3, false),
+                make_job(1, 1, false),
+                make_job(1, 2, false),
+            ],
+        );
+        assert!(dropped.is_empty());
+
+        let promoted_targets: HashSet<usize> = [2, 3, 4].into_iter().collect();
+        let dropped2 = queue.replace_jobs(
+            1,
+            promoted_targets.clone(),
+            vec![
+                make_job(1, 3, false),
+                make_job(1, 4, false),
+                make_job(1, 2, true),
+            ],
+        );
+        assert!(dropped2.contains(&1));
+
+        // 昇格された現在ページ (page 2) が先読みより先に pop されること
+        let first = queue.pop().expect("promoted job should be popped");
+        assert_eq!(first.page_idx, 2);
+        assert!(queue.is_in_flight(1, 2));
+
+        // in_flight の page 2 が新 active_targets に含まれていれば Skipped にならないこと
+        let next_targets: HashSet<usize> = [2, 3].into_iter().collect();
+        let _ = queue.replace_jobs(1, next_targets, vec![make_job(1, 3, false)]);
+        assert!(queue.is_job_relevant(1, 2));
+
+        queue.finish_job(1, 2);
+        drop(first);
+
+        // 世代更新時に待機中の古いジョブが即クリアされ、archive 参照が 0 になること
+        let weak = Arc::downgrade(&archive);
+        drop(archive);
+        assert_eq!(weak.strong_count(), 1); // 待機中の page 3 のみ
+        queue.clear_for_generation(2);
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn prefetch_queue_close_unblocks_waiting_worker_and_stops_accepting_jobs() {
+        let queue = super::PrefetchQueue::new();
+        let worker_queue = queue.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            worker_queue.pop().is_none()
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        queue.close();
+        assert!(handle.join().unwrap());
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn expected_fitted_dimensions_and_freshness_use_downscaled_target() {
+        let orig = manga_core::ImageDimension::new(4000, 6000);
+        // WQHD 見開き半面 (1280, 1440) -> (960, 1440) ≒ 5.27 MiB（元解像度 91.55 MiB より大幅に小さい）
+        let (w, h) = super::expected_fitted_dimensions(orig, Some((1280, 1440)));
+        assert_eq!((w, h), (960, 1440));
+        let est_bytes = (w as u64) * (h as u64) * 4;
+        assert!(est_bytes < 6 * 1024 * 1024);
+
+        // 縦長ページは (2560, 1440) でも (1280, 1440) でも同じ (960, 1440) に収まるため再デコード不要
+        let fitted = dummy_visual(960, 1440);
+        assert!(super::is_cached_frame_fresh_for_box(
+            &fitted,
+            Some((2560, 1440)),
+            Some(orig),
+            Some((1280, 1440)),
+        ));
+        // ウィンドウ拡大で期待寸法が大きくなったら再デコード対象になること
+        assert!(!super::is_cached_frame_fresh_for_box(
+            &fitted,
+            Some((1280, 1440)),
+            Some(orig),
+            Some((1920, 2160)),
+        ));
     }
 }

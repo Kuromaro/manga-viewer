@@ -4,6 +4,25 @@
 
 ## [Unreleased]
 
+## [v2.12.2] - 2026-12-25
+
+### 🐛 バグ修正・パフォーマンス改善 (`manga-core` `v5.5.2` 据え置き)
+- **静止画パイプラインを物理表示サイズ縮小（`CpuImage`）へ復帰**:
+  - 元解像度 GPU 共有テクスチャ常時保持で発生していた高解像度漫画でのメモリスパイク・ストール・黒瞬断（`LOADING`）を解消するため、静止画は `fast_image_resize` 6.2 SIMD Mitchell で物理表示サイズへ縮小する O(1) 方式へ戻しました。
+  - D3D11VA 動画再生（NV12 / P010 共有リング）およびうごイラ再生の `WindowsSurfaceHandle` 共有テクスチャ経路は引き続き維持し、うごイラには `target_box` 上限縮小（`gpu_cap_box`）を適用して小ウィンドウ表示時のモアレ再発を防ぎました。
+  - リーダーのページキャッシュバイト予算上限を推定 **512 MiB**（枚数上限 24 枚）に調整し、未キャッシュページの容量見積り（`estimate_page_bytes`）を縮小後サイズ基準へ修正しました。
+- **先読みキューの優先度制御・昇格ブロック解消**:
+  - `flume::unbounded` + `prefetch_gen` キャンセル方式を優先度付き `PrefetchQueue`（`Mutex` + `Condvar`）へ置き換え、現在表示中ページの優先実行・待機中ジョブの昇格／パージ・旧書籍ジョブの即時破棄・デコード後の関連性再チェックを実装しました。
+  - 長押しめくり時の `is_current_spread_ready()` 判定を `.any()` から `.all()` へ変更し、見開き片側のみロード済みの状態で次見開きへ進む挙動を改善しました。
+  - `expected_fitted_dimensions` / `is_cached_frame_fresh_for_box` により、縮小後寸法が変わらない場合の不要な再デコードを回避しました。
+
+### 🔧 依存関係・ライセンス同期
+- `manga-viewer/Cargo.toml` の `[patch.crates-io]`（`gpui` フォーク 13 クレート）を `https://github.com/Kuromaro/gpui.git` のコミット `46ee1ede`（`SampleGrad` 非一様制御フロー修正・`MipLevels` SRV 対応済み）へピン留めし、`Cargo.lock` および `settings/licenses.rs` のハッシュ表記を同期しました。
+- ※ `v2.12.1` タグは GitHub Immutable Releases 制約により再利用不可のため、本リリースを `v2.12.2` としています。
+
+### 🧪 テスト
+- `prefetch_queue_prioritizes_current_promotes_waiting_and_purges_stale_jobs` および `expected_fitted_dimensions_and_freshness_use_downscaled_target` を追加しました。
+
 ## [v2.12.0] - 2026-12-25
 
 ### ✨ 新機能・パフォーマンス改善 (`manga-core` `v5.5.2` 据え置き)

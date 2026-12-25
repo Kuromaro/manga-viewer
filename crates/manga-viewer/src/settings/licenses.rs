@@ -3,7 +3,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CORE_VERSION: &str = manga_core::CORE_VERSION;
 pub const LICENSE_SUMMARY: &str = "MIT OR Apache-2.0";
 pub const COPYRIGHT: &str = "Copyright (c) 2026 Kuromaro";
-pub const TECH_STACK: &str = "Rust / GPUI 0.3.0 (fork: 9daf730b, DirectX 11) / manga-core";
+pub const TECH_STACK: &str = "Rust / GPUI 0.3.0 (fork: 46ee1ede, DirectX 11) / manga-core";
 
 pub const LICENSE_MIT_TEXT: &str = include_str!("../../../../LICENSE-MIT");
 pub const LICENSE_APACHE_TEXT: &str = include_str!("../../../../LICENSE-APACHE");
@@ -18,19 +18,19 @@ pub struct RustCrateLicense {
 pub const RUST_THIRD_PARTY_LICENSES: &[RustCrateLicense] = &[
     RustCrateLicense {
         name: "gpui",
-        version: "0.3.0 (fork: 9daf730b)",
+        version: "0.3.0 (fork: 46ee1ede)",
         license: "Apache-2.0",
         description: "GPU アクセラレーテッド Rust UI フレームワーク (Windows D3D11 共有テクスチャ拡張版)",
     },
     RustCrateLicense {
         name: "gpui_renderer_d3d11",
-        version: "0.3.0 (fork: 9daf730b)",
+        version: "0.3.0 (fork: 46ee1ede)",
         license: "Apache-2.0",
         description: "GPUI Direct3D 11 レンダラー (PaintSurface 共有テクスチャ・HDR トーンマッピング拡張版)",
     },
     RustCrateLicense {
         name: "gpui_platform",
-        version: "0.3.0 (fork: 9daf730b)",
+        version: "0.3.0 (fork: 46ee1ede)",
         license: "Apache-2.0",
         description: "GPUI Windows プラットフォームバックエンド",
     },

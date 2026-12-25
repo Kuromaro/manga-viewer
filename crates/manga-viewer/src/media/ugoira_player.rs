@@ -126,7 +126,7 @@ impl UgoiraLoader {
                 .saturating_mul(first_h)
                 .saturating_mul(4)
                 .saturating_mul(unique_pages.max(1));
-            let (effective_box, gpu_cap_box) = if est_bytes > MAX_UGOIRA_TOTAL_BYTES {
+            let effective_box = if est_bytes > MAX_UGOIRA_TOTAL_BYTES {
                 let scale = (MAX_UGOIRA_TOTAL_BYTES as f64 / est_bytes as f64).sqrt();
                 let budget_w = ((first_w as f64) * scale)
                     .floor()
@@ -136,14 +136,14 @@ impl UgoiraLoader {
                     .floor()
                     .max(1.0)
                     .min(UGOIRA_DOWNSCALE_SIDE as f64) as u32;
-                let cpu_box = Some(match target_box {
+                Some(match target_box {
                     Some((tw, th)) => (tw.min(budget_w), th.min(budget_h)),
                     None => (budget_w, budget_h),
-                });
-                (cpu_box, Some((budget_w, budget_h)))
+                })
             } else {
-                (target_box, None)
+                target_box
             };
+            let gpu_cap_box = effective_box;
             let first_image =
                 match decode_bytes_to_visual_frame(&first_bytes, effective_box, gpu_cap_box) {
                     Ok(img) => img,
