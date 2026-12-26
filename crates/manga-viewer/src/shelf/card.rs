@@ -21,6 +21,7 @@ pub(super) struct BookCardProps<'a> {
     pub(super) thumb: Option<Arc<RenderImage>>,
     pub(super) is_thumb_failed: bool,
     pub(super) is_selected: bool,
+    pub(super) is_multi_selected: bool,
     pub(super) dup_badge: Option<&'a DuplicateBadgeInfo>,
     pub(super) card_width: f32,
     pub(super) card_height: f32,
@@ -38,6 +39,7 @@ pub(super) fn render_book_card(
         thumb,
         is_thumb_failed,
         is_selected,
+        is_multi_selected,
         dup_badge,
         card_width,
         card_height,
@@ -80,8 +82,9 @@ pub(super) fn render_book_card(
     };
 
     let dup_overlay = dup_badge.map(|db| render_duplicate_badges(db, theme));
+    let is_highlighted = is_selected || is_multi_selected;
     // GPUI の overflow_hidden() は角丸でクリップしないため、ボーダー幅を引いた内側半径を子要素にも適用する
-    let thumb_radius = px(if is_selected { 8. } else { 9. });
+    let thumb_radius = px(if is_highlighted { 8. } else { 9. });
 
     let hover_contact_shadow = BoxShadow {
         color: hsla(0., 0., 0., if theme.is_dark { 0.35 } else { 0.14 }),
@@ -109,12 +112,12 @@ pub(super) fn render_book_card(
         .h(px(card_height))
         .rounded(px(10.))
         .overflow_hidden()
-        .bg(if is_selected {
+        .bg(if is_highlighted {
             theme.selected_bg
         } else {
             theme.card_bg
         })
-        .when(is_selected, |el| {
+        .when(is_highlighted, |el| {
             let hover_shadow = vec![
                 BoxShadow {
                     color: theme.accent_subtle,
@@ -142,7 +145,7 @@ pub(super) fn render_book_card(
                         .shadow(hover_shadow)
                 })
         })
-        .when(!is_selected, |el| {
+        .when(!is_highlighted, |el| {
             // レイアウトシフト 0 でフォーカス青枠（2px）と同じ太さに見せるため外側 1px リングを重ねる
             let hover_shadow = vec![
                 BoxShadow {
@@ -171,11 +174,22 @@ pub(super) fn render_book_card(
                 this.recent_dropdown_open = false;
                 this.sort_dropdown_open = false;
                 this.search_dropdown_open = false;
-                this.selected_index = Some(pos);
-                this.focus(window, cx);
-                if event.click_count() >= 2 {
-                    let p = book_path_open.clone();
-                    this.emit_event(ShelfEvent::OpenBook(p), window, cx);
+                let mods = event.modifiers();
+                let ctrl = mods.control || mods.platform;
+                let shift = mods.shift;
+                if ctrl {
+                    this.toggle_select_book_at(pos, cx);
+                    this.focus(window, cx);
+                } else if shift {
+                    this.select_range_to(pos, cx);
+                    this.focus(window, cx);
+                } else {
+                    this.select_single_book_at(pos);
+                    this.focus(window, cx);
+                    if event.click_count() >= 2 {
+                        let p = book_path_open.clone();
+                        this.emit_event(ShelfEvent::OpenBook(p), window, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -186,15 +200,29 @@ pub(super) fn render_book_card(
                 this.recent_dropdown_open = false;
                 this.sort_dropdown_open = false;
                 this.search_dropdown_open = false;
-                this.selected_index = Some(pos);
+                let in_multi = this.selected_paths.len() >= 2
+                    && this.selected_paths.contains(&book_for_rclick.path);
+                if !in_multi {
+                    this.select_single_book_at(pos);
+                }
                 this.focus(window, cx);
+                let multi_count = if in_multi {
+                    this.selected_paths.len()
+                } else {
+                    0
+                };
                 let ng = this.config_snapshot().ng_keywords;
-                let keywords = extract_categorized_keywords(&book_for_rclick.file_name, &ng);
+                let keywords = if in_multi {
+                    Vec::new()
+                } else {
+                    extract_categorized_keywords(&book_for_rclick.file_name, &ng)
+                };
                 this.context_menu = Some(BookContextMenuState {
                     book: book_for_rclick.clone(),
                     position: event.position,
                     keywords,
                     submenu_open: false,
+                    multi_selected_count: multi_count,
                 });
                 cx.notify();
             });
@@ -261,6 +289,25 @@ pub(super) fn render_book_card(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xf4f4f7))
                             .child(badge_content),
+                    )
+                })
+                .when(is_multi_selected, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .right(px(6.))
+                            .top(px(6.))
+                            .w(px(22.))
+                            .h(px(22.))
+                            .rounded_full()
+                            .bg(theme.accent)
+                            .border_1()
+                            .border_color(rgb(0xffffff))
+                            .shadow_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(IconName::Check, px(13.), rgb(0xffffff))),
                     )
                 })
                 .when_some(dup_overlay, |el, dup_el| el.child(dup_el)),

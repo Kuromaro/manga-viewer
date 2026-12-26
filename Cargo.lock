@@ -3370,7 +3370,7 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "manga-core"
-version = "6.0.0"
+version = "6.1.0"
 dependencies = [
  "crc32fast",
  "directories",
@@ -3400,7 +3400,7 @@ dependencies = [
 
 [[package]]
 name = "manga-viewer"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "embed-resource",
  "fast_image_resize",

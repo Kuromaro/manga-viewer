@@ -462,9 +462,15 @@ impl MangaApp {
                     app.show_toast(message.clone(), *is_error, cx);
                 }
                 SettingsModalEvent::AppearanceChanged => {
-                    let (mode, material) = {
+                    let (mode, material, reader_bg_rgb) = {
                         let mgr = app.config_manager.lock();
-                        (mgr.config().theme, mgr.config().window_material)
+                        let cfg = mgr.config();
+                        (
+                            cfg.theme,
+                            cfg.window_material,
+                            cfg.reader_background
+                                .resolve_rgb(&cfg.reader_background_custom),
+                        )
                     };
                     app.window_material = material;
                     let next_theme = ThemeTokens::resolve_with_material_support(
@@ -474,7 +480,10 @@ impl MangaApp {
                     );
                     app.theme = next_theme;
                     app.shelf.update(cx, |s, cx| s.set_theme(next_theme, cx));
-                    app.reader.update(cx, |r, cx| r.set_theme(next_theme, cx));
+                    app.reader.update(cx, |r, cx| {
+                        r.set_theme(next_theme, cx);
+                        r.set_reader_background(reader_bg_rgb, cx);
+                    });
                     app.apply_window_appearance(window);
                     cx.notify();
                 }

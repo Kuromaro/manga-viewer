@@ -157,6 +157,14 @@ pub struct Strings {
     pub appearance_material_mica_alt_desc: &'static str,
     pub appearance_material_solid_label: &'static str,
     pub appearance_material_solid_desc: &'static str,
+    pub appearance_reader_bg_title: &'static str,
+    pub appearance_reader_bg_desc: &'static str,
+    pub appearance_reader_bg_black: &'static str,
+    pub appearance_reader_bg_dark_gray: &'static str,
+    pub appearance_reader_bg_gray: &'static str,
+    pub appearance_reader_bg_white: &'static str,
+    pub appearance_reader_bg_custom: &'static str,
+    pub appearance_reader_bg_hex_invalid: &'static str,
     pub appearance_reading_title: &'static str,
     pub appearance_reading_desc: &'static str,
     pub appearance_auto_left_title: &'static str,
@@ -264,6 +272,8 @@ pub struct Strings {
     pub shelf_duplicate_name_error: &'static str,
     pub shelf_delete_title: &'static str,
     pub shelf_delete_confirm: &'static str,
+    pub shelf_delete_confirm_single_desc: &'static str,
+    pub shelf_delete_target_header: &'static str,
     pub shelf_deleted_toast: &'static str,
     pub shelf_delete_failed_prefix: &'static str,
     pub shelf_no_supported_drop: &'static str,
@@ -277,6 +287,31 @@ pub struct Strings {
     pub shelf_rename_confirm: &'static str,
     pub shelf_rename_title: &'static str,
     pub shelf_rename_empty_error: &'static str,
+    pub shelf_batch_rename_title: &'static str,
+    pub shelf_batch_rename_mode_replace: &'static str,
+    pub shelf_batch_rename_mode_affix: &'static str,
+    pub shelf_batch_rename_mode_clean: &'static str,
+    pub shelf_batch_rename_mode_common: &'static str,
+    pub shelf_batch_rename_find_label: &'static str,
+    pub shelf_batch_rename_find_placeholder: &'static str,
+    pub shelf_batch_rename_replace_label: &'static str,
+    pub shelf_batch_rename_replace_placeholder: &'static str,
+    pub shelf_batch_rename_prefix_label: &'static str,
+    pub shelf_batch_rename_prefix_placeholder: &'static str,
+    pub shelf_batch_rename_suffix_label: &'static str,
+    pub shelf_batch_rename_suffix_placeholder: &'static str,
+    pub shelf_batch_rename_clean_desc: &'static str,
+    pub shelf_batch_rename_common_label: &'static str,
+    pub shelf_batch_rename_common_empty: &'static str,
+    pub shelf_batch_rename_common_replace_label: &'static str,
+    pub shelf_batch_rename_common_replace_placeholder: &'static str,
+    pub shelf_batch_rename_conflict_error: &'static str,
+    pub shelf_batch_rename_preview_title: &'static str,
+    pub shelf_batch_rename_no_changes: &'static str,
+    pub shelf_batch_rename_confirm: &'static str,
+    pub shelf_batch_delete_title: &'static str,
+    pub shelf_ctx_batch_rename: &'static str,
+    pub shelf_ctx_clear_selection: &'static str,
     pub shelf_drop_dest_label: &'static str,
     pub shelf_drop_conflict_badge: &'static str,
     pub shelf_drop_overwrite: &'static str,
@@ -386,6 +421,18 @@ pub fn fmt_renamed_toast(file_name: &str) -> String {
     }
 }
 
+pub fn fmt_delete_confirm_batch_desc(count: usize) -> String {
+    match current_locale() {
+        Locale::Ja => {
+            format!("選択中の {count} 件のファイルを完全に削除しますか？（この操作は取り消せません）")
+        }
+        Locale::En => format!(
+            "Permanently delete the {count} selected {}? This action cannot be undone.",
+            plural_en(count, "file", "files")
+        ),
+    }
+}
+
 pub fn fmt_delete_confirm_message(name: &str) -> String {
     match current_locale() {
         Locale::Ja => format!("「{}」を完全に削除しますか？（この操作は取り消せません）", name),
@@ -393,6 +440,101 @@ pub fn fmt_delete_confirm_message(name: &str) -> String {
             "Permanently delete \"{}\"? This action cannot be undone.",
             name
         ),
+    }
+}
+
+pub fn fmt_batch_delete_confirm_message(count: usize, preview_names: &[String]) -> String {
+    let mut lines: Vec<String> = preview_names
+        .iter()
+        .take(5)
+        .map(|n| format!("・{n}"))
+        .collect();
+    if count > 5 {
+        let rest = count - 5;
+        lines.push(match current_locale() {
+            Locale::Ja => format!("…ほか {rest} 件"),
+            Locale::En => format!("...and {rest} more"),
+        });
+    }
+    let list = lines.join("\n");
+    match current_locale() {
+        Locale::Ja => format!(
+            "選択中の {count} 件を完全に削除しますか？（この操作は取り消せません）\n{list}"
+        ),
+        Locale::En => format!(
+            "Permanently delete {count} selected {}? This action cannot be undone.\n{list}",
+            plural_en(count, "item", "items")
+        ),
+    }
+}
+
+pub fn fmt_batch_deleted_toast(deleted: usize, failed: usize) -> String {
+    match current_locale() {
+        Locale::Ja => {
+            if failed == 0 {
+                format!("{deleted} 件を削除しました")
+            } else {
+                format!("{deleted} 件を削除しました（{failed} 件失敗）")
+            }
+        }
+        Locale::En => {
+            if failed == 0 {
+                format!("Deleted {deleted} {}", plural_en(deleted, "item", "items"))
+            } else {
+                format!(
+                    "Deleted {deleted} {} ({failed} failed)",
+                    plural_en(deleted, "item", "items")
+                )
+            }
+        }
+    }
+}
+
+pub fn fmt_batch_renamed_toast(renamed: usize, failed: usize) -> String {
+    match current_locale() {
+        Locale::Ja => {
+            if failed == 0 {
+                format!("{renamed} 件の名前を変更しました")
+            } else {
+                format!("{renamed} 件の名前を変更しました（{failed} 件失敗）")
+            }
+        }
+        Locale::En => {
+            if failed == 0 {
+                format!("Renamed {renamed} {}", plural_en(renamed, "item", "items"))
+            } else {
+                format!(
+                    "Renamed {renamed} {} ({failed} failed)",
+                    plural_en(renamed, "item", "items")
+                )
+            }
+        }
+    }
+}
+
+pub fn fmt_batch_rename_summary(changed: usize, errors: usize) -> String {
+    match current_locale() {
+        Locale::Ja => {
+            if errors > 0 {
+                format!("変更対象 {changed} 件 / エラー {errors} 件")
+            } else {
+                format!("変更対象 {changed} 件")
+            }
+        }
+        Locale::En => {
+            if errors > 0 {
+                format!("{changed} to rename / {errors} {}", plural_en(errors, "error", "errors"))
+            } else {
+                format!("{changed} to rename")
+            }
+        }
+    }
+}
+
+pub fn fmt_ctx_selected_count(count: usize) -> String {
+    match current_locale() {
+        Locale::Ja => format!("{count} 件を選択中"),
+        Locale::En => format!("{count} selected"),
     }
 }
 

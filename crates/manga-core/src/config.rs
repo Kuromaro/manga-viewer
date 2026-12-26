@@ -46,6 +46,66 @@ pub enum WindowMaterial {
     Solid,
 }
 
+/// 閲覧画面（リーダー）の背景色プリセット
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ReaderBackground {
+    /// 純黒（`#000000`）
+    #[default]
+    Black,
+    /// ダークグレー（`#18181B`）
+    DarkGray,
+    /// グレー（`#404040`）
+    Gray,
+    /// ホワイト（`#FFFFFF`）
+    White,
+    /// ユーザー指定のカスタム HEX カラー
+    Custom,
+}
+
+impl ReaderBackground {
+    /// プリセットおよびカスタム HEX 文字列から実際の背景 RGB 値（`0x00RRGGBB`）を返す。
+    ///
+    /// カスタム HEX が不正な場合は既定の純黒（`0x000000`）にフォールバックする。
+    pub fn resolve_rgb(self, custom_hex: &str) -> u32 {
+        match self {
+            Self::Black => 0x000000,
+            Self::DarkGray => 0x18181b,
+            Self::Gray => 0x404040,
+            Self::White => 0xffffff,
+            Self::Custom => parse_hex_color(custom_hex).unwrap_or(0x000000),
+        }
+    }
+}
+
+/// HEX カラー文字列（`#RGB` / `RGB` / `#RRGGBB` / `RRGGBB`）を `0x00RRGGBB` の `u32` へ変換する。
+pub fn parse_hex_color(input: &str) -> Option<u32> {
+    let trimmed = input.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    match hex.len() {
+        3 => {
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+            Some((((r << 4) | r) as u32) << 16 | (((g << 4) | g) as u32) << 8 | ((b << 4) | b) as u32)
+        }
+        6 => {
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u32::from_str_radix(hex, 16).ok()
+        }
+        _ => None,
+    }
+}
+
+/// RGB 値（`0x00RRGGBB`）を大文字 `#RRGGBB` 形式へ整形する。
+pub fn format_hex_color(rgb: u32) -> String {
+    format!("#{:06X}", rgb & 0x00ff_ffff)
+}
+
 /// ウィンドウ表示状態
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowState {
@@ -229,6 +289,10 @@ pub struct AppConfig {
     pub language: Language,
     /// ウィンドウ背景マテリアル
     pub window_material: WindowMaterial,
+    /// 閲覧画面（リーダー）の背景色プリセット
+    pub reader_background: ReaderBackground,
+    /// 閲覧画面（リーダー）のカスタム背景色（HEX 形式 `#RRGGBB`）
+    pub reader_background_custom: String,
     /// 2ページ目が本文の場合に左側単独で開始するか（袖・見返し自動判別 / 見開き左右ズレ自動防止）
     pub auto_left_second_page: bool,
     /// 自動キーワード抽出から除外するNGワード
@@ -398,6 +462,8 @@ impl Default for AppConfig {
             theme: ThemeMode::default(),
             language: Language::default(),
             window_material: WindowMaterial::default(),
+            reader_background: ReaderBackground::default(),
+            reader_background_custom: "#000000".to_string(),
             auto_left_second_page: true,
             ng_keywords: vec![
                 "DL版".to_string(),
@@ -1070,5 +1136,41 @@ path = 'E:\LegacyViewMode'
             legacy_cfg.find_folder_sort_order(&new_folder),
             Some(SortOrder::ModifiedDesc)
         );
+    }
+
+    #[test]
+    fn test_reader_background_hex_and_config_defaults() {
+        assert_eq!(parse_hex_color("#1a2b3c"), Some(0x1a2b3c));
+        assert_eq!(parse_hex_color("1A2B3C"), Some(0x1a2b3c));
+        assert_eq!(parse_hex_color(" #f0a "), Some(0xff00aa));
+        assert_eq!(parse_hex_color("fff"), Some(0xffffff));
+        assert_eq!(parse_hex_color(""), None);
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("#1234567"), None);
+        assert_eq!(parse_hex_color("#gggggg"), None);
+        assert_eq!(format_hex_color(0x1a2b3c), "#1A2B3C");
+        assert_eq!(format_hex_color(0xff00000f), "#00000F");
+
+        assert_eq!(ReaderBackground::Black.resolve_rgb("#123456"), 0x000000);
+        assert_eq!(ReaderBackground::DarkGray.resolve_rgb("#123456"), 0x18181b);
+        assert_eq!(ReaderBackground::Gray.resolve_rgb("#123456"), 0x404040);
+        assert_eq!(ReaderBackground::White.resolve_rgb("#123456"), 0xffffff);
+        assert_eq!(ReaderBackground::Custom.resolve_rgb("#223344"), 0x223344);
+        assert_eq!(ReaderBackground::Custom.resolve_rgb("invalid"), 0x000000);
+
+        let default_cfg: AppConfig = toml::from_str("").unwrap();
+        assert_eq!(default_cfg.reader_background, ReaderBackground::Black);
+        assert_eq!(default_cfg.reader_background_custom, "#000000");
+
+        let dir = tempdir().unwrap();
+        let paths = StoragePaths::from_custom_base(dir.path(), true);
+        let mut mgr = ConfigManager::new(paths);
+        mgr.config_mut().reader_background = ReaderBackground::Custom;
+        mgr.config_mut().reader_background_custom = "#2A2E35".to_string();
+        mgr.save().unwrap();
+
+        let reloaded = ConfigManager::new(StoragePaths::from_custom_base(dir.path(), true));
+        assert_eq!(reloaded.config().reader_background, ReaderBackground::Custom);
+        assert_eq!(reloaded.config().reader_background_custom, "#2A2E35");
     }
 }

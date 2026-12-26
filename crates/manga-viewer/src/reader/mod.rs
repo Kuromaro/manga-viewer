@@ -33,7 +33,7 @@ use crate::reader::hud::{
 };
 use crate::reader::loader::load_book_settings_from_store;
 use crate::ui::image_cache::TextureGcQueue;
-use crate::ui::theme::ThemeTokens;
+use crate::ui::theme::{is_light_rgb, ThemeTokens};
 
 const PREFETCH_AHEAD: usize = 6;
 const PREFETCH_BEHIND: usize = 2;
@@ -336,6 +336,7 @@ pub struct ReaderView {
     is_reader_active: Arc<AtomicBool>,
     gc: TextureGcQueue,
     theme: ThemeTokens,
+    reader_bg_rgb: u32,
     hooks: crate::platform::hooks::PlatformHooks,
 
     book_path: Option<PathBuf>,
@@ -781,12 +782,19 @@ impl ReaderView {
         })
         .detach();
 
+        let reader_bg_rgb = {
+            let mgr = config_manager.lock();
+            let cfg = mgr.config();
+            cfg.reader_background
+                .resolve_rgb(&cfg.reader_background_custom)
+        };
         Self {
             focus_handle: cx.focus_handle(),
             config_manager,
             is_reader_active,
             gc: gc.clone(),
             theme,
+            reader_bg_rgb,
             hooks,
             book_path: None,
             cached_book_title: SharedString::default(),
@@ -847,6 +855,27 @@ impl ReaderView {
     pub fn set_theme(&mut self, theme: ThemeTokens, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
+    }
+
+    pub fn set_reader_background(&mut self, bg_rgb: u32, cx: &mut Context<Self>) {
+        if self.reader_bg_rgb != bg_rgb {
+            self.reader_bg_rgb = bg_rgb;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn reader_status_text_color(&self, is_error: bool) -> Rgba {
+        if is_light_rgb(self.reader_bg_rgb) {
+            if is_error {
+                rgb(0xdc2626)
+            } else {
+                rgb(0x475569)
+            }
+        } else if is_error {
+            rgb(0xf87171)
+        } else {
+            rgb(0x94a3b8)
+        }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -1768,7 +1797,7 @@ impl Render for ReaderView {
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(theme.text_muted)
+                .text_color(self.reader_status_text_color(false))
                 .child(msg.clone())
                 .into_any_element()
         } else if let Some(ugoira) = &self.ugoira_state {
@@ -1811,7 +1840,7 @@ impl Render for ReaderView {
                     .items_center()
                     .justify_center()
                     .text_sm()
-                    .text_color(theme.text_muted)
+                    .text_color(self.reader_status_text_color(ugoira.error.is_some()))
                     .child(
                         ugoira
                             .error
@@ -2139,7 +2168,7 @@ impl Render for ReaderView {
             }))
             .relative()
             .size_full()
-            .bg(rgb(0x000000))
+            .bg(rgb(self.reader_bg_rgb))
             .text_color(theme.text)
             .child(div().size_full().overflow_hidden().child(stage))
             // 上部フローティングバー

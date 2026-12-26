@@ -9,8 +9,8 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use manga_core::{
-    AppConfig, ConfigManager, Language, LibraryManager, MouseAction, StoragePaths, ThemeMode,
-    WindowMaterial,
+    format_hex_color, parse_hex_color, AppConfig, ConfigManager, Language, LibraryManager,
+    MouseAction, ReaderBackground, StoragePaths, ThemeMode, WindowMaterial,
 };
 use parking_lot::Mutex;
 
@@ -106,6 +106,7 @@ pub struct SettingsModal {
 
     ng_input: Entity<TextInput>,
     editing_ng_index: Option<usize>,
+    reader_bg_input: Entity<TextInput>,
     license_search_input: Entity<TextInput>,
     selected_license: Option<LicenseTab>,
 
@@ -144,6 +145,19 @@ impl SettingsModal {
                 .with_padding_x(4.0)
                 .with_font_size(13.0);
             ti.set_theme(theme);
+            ti
+        });
+
+        let initial_custom_bg = draft.reader_background_custom.clone();
+        let reader_bg_input = cx.new(|cx| {
+            let mut ti = TextInput::new(cx, "#000000")
+                .borderless(true)
+                .transparent_bg(true)
+                .with_height(28.0)
+                .with_padding_x(6.0)
+                .with_font_size(13.0);
+            ti.set_theme(theme);
+            ti.set_text(&initial_custom_bg, cx);
             ti
         });
 
@@ -196,6 +210,53 @@ impl SettingsModal {
             _ => {}
         });
 
+        let reader_bg_sub = cx.subscribe(
+            &reader_bg_input,
+            |this, input_ent, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed => {
+                    let raw = input_ent.read(cx).text().to_string();
+                    if let Some(val) = parse_hex_color(&raw) {
+                        this.draft.reader_background = ReaderBackground::Custom;
+                        this.draft.reader_background_custom = format_hex_color(val);
+                        this.apply_preview_reader_background(cx);
+                    }
+                    cx.notify();
+                }
+                TextInputEvent::Submitted => {
+                    let raw = input_ent.read(cx).text().to_string();
+                    if let Some(val) = parse_hex_color(&raw) {
+                        let normalized = format_hex_color(val);
+                        input_ent.update(cx, |ti, cx| ti.set_text(&normalized, cx));
+                        this.draft.reader_background = ReaderBackground::Custom;
+                        this.draft.reader_background_custom = normalized;
+                        this.apply_preview_reader_background(cx);
+                    }
+                    cx.notify();
+                }
+                TextInputEvent::RightClicked(pos) => {
+                    this.text_context_menu = Some(TextInputContextMenuState::for_input(
+                        input_ent.clone(),
+                        *pos,
+                        None,
+                        cx,
+                    ));
+                    cx.notify();
+                }
+                TextInputEvent::Escaped => {
+                    if this.text_context_menu.is_some() {
+                        this.text_context_menu = None;
+                        cx.notify();
+                    } else if this.confirm_dialog.is_some() {
+                        this.confirm_dialog = None;
+                        cx.notify();
+                    } else {
+                        this.close_modal(cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
         let lic_sub = cx.subscribe(
             &license_search_input,
             |this, input_ent, ev: &TextInputEvent, cx| match ev {
@@ -241,12 +302,13 @@ impl SettingsModal {
             capturing_mouse: None,
             ng_input,
             editing_ng_index: None,
+            reader_bg_input,
             license_search_input,
             selected_license: None,
             confirm_dialog: None,
             text_context_menu: None,
             content_scroll: ScrollbarController::new(),
-            _subscriptions: vec![ng_sub, lic_sub],
+            _subscriptions: vec![ng_sub, reader_bg_sub, lic_sub],
         };
         modal.refresh_cache_size(cx);
         modal
@@ -266,6 +328,13 @@ impl SettingsModal {
         if self.commit_draft(cx) {
             cx.emit(SettingsModalEvent::AppearanceChanged);
         }
+    }
+
+    fn apply_preview_reader_background(&mut self, cx: &mut Context<Self>) {
+        if self.commit_draft(cx) {
+            cx.emit(SettingsModalEvent::AppearanceChanged);
+        }
+        cx.notify();
     }
 
     fn apply_preview_language(&mut self, language: Language, cx: &mut Context<Self>) {
@@ -298,6 +367,8 @@ impl SettingsModal {
             cfg.theme = self.draft.theme;
             cfg.language = self.draft.language;
             cfg.window_material = self.draft.window_material;
+            cfg.reader_background = self.draft.reader_background;
+            cfg.reader_background_custom = self.draft.reader_background_custom.clone();
             cfg.auto_left_second_page = self.draft.auto_left_second_page;
             cfg.key_bindings = self.draft.key_bindings.clone();
             cfg.mouse_bindings = self.draft.mouse_bindings.clone();
@@ -324,6 +395,10 @@ impl SettingsModal {
     fn set_theme_tokens(&mut self, next: ThemeTokens, cx: &mut Context<Self>) {
         self.theme = next;
         self.ng_input.update(cx, |ti, cx| {
+            ti.set_theme(next);
+            cx.notify();
+        });
+        self.reader_bg_input.update(cx, |ti, cx| {
             ti.set_theme(next);
             cx.notify();
         });
@@ -680,6 +755,11 @@ impl SettingsModal {
 
     fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.ng_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .reader_bg_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
             || self
                 .license_search_input
                 .read(cx)

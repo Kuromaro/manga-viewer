@@ -1,4 +1,5 @@
 mod actions;
+mod batch_rename;
 mod card;
 pub mod dialogs;
 mod header;
@@ -29,9 +30,10 @@ use crate::image_util::decode_bytes_to_render_image;
 use crate::input_bindings::{resolve_shelf_key_action, ShelfAction};
 use crate::shelf::card::{render_book_card, BookCardProps};
 use crate::shelf::dialogs::{
-    render_context_menu, render_drop_import_modal, render_duplicate_pregen_modal,
-    render_rename_modal, BookContextMenuState, DropImportModalState, DuplicatePreGenModalState,
-    PopupScrollbarArg, RenameModalState,
+    render_batch_rename_modal, render_context_menu, render_delete_confirm_modal,
+    render_drop_import_modal, render_duplicate_pregen_modal, render_rename_modal,
+    BatchRenameModalState, BookContextMenuState, DeleteConfirmModalState, DropImportModalState,
+    DuplicatePreGenModalState, PopupScrollbarArg, RenameModalState,
 };
 use crate::shelf::header::ShelfHeaderState;
 use crate::shelf::thumbnail_worker::{PreGenProgressEvent, ThumbnailReadyEvent};
@@ -81,6 +83,8 @@ pub struct ShelfView {
     all_books: Vec<MangaBookItem>,
     filtered_indices: Vec<usize>,
     selected_index: Option<usize>,
+    selected_paths: HashSet<PathBuf>,
+    selection_anchor: Option<PathBuf>,
     last_columns: usize,
     has_rendered_grid: bool,
 
@@ -123,12 +127,18 @@ pub struct ShelfView {
     search_scroll: ScrollbarController,
     ctx_submenu_scroll: ScrollbarController,
     rename_sug_scroll: ScrollbarController,
+    batch_rename_preview_scroll: ScrollbarController,
+    delete_list_scroll: ScrollbarController,
     drop_list_scroll: ScrollbarController,
     recent_dropdown_open: bool,
     sort_dropdown_open: bool,
 
     rename_modal: Option<RenameModalState>,
     rename_sub: Option<Subscription>,
+    batch_rename_modal: Option<BatchRenameModalState>,
+    batch_rename_subs: Vec<Subscription>,
+    delete_modal: Option<DeleteConfirmModalState>,
+    is_running_batch_op: bool,
     drop_modal: Option<DropImportModalState>,
     is_importing_drop: bool,
     pregen_modal: Option<DuplicatePreGenModalState>,
@@ -301,6 +311,8 @@ impl ShelfView {
             all_books: Vec::new(),
             filtered_indices: Vec::new(),
             selected_index: None,
+            selected_paths: HashSet::new(),
+            selection_anchor: None,
             last_columns: 5,
             has_rendered_grid: false,
             duplicate_mode: false,
@@ -338,11 +350,17 @@ impl ShelfView {
             search_scroll: ScrollbarController::new(),
             ctx_submenu_scroll: ScrollbarController::new(),
             rename_sug_scroll: ScrollbarController::new(),
+            batch_rename_preview_scroll: ScrollbarController::new(),
+            delete_list_scroll: ScrollbarController::new(),
             drop_list_scroll: ScrollbarController::new(),
             recent_dropdown_open: false,
             sort_dropdown_open: false,
             rename_modal: None,
             rename_sub: None,
+            batch_rename_modal: None,
+            batch_rename_subs: Vec::new(),
+            delete_modal: None,
+            is_running_batch_op: false,
             drop_modal: None,
             is_importing_drop: false,
             pregen_modal: None,
@@ -892,6 +910,11 @@ impl ShelfView {
         self.all_books.clear();
         self.filtered_indices.clear();
         self.selected_index = None;
+        self.selected_paths.clear();
+        self.selection_anchor = None;
+        self.batch_rename_modal = None;
+        self.batch_rename_subs.clear();
+        self.delete_modal = None;
         self.duplicate_mode = false;
         self.duplicate_result = None;
         self.is_checking_duplicates = false;
@@ -1095,6 +1118,173 @@ impl ShelfView {
             &self.filtered_indices,
             preferred_path,
         );
+
+        // フィルタで非表示になった本は選択集合から自動的に除外する
+        if !self.selected_paths.is_empty() {
+            let visible: HashSet<&Path> = self
+                .filtered_indices
+                .iter()
+                .filter_map(|&idx| self.all_books.get(idx).map(|b| b.path.as_path()))
+                .collect();
+            self.selected_paths.retain(|p| visible.contains(p.as_path()));
+            if self.selected_paths.len() <= 1 {
+                if let Some(only) = self.selected_paths.iter().next().cloned() {
+                    self.selected_index = self
+                        .filtered_indices
+                        .iter()
+                        .position(|&idx| self.all_books.get(idx).is_some_and(|b| b.path == only));
+                }
+                self.selected_paths.clear();
+            }
+        }
+    }
+
+    pub(super) fn select_single_book_at(&mut self, pos: usize) {
+        self.selected_index = Some(pos);
+        self.selected_paths.clear();
+        self.selection_anchor = self
+            .filtered_indices
+            .get(pos)
+            .and_then(|&idx| self.all_books.get(idx))
+            .map(|b| b.path.clone());
+    }
+
+    pub(super) fn toggle_select_book_at(&mut self, pos: usize, _cx: &mut Context<Self>) {
+        let Some(path) = self
+            .filtered_indices
+            .get(pos)
+            .and_then(|&idx| self.all_books.get(idx))
+            .map(|b| b.path.clone())
+        else {
+            return;
+        };
+
+        if self.selected_paths.is_empty() {
+            if let Some(cur) = self.selected_book().map(|b| b.path.clone()) {
+                self.selected_paths.insert(cur);
+            }
+        }
+
+        if !self.selected_paths.insert(path.clone()) {
+            self.selected_paths.remove(&path);
+        }
+
+        self.selection_anchor = Some(path.clone());
+
+        match self.selected_paths.len() {
+            0 => {
+                self.selected_index = None;
+            }
+            1 => {
+                if let Some(only) = self.selected_paths.iter().next().cloned() {
+                    self.selected_index = self
+                        .filtered_indices
+                        .iter()
+                        .position(|&idx| self.all_books.get(idx).is_some_and(|b| b.path == only));
+                }
+                self.selected_paths.clear();
+            }
+            _ => {
+                self.selected_index = Some(pos);
+            }
+        }
+    }
+
+    pub(super) fn select_range_to(&mut self, pos: usize, _cx: &mut Context<Self>) {
+        if self.filtered_indices.is_empty() || pos >= self.filtered_indices.len() {
+            return;
+        }
+        let anchor_pos = self
+            .selection_anchor
+            .as_ref()
+            .and_then(|anchor| {
+                self.filtered_indices
+                    .iter()
+                    .position(|&idx| self.all_books.get(idx).is_some_and(|b| &b.path == anchor))
+            })
+            .or(self.selected_index)
+            .unwrap_or(pos);
+
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = self
+                .filtered_indices
+                .get(anchor_pos)
+                .and_then(|&idx| self.all_books.get(idx))
+                .map(|b| b.path.clone());
+        }
+
+        let (start, end) = if anchor_pos <= pos {
+            (anchor_pos, pos)
+        } else {
+            (pos, anchor_pos)
+        };
+
+        self.selected_paths.clear();
+        for p_idx in start..=end {
+            if let Some(b) = self
+                .filtered_indices
+                .get(p_idx)
+                .and_then(|&idx| self.all_books.get(idx))
+            {
+                self.selected_paths.insert(b.path.clone());
+            }
+        }
+        if self.selected_paths.len() <= 1 {
+            self.selected_paths.clear();
+        }
+        self.selected_index = Some(pos);
+    }
+
+    pub(super) fn select_all_visible(&mut self, cx: &mut Context<Self>) {
+        if self.filtered_indices.is_empty() {
+            return;
+        }
+        if self.filtered_indices.len() == 1 {
+            self.select_single_book_at(0);
+        } else {
+            self.selected_paths.clear();
+            for &idx in &self.filtered_indices {
+                if let Some(b) = self.all_books.get(idx) {
+                    self.selected_paths.insert(b.path.clone());
+                }
+            }
+            if self.selected_index.is_none() {
+                self.selected_index = Some(0);
+            }
+            self.selection_anchor = self.selected_book().map(|b| b.path.clone());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn clear_multi_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.selected_paths.is_empty() {
+            self.selected_paths.clear();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn is_multi_selected(&self) -> bool {
+        self.selected_paths.len() >= 2
+    }
+
+    pub(super) fn effective_selected_books(&self) -> Vec<MangaBookItem> {
+        if self.selected_paths.len() >= 2 {
+            self.filtered_indices
+                .iter()
+                .filter_map(|&idx| {
+                    let b = self.all_books.get(idx)?;
+                    if self.selected_paths.contains(&b.path) {
+                        Some(b.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else if let Some(b) = self.selected_book() {
+            vec![b.clone()]
+        } else {
+            Vec::new()
+        }
     }
 
     fn selected_book(&self) -> Option<&MangaBookItem> {
@@ -1174,14 +1364,18 @@ impl ShelfView {
         .detach();
     }
 
-    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn move_selection(&mut self, delta: isize, extend_range: bool, cx: &mut Context<Self>) {
         let len = self.filtered_indices.len();
         if len == 0 {
             return;
         }
         let cur = self.selected_index.unwrap_or(0) as isize;
         let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
-        self.selected_index = Some(next);
+        if extend_range {
+            self.select_range_to(next, cx);
+        } else {
+            self.select_single_book_at(next);
+        }
         let row = next / self.last_columns.max(1);
         self.scroll_handle.scroll_to_item(row, ScrollStrategy::Nearest);
         cx.notify();
@@ -1201,6 +1395,29 @@ impl ShelfView {
                 cx.notify();
             } else if let Some(act) = action {
                 self.handle_pregen_action(act, window, cx);
+            }
+            return;
+        }
+
+        if self.delete_modal.is_some() {
+            let result = self
+                .delete_modal
+                .as_mut()
+                .map(|dm| dm.handle_key(event.keystroke.key.as_str(), has_cmd_mod))
+                .unwrap_or(ConfirmKeyResult::Ignored);
+            match result {
+                ConfirmKeyResult::FocusChanged => {
+                    cx.notify();
+                }
+                ConfirmKeyResult::Cancel => {
+                    self.delete_modal = None;
+                    self.focus(window, cx);
+                    cx.notify();
+                }
+                ConfirmKeyResult::Confirm => {
+                    self.confirm_delete_modal(window, cx);
+                }
+                ConfirmKeyResult::Ignored => {}
             }
             return;
         }
@@ -1308,7 +1525,28 @@ impl ShelfView {
             return;
         }
 
+        if self.batch_rename_modal.is_some() {
+            if event.keystroke.key.as_str() == "escape" {
+                self.close_batch_rename_modal(window, cx);
+            }
+            return;
+        }
+
         if self.search_input.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+
+        if (mods.control || mods.platform)
+            && !mods.alt
+            && !mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("a")
+        {
+            self.select_all_visible(cx);
+            return;
+        }
+
+        if event.keystroke.key.as_str() == "escape" && self.is_multi_selected() {
+            self.clear_multi_selection(cx);
             return;
         }
 
@@ -1324,15 +1562,20 @@ impl ShelfView {
                     window.focus(&handle, cx);
                 }
                 ShelfAction::OpenBook => {
-                    if let Some(book) = self.selected_book().cloned() {
-                        self.emit_event(ShelfEvent::OpenBook(book.path), window, cx);
+                    if !self.is_multi_selected() {
+                        if let Some(book) = self.selected_book().cloned() {
+                            self.emit_event(ShelfEvent::OpenBook(book.path), window, cx);
+                        }
                     }
                 }
                 ShelfAction::RenameBook => {
-                    if self.is_importing_drop {
+                    if self.is_importing_drop || self.is_running_batch_op {
                         return;
                     }
-                    if let Some(book) = self.selected_book().cloned() {
+                    let selected = self.effective_selected_books();
+                    if selected.len() >= 2 {
+                        self.open_batch_rename_modal(selected, window, cx);
+                    } else if let Some(book) = selected.into_iter().next() {
                         self.open_rename_modal(book, window, cx);
                     }
                 }
@@ -1342,15 +1585,18 @@ impl ShelfView {
                     }
                 }
                 ShelfAction::DeleteBook => {
-                    if self.is_importing_drop {
+                    if self.is_importing_drop || self.is_running_batch_op {
                         return;
                     }
-                    if let Some(book) = self.selected_book().cloned() {
+                    let selected = self.effective_selected_books();
+                    if selected.len() >= 2 {
+                        self.request_batch_delete_books(selected, cx);
+                    } else if let Some(book) = selected.into_iter().next() {
                         self.request_delete_book(book, cx);
                     }
                 }
                 ShelfAction::Refresh => {
-                    if self.is_importing_drop {
+                    if self.is_importing_drop || self.is_running_batch_op {
                         return;
                     }
                     self.reload_current_folder(cx);
@@ -1359,6 +1605,7 @@ impl ShelfView {
             return;
         }
 
+        let extend = mods.shift && !(mods.control || mods.alt || mods.platform);
         let cols = self.last_columns.max(1) as isize;
         let vis_items = self.visible_pos_range.len() as isize;
         let vis_rows = (vis_items / cols.max(1))
@@ -1366,22 +1613,30 @@ impl ShelfView {
             .max(3);
         let page_step = cols * vis_rows;
         match event.keystroke.key.as_str() {
-            "left" => self.move_selection(-1, cx),
-            "right" => self.move_selection(1, cx),
-            "up" => self.move_selection(-cols, cx),
-            "down" => self.move_selection(cols, cx),
-            "pageup" => self.move_selection(-page_step, cx),
-            "pagedown" => self.move_selection(page_step, cx),
+            "left" => self.move_selection(-1, extend, cx),
+            "right" => self.move_selection(1, extend, cx),
+            "up" => self.move_selection(-cols, extend, cx),
+            "down" => self.move_selection(cols, extend, cx),
+            "pageup" => self.move_selection(-page_step, extend, cx),
+            "pagedown" => self.move_selection(page_step, extend, cx),
             "home" => {
                 if !self.filtered_indices.is_empty() {
-                    self.selected_index = Some(0);
+                    if extend {
+                        self.select_range_to(0, cx);
+                    } else {
+                        self.select_single_book_at(0);
+                    }
                     self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
             }
             "end" if !self.filtered_indices.is_empty() => {
                 let last = self.filtered_indices.len() - 1;
-                self.selected_index = Some(last);
+                if extend {
+                    self.select_range_to(last, cx);
+                } else {
+                    self.select_single_book_at(last);
+                }
                 self.scroll_handle
                     .scroll_to_item(last / cols as usize, ScrollStrategy::Top);
                 cx.notify();
@@ -1462,6 +1717,12 @@ impl ShelfView {
             .rename_sug_scroll
             .handle_drag_move(pointer_y, left_pressed);
         changed |= self
+            .batch_rename_preview_scroll
+            .handle_drag_move(pointer_y, left_pressed);
+        changed |= self
+            .delete_list_scroll
+            .handle_drag_move(pointer_y, left_pressed);
+        changed |= self
             .drop_list_scroll
             .handle_drag_move(pointer_y, left_pressed);
 
@@ -1477,6 +1738,8 @@ impl ShelfView {
         changed |= self.search_scroll.state.end_drag();
         changed |= self.ctx_submenu_scroll.state.end_drag();
         changed |= self.rename_sug_scroll.state.end_drag();
+        changed |= self.batch_rename_preview_scroll.state.end_drag();
+        changed |= self.delete_list_scroll.state.end_drag();
         changed |= self.drop_list_scroll.state.end_drag();
         if changed {
             cx.notify();
@@ -1682,7 +1945,7 @@ impl Render for ShelfView {
                                 let mut row_cards = Vec::with_capacity(cols);
 
                                 for pos in start..end {
-                                    let (book, thumb, is_thumb_failed, is_selected) =
+                                    let (book, thumb, is_thumb_failed, is_selected, is_multi_selected) =
                                         view_entity.update(cx, |this, _| {
                                             let book_idx = this.filtered_indices[pos];
                                             let book = this.all_books[book_idx].clone();
@@ -1690,11 +1953,14 @@ impl Render for ShelfView {
                                             let thumb = this.thumbnails.get(&book.path);
                                             let is_thumb_failed =
                                                 this.failed_thumbs.contains(&book.path);
+                                            let is_multi_selected = this.selected_paths.len() >= 2
+                                                && this.selected_paths.contains(&book.path);
                                             (
                                                 book,
                                                 thumb,
                                                 is_thumb_failed,
                                                 this.selected_index == Some(pos),
+                                                is_multi_selected,
                                             )
                                         });
 
@@ -1708,6 +1974,7 @@ impl Render for ShelfView {
                                             thumb,
                                             is_thumb_failed,
                                             is_selected,
+                                            is_multi_selected,
                                             dup_badge,
                                             card_width,
                                             card_height,
@@ -1836,6 +2103,27 @@ impl Render for ShelfView {
                     },
                 ))
             })
+            // 一括リネームモーダル
+            .when_some(self.batch_rename_modal.as_ref(), |el, bm| {
+                let ent = cx.entity().clone();
+                let sb_arg = Self::popup_scrollbar_arg(
+                    &mut self.batch_rename_preview_scroll,
+                    ent.clone(),
+                    |s| &mut s.batch_rename_preview_scroll,
+                );
+                el.child(render_batch_rename_modal(
+                    bm,
+                    &self.all_books,
+                    sb_arg,
+                    theme,
+                    cx,
+                    move |action, window, cx| {
+                        ent.update(cx, |this, cx| {
+                            this.handle_batch_rename_action(action, window, cx);
+                        });
+                    },
+                ))
+            })
             // D&D インポートモーダル
             .when_some(self.drop_modal.clone(), |el, dm| {
                 let ent = cx.entity().clone();
@@ -1867,6 +2155,29 @@ impl Render for ShelfView {
                         });
                     },
                 ))
+            })
+            // 削除確認モーダル（1件・複数件共通）
+            .when_some(self.delete_modal.as_ref(), |el, _| {
+                let ent = cx.entity().clone();
+                let sb_arg = Self::popup_scrollbar_arg(
+                    &mut self.delete_list_scroll,
+                    ent.clone(),
+                    |s| &mut s.delete_list_scroll,
+                );
+                if let Some(dm) = self.delete_modal.as_ref() {
+                    el.child(render_delete_confirm_modal(
+                        dm,
+                        sb_arg,
+                        theme,
+                        move |action, window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.handle_delete_confirm_action(action, window, cx);
+                            });
+                        },
+                    ))
+                } else {
+                    el
+                }
             })
             // 確認ダイアログ
             .when_some(self.confirm_modal.clone(), |el, cm| {

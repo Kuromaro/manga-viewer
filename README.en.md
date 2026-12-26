@@ -32,7 +32,7 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 - **Single-file KVS cache (`redb`) & portable-first storage**: Aggregates cache and metadata per folder into `<folder_hash>.redb`, with automatic cleanup of missing folders and protection for external drives. Defaults to portable mode (`settings.toml` / `cache/` beside the executable).
 - **AND / NOT search, favorites, history & keyword extraction**: Supports space-separated AND and `-word` exclusion queries, favorites & search history dropdown, right-click keyword extraction (auto-copied to clipboard), and regex-capable excluded keywords.
 - **Duplicate & similarity detection (`[Duplicate Check]`)**: Three-stage detection using file size, normalized title + author, and 64-bit cover dHash similarity, including a progress modal for batch thumbnail pre-generation.
-- **Convenient file operations**: Drag-and-drop import (move/copy) for all 9 supported formats, custom rename dialog (`F2`) with bracket suggestions (`[` / `(`), formatting helpers, and 64-step Undo/Redo, reveal in Explorer (`Ctrl+E`), and delete confirmation dialog.
+- **Convenient file operations & multi-select**: Drag-and-drop import (move/copy) for all 9 supported formats, custom rename dialog (`F2`) with bracket suggestions (`[` / `(`), formatting helpers, and 64-step Undo/Redo, multi-selection (`Ctrl+Click` / `Shift+Click` / `Ctrl+A`) for batch renaming (replace, prefix/suffix, format all, common tag editing with live preview & two-phase conflict-free apply) and batch deletion, reveal in Explorer (`Ctrl+E`), and a delete confirmation dialog listing all target file names.
 
 ### 4. Comfortable Reading UI & Layout
 - **Seamless center-gutter spread stage & front-matter detection**: Automatically displays covers, final pages, and landscape pages centered singly, and pads narrow right-side pages on the right edge. Supports `S` (advance 1 page), `V` (toggle spread / single page), and `T` (set current page as cover), saved per book.
@@ -40,7 +40,7 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 - **D3D11 shared-texture video/ugoira & O(1) Mitchell downsampling for still images (512 MiB budget)**: Renders D3D11VA video and ugoira via D3D11 shared textures (`PaintSurface`), while downscaling still images in their native `RGB8`/`L8` format to the physical stage size via SIMD Mitchell filtering before converting to `BGRA` for predictable O(1) memory and low peak RAM. Combined with lock-free Stored/Deflated ZIP caching, SIMD CRC32 (`crc32fast`) verification, single-pass decoding (`zune-jpeg` / `into_decoder()`), direct PDF decoding without PNG round-trips, zero-copy 7z decoding, and chunked dimension scanning, rapid page flipping and book switching stay responsive even on high-resolution manga (page cache limit: 24 pages / estimated 512 MiB).
 
 ### 5. Customization, About & Security
-- **Native Windows 11 look (Mica / Mica Alt & integrated custom titlebar)**: Integrates the titlebar into the shelf header with native window dragging, Snap Layouts, and caption buttons. Choose between **Mica**, **Mica Alt**, or **Solid** backgrounds for the shelf (the reader stays pure black for focused reading).
+- **Native Windows 11 look (Mica / Mica Alt & integrated custom titlebar)**: Integrates the titlebar into the shelf header with native window dragging, Snap Layouts, and caption buttons. Choose between **Mica**, **Mica Alt**, or **Solid** backgrounds for the shelf, and customize the reader background color via presets (Black / Dark Gray / Gray / White) or a custom HEX value.
 - **Instant-apply two-column settings modal**: Changes apply and persist immediately without a Save button (language, theme, window material, controls, excluded keywords), while cache directory changes ask for confirmation before clearing old caches. Supports switching display language between **System (auto-detect)**, **日本語 (Japanese)**, and **English** instantly, direct capture for keyboard/mouse/wheel bindings, theme selection (system-sync / dark / light), and an About / license viewer displaying dual and third-party OSS licenses.
 - **Single-instance launch & CLI arguments**: Supports opening a folder or book directly via launch arguments, and forwards paths to the existing window (`WM_COPYDATA`) on duplicate launch.
 - **Layered security hardening**: Zip bomb limits (200 MB for images/videos, 10 MB for metadata), path traversal and symlink prevention, strict extension allowlisting, and linear-time regex (`regex` crate) to prevent ReDoS.
@@ -93,14 +93,15 @@ Download either package from the GitHub **Releases** page:
 
 | Key | Action |
 | :--- | :--- |
-| `Arrow keys` / `PageUp` / `PageDown` / `Home` / `End` | Move card selection |
+| `Arrow keys` / `PageUp` / `PageDown` / `Home` / `End` | Move card selection (hold `Shift` to extend range) |
+| `Ctrl+A` | Select all visible books (`Esc` to clear multi-selection) |
 | `Enter` / `Space` | Open selected book (while focused in search box, `Enter` confirms search and focuses the shelf) |
 | `/` or `Ctrl+F` | Focus search box (select all) |
 | `↓` / `↑` (in search box) | Show / navigate favorites & search history dropdown |
 | `Esc` (in search box) | Close dropdown / clear query / unfocus |
-| `F2` | Rename selected book (bracket suggestions, formatting, 64-step Undo/Redo) |
+| `F2` | Rename selected book (opens Batch Rename modal when multiple books are selected) |
 | `Ctrl+E` | Show selected book in Windows Explorer |
-| `Delete` | Delete selected book |
+| `Delete` | Delete selected book (opens batch delete confirmation when multiple books are selected) |
 | `F5` | Rescan shelf (manual safety net; normally kept in sync automatically) |
 
 ### Keyboard (Dialogs)

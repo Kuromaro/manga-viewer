@@ -39,8 +39,9 @@ pub use archive::{
     MAX_IMAGE_PIXELS,
 };
 pub use config::{
-    normalize_folder_path, AppConfig, ConfigManager, KeyBindings, Language, MouseAction,
-    MouseBindings, RecentFolderEntry, StoragePaths, ThemeMode, WindowMaterial, WindowState,
+    format_hex_color, normalize_folder_path, parse_hex_color, AppConfig, ConfigManager,
+    KeyBindings, Language, MouseAction, MouseBindings, ReaderBackground, RecentFolderEntry,
+    StoragePaths, ThemeMode, WindowMaterial, WindowState,
 };
 pub use duplicate::{
     compute_dhash_hamming_distance, detect_duplicate_books, extract_normalized_duplicate_key,

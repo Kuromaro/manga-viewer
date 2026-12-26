@@ -147,7 +147,7 @@ impl ShelfView {
         upserted: Vec<ResolvedUpsert>,
         cx: &mut Context<Self>,
     ) {
-        if self.is_importing_drop {
+        if self.is_importing_drop || self.is_running_batch_op {
             return;
         }
         if let Some(at) = self.last_internal_fs_action_at {

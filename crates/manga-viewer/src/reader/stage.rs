@@ -121,11 +121,7 @@ impl ReaderView {
             .items_center()
             .justify_center()
             .text_sm()
-            .text_color(if is_err {
-                self.theme.danger
-            } else {
-                self.theme.text_muted
-            })
+            .text_color(self.reader_status_text_color(is_err))
             .child(if is_video {
                 self.video_error
                     .clone()

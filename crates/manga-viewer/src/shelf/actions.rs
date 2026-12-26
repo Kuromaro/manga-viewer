@@ -10,9 +10,13 @@ use manga_core::{
 };
 
 use super::{ShelfEvent, ShelfView};
+use crate::shelf::batch_rename::{
+    apply_batch_rename, build_batch_rename_preview, collect_common_bracket_tokens, BatchRenameMode,
+};
 use crate::shelf::dialogs::{
     apply_bracket_suggestion, clean_rename_base, collect_rename_suggestion_items,
-    validate_and_build_new_filename, ContextMenuAction, DropImportAction, DropImportModalState,
+    validate_and_build_new_filename, BatchRenameAction, BatchRenameModalState, ContextMenuAction,
+    DeleteConfirmAction, DeleteConfirmModalState, DropImportAction, DropImportModalState,
     DuplicatePreGenAction, DuplicatePreGenFocus, DuplicatePreGenModalState, RenameAction,
     RenameFocus, RenameModalState,
 };
@@ -21,7 +25,6 @@ use crate::shelf::thumbnail_worker::{
 };
 use crate::i18n;
 use crate::ui::components::format_thousands;
-use crate::ui::modal::ConfirmModalState;
 use crate::ui::text_context_menu::TextInputContextMenuState;
 use crate::ui::text_input::{TextInput, TextInputEvent};
 
@@ -641,74 +644,347 @@ impl ShelfView {
         }
     }
 
-    pub(super) fn request_delete_book(&mut self, book: MangaBookItem, cx: &mut Context<Self>) {
-        let self_entity = cx.entity().clone();
-        let target_path = book.path.clone();
-        let thumb_path = book.thumbnail_path.clone();
-        let name = book.file_name.clone();
-
+    pub(super) fn request_batch_delete_books(
+        &mut self,
+        books: Vec<MangaBookItem>,
+        cx: &mut Context<Self>,
+    ) {
+        if books.is_empty() {
+            return;
+        }
         self.context_menu = None;
+        self.delete_modal = Some(DeleteConfirmModalState::new(books));
+        cx.notify();
+    }
+
+    pub(super) fn handle_delete_confirm_action(
+        &mut self,
+        action: DeleteConfirmAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            DeleteConfirmAction::Cancel => {
+                self.delete_modal = None;
+                self.focus(window, cx);
+                cx.notify();
+            }
+            DeleteConfirmAction::Confirm => {
+                self.confirm_delete_modal(window, cx);
+            }
+        }
+    }
+
+    pub(super) fn confirm_delete_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.delete_modal.take() else {
+            return;
+        };
+        let books = modal.books;
+        if books.is_empty() {
+            return;
+        }
+        let is_single = books.len() == 1;
+
+        self.is_running_batch_op = true;
+        self.mark_internal_fs_action();
+        let cache_dir = self.effective_cache_dir();
+
+        let prev_index = self.selected_index;
+        let selected_path_before = self.selected_book().map(|b| b.path.clone());
+
+        let mut deleted_paths: HashSet<PathBuf> = HashSet::new();
+        let mut failed_count = 0usize;
+        let mut last_error: Option<String> = None;
+
+        for book in &books {
+            match LibraryManager::delete_book_with_cache(
+                &book.path,
+                book.thumbnail_path.as_deref(),
+                Some(&cache_dir),
+            ) {
+                Ok(()) => {
+                    deleted_paths.insert(book.path.clone());
+                }
+                Err(e) => {
+                    failed_count += 1;
+                    last_error = Some(e.to_string());
+                }
+            }
+        }
+
+        self.mark_internal_fs_action();
+        self.is_running_batch_op = false;
+
+        if !deleted_paths.is_empty() {
+            let deleted_selected = selected_path_before
+                .as_ref()
+                .is_some_and(|p| deleted_paths.contains(p));
+            for p in &deleted_paths {
+                self.thumbnails.remove(p);
+                self.failed_thumbs.remove(p);
+                self.queued_thumbs.remove(p);
+                self.queued_uncached.remove(p);
+                self.selected_paths.remove(p);
+            }
+            self.all_books.retain(|b| !deleted_paths.contains(&b.path));
+            if self.selected_paths.len() <= 1 {
+                self.selected_paths.clear();
+            }
+            if failed_count == 0 {
+                self.selection_anchor = None;
+            }
+            self.refresh_duplicates_if_active();
+            self.rebuild_filtered_indices(cx);
+            if deleted_selected {
+                self.selected_index = if self.filtered_indices.is_empty() {
+                    None
+                } else {
+                    prev_index.map(|i| i.min(self.filtered_indices.len() - 1))
+                };
+            }
+            self.status_text = i18n::fmt_book_count(
+                self.all_books.len(),
+                &format_thousands(self.all_books.len()),
+            );
+        }
+
+        if is_single {
+            if failed_count == 0 {
+                self.notify_toast(i18n::t().shelf_deleted_toast, false, window, cx);
+            } else {
+                let err = last_error.unwrap_or_default();
+                self.notify_toast(
+                    format!("{}: {}", i18n::t().shelf_delete_failed_prefix, err),
+                    true,
+                    window,
+                    cx,
+                );
+            }
+        } else {
+            self.notify_toast(
+                i18n::fmt_batch_deleted_toast(deleted_paths.len(), failed_count),
+                failed_count > 0 && deleted_paths.is_empty(),
+                window,
+                cx,
+            );
+        }
+
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_batch_rename_modal(
+        &mut self,
+        selected_books: Vec<MangaBookItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if selected_books.is_empty() {
+            return;
+        }
+        if selected_books.len() == 1 {
+            if let Some(book) = selected_books.into_iter().next() {
+                self.open_rename_modal(book, window, cx);
+            }
+            return;
+        }
+
+        let theme = self.theme;
         let s = i18n::t();
-        self.confirm_modal = Some(ConfirmModalState {
-            title: s.shelf_delete_title.into(),
-            message: i18n::fmt_delete_confirm_message(&name).into(),
-            confirm_label: s.shelf_delete_confirm.into(),
-            cancel_label: s.cancel.into(),
-            is_danger: true,
-            focused_button: ConfirmModalState::default_focus(true),
-            on_confirm: Arc::new(move |window, cx| {
-                self_entity.update(cx, |view, cx| {
-                    view.confirm_modal = None;
-                    view.mark_internal_fs_action();
-                    let cache_dir = view.effective_cache_dir();
-                    match LibraryManager::delete_book_with_cache(
-                        &target_path,
-                        thumb_path.as_deref(),
-                        Some(&cache_dir),
-                    ) {
-                        Ok(()) => {
-                            view.mark_internal_fs_action();
-                            view.thumbnails.remove(&target_path);
-                            view.failed_thumbs.remove(&target_path);
-                            view.queued_thumbs.remove(&target_path);
-                            view.queued_uncached.remove(&target_path);
-                            let prev_index = view.selected_index;
-                            let deleted_selected = view
-                                .selected_book()
-                                .is_some_and(|b| b.path == target_path);
-                            view.all_books.retain(|b| b.path != target_path);
-                            view.refresh_duplicates_if_active();
-                            view.rebuild_filtered_indices(cx);
-                            if deleted_selected {
-                                view.selected_index = if view.filtered_indices.is_empty() {
-                                    None
-                                } else {
-                                    prev_index.map(|i| i.min(view.filtered_indices.len() - 1))
-                                };
-                            }
-                            view.status_text = i18n::fmt_book_count(
-                                view.all_books.len(),
-                                &format_thousands(view.all_books.len()),
-                            );
-                            view.notify_toast(i18n::t().shelf_deleted_toast, false, window, cx);
-                            view.focus(window, cx);
-                            cx.notify();
+
+        let make_input = |placeholder: &'static str, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut ti = TextInput::new(cx, placeholder);
+                ti.set_theme(theme);
+                ti
+            })
+        };
+
+        let find_input = make_input(s.shelf_batch_rename_find_placeholder, cx);
+        let replace_input = make_input(s.shelf_batch_rename_replace_placeholder, cx);
+        let prefix_input = make_input(s.shelf_batch_rename_prefix_placeholder, cx);
+        let suffix_input = make_input(s.shelf_batch_rename_suffix_placeholder, cx);
+        let common_replace_input =
+            make_input(s.shelf_batch_rename_common_replace_placeholder, cx);
+
+        let mut subs = Vec::new();
+        for inp in [
+            &find_input,
+            &replace_input,
+            &prefix_input,
+            &suffix_input,
+            &common_replace_input,
+        ] {
+            let sub = cx.subscribe_in(inp, window, |view, _, ev: &TextInputEvent, w, cx| {
+                match ev {
+                    TextInputEvent::Changed => cx.notify(),
+                    TextInputEvent::Escaped => view.close_batch_rename_modal(w, cx),
+                    TextInputEvent::Submitted => {
+                        view.handle_batch_rename_action(BatchRenameAction::Confirm, w, cx);
+                    }
+                    _ => {}
+                }
+            });
+            subs.push(sub);
+        }
+
+        let common_tokens = collect_common_bracket_tokens(&selected_books);
+        let selected_common_token_idx = if common_tokens.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+
+        let focus_h = find_input.read(cx).focus_handle(cx);
+        window.focus(&focus_h, cx);
+
+        self.batch_rename_subs = subs;
+        self.batch_rename_modal = Some(BatchRenameModalState {
+            selected_books,
+            mode: BatchRenameMode::Replace,
+            find_input,
+            replace_input,
+            prefix_input,
+            suffix_input,
+            common_tokens,
+            selected_common_token_idx,
+            common_replace_input,
+        });
+        self.context_menu = None;
+        self.search_dropdown_open = false;
+        self.recent_dropdown_open = false;
+        self.sort_dropdown_open = false;
+        cx.notify();
+    }
+
+    pub(super) fn close_batch_rename_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.batch_rename_modal = None;
+        self.batch_rename_subs.clear();
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn handle_batch_rename_action(
+        &mut self,
+        action: BatchRenameAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            BatchRenameAction::Cancel => {
+                self.close_batch_rename_modal(window, cx);
+            }
+            BatchRenameAction::SwitchMode(mode) => {
+                let focus_target = if let Some(bm) = &mut self.batch_rename_modal {
+                    bm.mode = mode;
+                    match mode {
+                        BatchRenameMode::Replace => Some(bm.find_input.read(cx).focus_handle(cx)),
+                        BatchRenameMode::Affix => Some(bm.prefix_input.read(cx).focus_handle(cx)),
+                        BatchRenameMode::CommonToken if !bm.common_tokens.is_empty() => {
+                            Some(bm.common_replace_input.read(cx).focus_handle(cx))
                         }
-                        Err(e) => {
-                            view.notify_toast(
-                                format!("{}: {}", i18n::t().shelf_delete_failed_prefix, e),
-                                true,
-                                window,
-                                cx,
-                            );
-                            view.focus(window, cx);
-                            cx.notify();
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(h) = focus_target {
+                    window.focus(&h, cx);
+                }
+                cx.notify();
+            }
+            BatchRenameAction::SelectCommonToken(idx) => {
+                if let Some(bm) = &mut self.batch_rename_modal {
+                    if idx < bm.common_tokens.len() {
+                        bm.selected_common_token_idx = Some(idx);
+                    }
+                }
+                cx.notify();
+            }
+            BatchRenameAction::Confirm => {
+                let preview = {
+                    let Some(bm) = self.batch_rename_modal.as_ref() else {
+                        return;
+                    };
+                    let params = bm.params(cx);
+                    build_batch_rename_preview(
+                        &bm.selected_books,
+                        &self.all_books,
+                        bm.mode,
+                        &params,
+                    )
+                };
+                if !preview.can_submit() {
+                    return;
+                }
+
+                let cache_dir = self.effective_cache_dir();
+                let ng = self.config_snapshot().ng_keywords;
+                let parser = BookNameParser::new(ng);
+
+                self.is_running_batch_op = true;
+                self.mark_internal_fs_action();
+                let outcome = apply_batch_rename(&preview, &cache_dir, &parser);
+                self.mark_internal_fs_action();
+                self.is_running_batch_op = false;
+
+                let renamed_count = outcome.renamed.len();
+                let failed_count = outcome.failed.len();
+
+                if renamed_count > 0 {
+                    let mut new_selected_paths = HashSet::new();
+                    for (old_path, updated_item) in outcome.renamed {
+                        let new_path = updated_item.path.clone();
+                        self.thumbnails.rename_key(&old_path, new_path.clone());
+                        self.failed_thumbs.remove(&old_path);
+                        self.queued_thumbs.remove(&old_path);
+                        self.queued_uncached.remove(&old_path);
+                        self.selected_paths.remove(&old_path);
+                        new_selected_paths.insert(new_path.clone());
+                        if let Some(slot) = self.all_books.iter_mut().find(|b| b.path == old_path) {
+                            *slot = updated_item;
                         }
                     }
-                });
-            }),
-        });
-        cx.notify();
+                    let sort_order = self.current_sort_order();
+                    LibraryManager::sort_books(&mut self.all_books, sort_order);
+                    self.refresh_duplicates_if_active();
+                    self.rebuild_filtered_indices(cx);
+                    // 複数選択状態も新パスへ追従させる
+                    for p in &new_selected_paths {
+                        self.selected_paths.insert(p.clone());
+                    }
+                    if self.selected_paths.len() <= 1 {
+                        self.selected_paths.clear();
+                    }
+                    if self.pregen_modal.is_none() {
+                        self.resume_thumbnail_batch_if_needed();
+                    }
+                }
+
+                self.batch_rename_modal = None;
+                self.batch_rename_subs.clear();
+                self.focus(window, cx);
+                self.notify_toast(
+                    i18n::fmt_batch_renamed_toast(renamed_count, failed_count),
+                    failed_count > 0 && renamed_count == 0,
+                    window,
+                    cx,
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn request_delete_book(&mut self, book: MangaBookItem, cx: &mut Context<Self>) {
+        self.request_batch_delete_books(vec![book], cx);
     }
 
     pub fn handle_external_paths(
@@ -953,6 +1229,20 @@ impl ShelfView {
             ContextMenuAction::RenameBook(book) => {
                 self.context_menu = None;
                 self.open_rename_modal(book, window, cx);
+            }
+            ContextMenuAction::BatchRename => {
+                self.context_menu = None;
+                let selected = self.effective_selected_books();
+                self.open_batch_rename_modal(selected, window, cx);
+            }
+            ContextMenuAction::BatchDelete => {
+                self.context_menu = None;
+                let selected = self.effective_selected_books();
+                self.request_batch_delete_books(selected, cx);
+            }
+            ContextMenuAction::ClearSelection => {
+                self.context_menu = None;
+                self.clear_multi_selection(cx);
             }
             ContextMenuAction::RevealInExplorer(path) => {
                 self.context_menu = None;

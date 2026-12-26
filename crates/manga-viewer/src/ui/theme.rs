@@ -3,6 +3,14 @@ use manga_core::{ThemeMode, WindowMaterial};
 
 use crate::platform::windows::{detect_system_dark_mode, is_mica_supported};
 
+/// RGB 値（`0x00RRGGBB`）の相対輝度から、明背景（暗色テキストが適切）かどうかを判定する
+pub fn is_light_rgb(color: u32) -> bool {
+    let r = ((color >> 16) & 0xff) as f32;
+    let g = ((color >> 8) & 0xff) as f32;
+    let b = (color & 0xff) as f32;
+    0.299 * r + 0.587 * g + 0.114 * b >= 140.0
+}
+
 /// `WindowMaterial` を GPUI の `WindowBackgroundAppearance` へ変換する
 pub fn to_gpui_background(material: WindowMaterial, supported: bool) -> WindowBackgroundAppearance {
     if !supported {
@@ -271,7 +279,17 @@ mod tests {
     use gpui::WindowBackgroundAppearance;
     use manga_core::{ThemeMode, WindowMaterial};
 
-    use super::{to_gpui_background, ThemeTokens};
+    use super::{is_light_rgb, to_gpui_background, ThemeTokens};
+
+    #[test]
+    fn detects_light_rgb_luminance() {
+        assert!(!is_light_rgb(0x000000));
+        assert!(!is_light_rgb(0x18181b));
+        assert!(!is_light_rgb(0x404040));
+        assert!(is_light_rgb(0xcccccc));
+        assert!(is_light_rgb(0xf8fafc));
+        assert!(is_light_rgb(0xffffff));
+    }
 
     #[test]
     fn maps_window_material_to_gpui_background() {
