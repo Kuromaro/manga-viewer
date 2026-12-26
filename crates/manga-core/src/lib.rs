@@ -35,6 +35,7 @@ pub mod watcher;
 
 pub use archive::{
     get_image_dimension_from_bytes, ArchiveImageEntry, FastInspectResult, MangaArchive, MediaType,
+    PageDecodeTiming,
     SupportedFormat, UgoiraFrame, UgoiraMetadata, MAX_ENTRY_UNCOMPRESSED_SIZE, MAX_IMAGE_DIMENSION,
     MAX_IMAGE_PIXELS,
 };

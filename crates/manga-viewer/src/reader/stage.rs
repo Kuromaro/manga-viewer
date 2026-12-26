@@ -54,6 +54,26 @@ impl ReaderView {
         }
     }
 
+    pub(super) fn render_spread_exact_media(
+        &mut self,
+        page_idx: usize,
+        w: f32,
+        h: f32,
+    ) -> AnyElement {
+        if self.video_page_idx == Some(page_idx) {
+            if let Some(frame) = self.video_frame.clone() {
+                return frame.render_sized(w, h, ObjectFit::Fill);
+            }
+            return self.render_loading_or_video_msg(page_idx, true);
+        }
+
+        if let Some(frame) = self.page_cache.get(&page_idx).cloned() {
+            frame.render_sized(w, h, ObjectFit::Fill)
+        } else {
+            self.render_loading_or_video_msg(page_idx, false)
+        }
+    }
+
     pub(super) fn render_spread_half_media(
         &mut self,
         page_idx: usize,

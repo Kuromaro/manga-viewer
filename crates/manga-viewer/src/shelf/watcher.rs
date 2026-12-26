@@ -177,6 +177,9 @@ impl ShelfView {
                 changed = true;
             }
         }
+        if changed {
+            self.report_thumb_cache_perf();
+        }
 
         let prev_selected_path = self
             .selected_index
@@ -199,6 +202,7 @@ impl ShelfView {
                 continue;
             }
             self.thumbnails.remove(&p);
+            self.report_thumb_cache_perf();
             self.failed_thumbs.remove(&p);
             self.queued_thumbs.remove(&p);
             self.queued_uncached.remove(&p);

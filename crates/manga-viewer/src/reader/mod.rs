@@ -26,8 +26,8 @@ use crate::input_bindings::{
 use crate::media::ugoira_player::{AdvanceOutcome, UgoiraEvent, UgoiraPlayerState};
 use crate::media::wmf_player::{VideoFrameEvent, WmfVideoPlayer};
 use crate::reader::hud::{
-    compute_dummy_blank_size, compute_narrow_right_page_frame, fit_size_in_stage,
-    format_spread_current_page_text, render_bottom_island_hud, render_top_bar,
+    compute_dummy_blank_size, compute_narrow_right_page_frame, compute_paired_spread_sizes,
+    fit_size_in_stage, format_spread_current_page_text, render_bottom_island_hud, render_top_bar,
     resolve_cover_menu_options, resolve_step_next_page_state, rtl_scrubber_target_page,
     BottomHudProps, HudAction, HudButtonId, TopBarProps,
 };
@@ -38,9 +38,9 @@ use crate::ui::theme::{is_light_rgb, ThemeTokens};
 const PREFETCH_AHEAD: usize = 6;
 const PREFETCH_BEHIND: usize = 2;
 const PREFETCH_WORKER_COUNT: usize = 4;
-const PAGE_CACHE_LIMIT: usize = 24;
-/// リーダーのページキャッシュ推定バイト予算上限（512 MiB: 物理縮小後サイズで WQHD/4K 見開き 24 枚を安全保持）
-const PAGE_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const PAGE_CACHE_LIMIT: usize = 16;
+/// リーダーのページキャッシュ推定バイト予算上限（256 MiB: 先読み 6+2 枚＋見開き 8 スプレッド分を安全保持）
+const PAGE_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const HUD_EDGE_ZONE_PX: f32 = 76.0;
 const KEY_REPEAT_THROTTLE_MS: u64 = 85;
 const WHEEL_COOLDOWN_MS: u64 = 75;
@@ -121,7 +121,9 @@ pub(super) fn is_cached_frame_fresh_for_box(
     }
     if let (Some(orig), Some(actual)) = (orig_dim, cached.dimensions()) {
         if orig.width > 0 && orig.height > 0 {
-            return actual == expected_fitted_dimensions(orig, desired_box);
+            let expected = expected_fitted_dimensions(orig, desired_box);
+            // 期待寸法以上の解像度で保持済みなら、縮小方向のためだけの再デコードを回避する
+            return actual.0 >= expected.0 && actual.1 >= expected.1;
         }
     }
     false
@@ -280,6 +282,350 @@ enum PageLoadOutcome {
     Skipped,
 }
 
+struct OpenBookJob {
+    req_id: u64,
+    path: PathBuf,
+    cache_dir: PathBuf,
+    default_view_mode: ViewMode,
+    auto_left_second: bool,
+    target_box: Option<(u32, u32)>,
+    enqueued_at: Instant,
+}
+
+type OpenBookPayload = (
+    Arc<MangaArchive>,
+    Option<manga_core::store::BookSettings>,
+    Option<(VisualFrame, ImageDimension, Option<(u32, u32)>)>,
+);
+
+struct OpenBookOutcome {
+    req_id: u64,
+    path: PathBuf,
+    default_view_mode: ViewMode,
+    auto_left_second: bool,
+    result: Result<OpenBookPayload, manga_core::CoreError>,
+}
+
+struct OpenBookQueueState {
+    pending: Option<OpenBookJob>,
+    in_flight_path: Option<PathBuf>,
+    closed: bool,
+}
+
+/// 書籍オープン要求を専用単一スレッドで直列実行し、常に最新 1 件だけを保持する latest-wins キュー。
+/// 高速切替時の `MangaArchive::open` 多重並列による HDD スラッシングを防ぐ。
+struct OpenBookQueue {
+    state: Arc<(std::sync::Mutex<OpenBookQueueState>, std::sync::Condvar)>,
+    #[cfg(test)]
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[inline]
+fn should_suppress_duplicate_open(
+    is_opening_book: bool,
+    latest_target_path: Option<&Path>,
+    requested_path: &Path,
+) -> bool {
+    is_opening_book && latest_target_path == Some(requested_path)
+}
+
+/// 各境界で `open_req_bg != req_id` を検査し、陳腐化時は後続処理をスキップして即破棄する。
+fn execute_open_steps<A, S, D, F, E>(
+    req_id: u64,
+    open_req_bg: &AtomicU64,
+    open_fn: impl FnOnce() -> Result<A, E>,
+    load_settings_fn: impl FnOnce(&A) -> S,
+    decode_first_fn: impl FnOnce(&A) -> Option<D>,
+    build_frame_fn: impl FnOnce(D) -> Option<F>,
+) -> Option<Result<(A, S, Option<F>), E>> {
+    if open_req_bg.load(Ordering::SeqCst) != req_id {
+        return None;
+    }
+    let archive = match open_fn() {
+        Ok(a) => a,
+        Err(e) => {
+            if open_req_bg.load(Ordering::SeqCst) != req_id {
+                return None;
+            }
+            return Some(Err(e));
+        }
+    };
+    if open_req_bg.load(Ordering::SeqCst) != req_id {
+        drop(archive);
+        return None;
+    }
+    let settings = load_settings_fn(&archive);
+    if open_req_bg.load(Ordering::SeqCst) != req_id {
+        drop(archive);
+        return None;
+    }
+    let first = decode_first_fn(&archive).and_then(|img| {
+        if open_req_bg.load(Ordering::SeqCst) != req_id {
+            drop(img);
+            return None;
+        }
+        let frame = build_frame_fn(img)?;
+        if open_req_bg.load(Ordering::SeqCst) != req_id {
+            drop(frame);
+            return None;
+        }
+        Some(frame)
+    });
+    if open_req_bg.load(Ordering::SeqCst) != req_id {
+        drop(first);
+        drop(archive);
+        return None;
+    }
+    Some(Ok((archive, settings, first)))
+}
+
+fn record_open_book_skipped(job: &OpenBookJob, queue_wait_ms: f64, reason: &'static str) {
+    #[cfg(feature = "perf-log")]
+    {
+        let ext = crate::platform::perf_log::safe_ext(&job.path);
+        crate::platform::perf_log::record_event(
+            "archive_open_skipped",
+            &format!(
+                "{{\"req_id\":{},\"ext\":\"{ext}\",\"queue_wait_ms\":{queue_wait_ms:.3},\"reason\":\"{reason}\"}}",
+                job.req_id
+            ),
+        );
+    }
+    #[cfg(not(feature = "perf-log"))]
+    {
+        let _ = (job, queue_wait_ms, reason);
+    }
+}
+
+fn run_open_book_job(
+    job: OpenBookJob,
+    queue_wait_ms: f64,
+    open_req_bg: &AtomicU64,
+    tx: &flume::Sender<OpenBookOutcome>,
+) {
+    if open_req_bg.load(Ordering::SeqCst) != job.req_id {
+        record_open_book_skipped(&job, queue_wait_ms, "stale_before_open");
+        return;
+    }
+
+    let path = job.path.clone();
+    let cache_dir = job.cache_dir.clone();
+    let target_box = job.target_box;
+    let req_id = job.req_id;
+    #[cfg(feature = "perf-log")]
+    let ext_for_log = crate::platform::perf_log::safe_ext(&path);
+
+    let outcome = execute_open_steps(
+        req_id,
+        open_req_bg,
+        || {
+            #[cfg(feature = "perf-log")]
+            let _perf_open_t0 = Instant::now();
+            let res = MangaArchive::open(&path).map(Arc::new);
+            #[cfg(feature = "perf-log")]
+            {
+                let superseded = open_req_bg.load(Ordering::SeqCst) != req_id;
+                let size_mb = std::fs::metadata(&path)
+                    .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+                    .unwrap_or(0.0);
+                match &res {
+                    Ok(archive) => {
+                        crate::platform::perf_log::record_span(
+                            "archive_open",
+                            _perf_open_t0.elapsed(),
+                            &format!(
+                                "{{\"ext\":\"{ext_for_log}\",\"size_mb\":{size_mb:.2},\"pages\":{},\"req_id\":{req_id},\"queue_wait_ms\":{queue_wait_ms:.3},\"superseded\":{superseded}}}",
+                                archive.page_count()
+                            ),
+                        );
+                    }
+                    Err(_) => {
+                        crate::platform::perf_log::record_span(
+                            "archive_open",
+                            _perf_open_t0.elapsed(),
+                            &format!(
+                                "{{\"ext\":\"{ext_for_log}\",\"size_mb\":{size_mb:.2},\"pages\":0,\"req_id\":{req_id},\"queue_wait_ms\":{queue_wait_ms:.3},\"superseded\":{superseded},\"err\":true}}"
+                            ),
+                        );
+                    }
+                }
+            }
+            res
+        },
+        |_| load_book_settings_from_store(&cache_dir, &path),
+        |archive| {
+            if archive.ugoira_metadata().is_some()
+                || archive.page_count() == 0
+                || archive
+                    .entries()
+                    .first()
+                    .is_some_and(|e| is_video_entry(&e.name))
+            {
+                return None;
+            }
+            #[cfg(feature = "perf-log")]
+            let _perf_p0_t0 = Instant::now();
+            let decoded_res = archive.decode_page(0);
+            #[cfg(feature = "perf-log")]
+            {
+                let superseded = open_req_bg.load(Ordering::SeqCst) != req_id;
+                let err_suffix = if decoded_res.is_err() {
+                    ",\"err\":true"
+                } else {
+                    ""
+                };
+                crate::platform::perf_log::record_span(
+                    "first_page_decode",
+                    _perf_p0_t0.elapsed(),
+                    &format!(
+                        "{{\"req_id\":{req_id},\"ext\":\"{ext_for_log}\",\"superseded\":{superseded}{err_suffix}}}"
+                    ),
+                );
+            }
+            decoded_res.ok()
+        },
+        |dyn_img| {
+            let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
+            Some((
+                dynamic_image_to_visual_frame(dyn_img, target_box),
+                dim,
+                target_box,
+            ))
+        },
+    );
+
+    if let Some(result) = outcome {
+        let _ = tx.send(OpenBookOutcome {
+            req_id,
+            path: job.path,
+            default_view_mode: job.default_view_mode,
+            auto_left_second: job.auto_left_second,
+            result,
+        });
+    }
+}
+
+impl OpenBookQueue {
+    fn spawn(open_req_bg: Arc<AtomicU64>, tx: flume::Sender<OpenBookOutcome>) -> Self {
+        Self::spawn_with_executor(move |job, queue_wait_ms| {
+            run_open_book_job(job, queue_wait_ms, &open_req_bg, &tx);
+        })
+    }
+
+    fn spawn_with_executor(mut executor: impl FnMut(OpenBookJob, f64) + Send + 'static) -> Self {
+        let state = Arc::new((
+            std::sync::Mutex::new(OpenBookQueueState {
+                pending: None,
+                in_flight_path: None,
+                closed: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        #[cfg_attr(not(test), allow(unused_variables))]
+        let handle = std::thread::Builder::new()
+            .name("open-book".to_string())
+            .spawn(move || {
+                while let Some((job, queue_wait_ms)) = Self::pop_from(&worker_state) {
+                    executor(job, queue_wait_ms);
+                    Self::finish_in(&worker_state);
+                }
+            })
+            .expect("open-book ワーカースレッドの起動に失敗しました");
+        Self {
+            state,
+            #[cfg(test)]
+            worker: Some(handle),
+        }
+    }
+
+    fn pop_from(
+        state: &(std::sync::Mutex<OpenBookQueueState>, std::sync::Condvar),
+    ) -> Option<(OpenBookJob, f64)> {
+        let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if guard.closed {
+                return None;
+            }
+            if let Some(job) = guard.pending.take() {
+                let wait_ms = job.enqueued_at.elapsed().as_secs_f64() * 1000.0;
+                guard.in_flight_path = Some(job.path.clone());
+                return Some((job, wait_ms));
+            }
+            guard = state.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn finish_in(state: &(std::sync::Mutex<OpenBookQueueState>, std::sync::Condvar)) {
+        let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.in_flight_path = None;
+    }
+
+    /// 待機スロットを最新ジョブで上書きする。上書きされた旧ジョブは破棄する。
+    fn enqueue(&self, job: OpenBookJob) {
+        let superseded = {
+            let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return;
+            }
+            let prev = guard.pending.replace(job);
+            self.state.1.notify_one();
+            prev
+        };
+        if let Some(prev) = superseded {
+            let wait_ms = prev.enqueued_at.elapsed().as_secs_f64() * 1000.0;
+            record_open_book_skipped(&prev, wait_ms, "superseded_pending");
+            drop(prev);
+        }
+    }
+
+    /// 最新の要求対象パス（待機中ジョブ優先、なければ実行中ジョブ）を返す。
+    fn latest_target_path(&self) -> Option<PathBuf> {
+        let guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .pending
+            .as_ref()
+            .map(|j| j.path.clone())
+            .or_else(|| guard.in_flight_path.clone())
+    }
+
+    /// 未着手の待機中オープン要求のみ破棄する（本を閉じて本棚へ戻る際に使用）。
+    fn clear_pending(&self) {
+        let dropped = {
+            let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending.take()
+        };
+        if let Some(prev) = dropped {
+            let wait_ms = prev.enqueued_at.elapsed().as_secs_f64() * 1000.0;
+            record_open_book_skipped(&prev, wait_ms, "cancelled");
+            drop(prev);
+        }
+    }
+
+    /// キューを閉じて待機ジョブを解放し、ワーカースレッドを終了させる（非ブロッキング）。
+    fn close(&self) {
+        let dropped = {
+            let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            let prev = guard.pending.take();
+            self.state.1.notify_all();
+            prev
+        };
+        drop(dropped);
+    }
+
+    #[cfg(test)]
+    fn take_worker(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.worker.take()
+    }
+}
+
+impl Drop for OpenBookQueue {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 fn retain_page_cache_by_distance(
     cache: &mut HashMap<usize, VisualFrame>,
     gc: &TextureGcQueue,
@@ -365,6 +711,8 @@ pub struct ReaderView {
     generation: Arc<AtomicU64>,
     open_req_gen: Arc<AtomicU64>,
     is_opening_book: bool,
+    opening_path: Option<PathBuf>,
+    open_book_queue: OpenBookQueue,
     prefetch_queue: PrefetchQueue,
     front_matter_cancel: Option<Arc<AtomicBool>>,
     dimension_scan_cancel: Option<Arc<AtomicBool>>,
@@ -427,11 +775,13 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> Self {
         let (page_tx, page_rx) = flume::unbounded::<PageLoadResult>();
+        let (open_tx, open_rx) = flume::unbounded::<OpenBookOutcome>();
         let prefetch_queue = PrefetchQueue::new();
         let (ugoira_tx, ugoira_rx) = flume::unbounded::<UgoiraEvent>();
         let (video_tx, video_rx) = flume::bounded::<VideoFrameEvent>(2);
         let generation = Arc::new(AtomicU64::new(0));
         let open_req_gen = Arc::new(AtomicU64::new(0));
+        let open_book_queue = OpenBookQueue::spawn(Arc::clone(&open_req_gen), open_tx);
         let ugoira_anim_gen = Arc::new(AtomicU64::new(0));
         let cursor_hide_deadline = Arc::new(Mutex::new(None));
         let cursor_hide_running = Arc::new(AtomicBool::new(false));
@@ -454,7 +804,10 @@ impl ReaderView {
                         }
                         continue;
                     }
+                    #[cfg(not(feature = "perf-log"))]
                     let mut decoded = job.archive.decode_page(job.page_idx);
+                    #[cfg(feature = "perf-log")]
+                    let mut decoded = job.archive.decode_page_timed(job.page_idx);
                     if decoded.is_err()
                         && gen_ref.load(Ordering::SeqCst) == job.gen_id
                         && queue.is_job_relevant(job.gen_id, job.page_idx)
@@ -463,7 +816,14 @@ impl ReaderView {
                         if gen_ref.load(Ordering::SeqCst) == job.gen_id
                             && queue.is_job_relevant(job.gen_id, job.page_idx)
                         {
-                            decoded = job.archive.decode_page(job.page_idx);
+                            #[cfg(not(feature = "perf-log"))]
+                            {
+                                decoded = job.archive.decode_page(job.page_idx);
+                            }
+                            #[cfg(feature = "perf-log")]
+                            {
+                                decoded = job.archive.decode_page_timed(job.page_idx);
+                            }
                         }
                     }
                     // デコード完了後・縮小処理前に世代・アクティブターゲットを再確認する
@@ -478,9 +838,55 @@ impl ReaderView {
                         continue;
                     }
                     let outcome = match decoded {
+                        #[cfg(not(feature = "perf-log"))]
                         Ok(dyn_img) => {
                             let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
                             let render_img = dynamic_image_to_visual_frame(dyn_img, job.target_box);
+                            if gen_ref.load(Ordering::SeqCst) != job.gen_id
+                                || !queue.is_gen_current(job.gen_id)
+                            {
+                                drop(render_img);
+                                queue.finish_job(job.gen_id, job.page_idx);
+                                continue;
+                            }
+                            PageLoadOutcome::Loaded(render_img, Some(dim), job.target_box)
+                        }
+                        #[cfg(feature = "perf-log")]
+                        Ok((dyn_img, timing)) => {
+                            let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
+                            let _perf_rs_t0 = Instant::now();
+                            let render_img = dynamic_image_to_visual_frame(dyn_img, job.target_box);
+                            let _perf_rs_ms = _perf_rs_t0.elapsed().as_secs_f64() * 1000.0;
+                            let _perf_total_ms =
+                                timing.extract_ms + timing.decode_ms + _perf_rs_ms;
+                            let _perf_detail = match timing.webp_decoder {
+                                Some(wd) => format!(
+                                    "{{\"page\":{},\"w\":{},\"h\":{},\"extract_ms\":{:.3},\"decode_ms\":{:.3},\"resize_ms\":{:.3},\"img_fmt\":\"{}\",\"webp_decoder\":\"{}\"}}",
+                                    job.page_idx,
+                                    dim.width,
+                                    dim.height,
+                                    timing.extract_ms,
+                                    timing.decode_ms,
+                                    _perf_rs_ms,
+                                    timing.img_fmt,
+                                    wd
+                                ),
+                                None => format!(
+                                    "{{\"page\":{},\"w\":{},\"h\":{},\"extract_ms\":{:.3},\"decode_ms\":{:.3},\"resize_ms\":{:.3},\"img_fmt\":\"{}\"}}",
+                                    job.page_idx,
+                                    dim.width,
+                                    dim.height,
+                                    timing.extract_ms,
+                                    timing.decode_ms,
+                                    _perf_rs_ms,
+                                    timing.img_fmt
+                                ),
+                            };
+                            crate::platform::perf_log::record_span(
+                                "page_load",
+                                Duration::from_secs_f64(_perf_total_ms / 1000.0),
+                                &_perf_detail,
+                            );
                             if gen_ref.load(Ordering::SeqCst) != job.gen_id
                                 || !queue.is_gen_current(job.gen_id)
                             {
@@ -536,20 +942,6 @@ impl ReaderView {
                                     let orig_dim = dim_opt.or_else(|| {
                                         view.dimensions.get(page_idx).copied().flatten()
                                     });
-                                    let target_box_matches = is_cached_frame_fresh_for_box(
-                                        &img,
-                                        target_box,
-                                        orig_dim,
-                                        view.target_box_for_page(page_idx),
-                                    );
-                                    if let Some(prev) = view.page_cache.insert(page_idx, img) {
-                                        prev.retire(&view.gc);
-                                    }
-                                    view.page_cache_phys_size.insert(page_idx, target_box);
-                                    cache_inserted = true;
-                                    if in_current {
-                                        needs_notify = true;
-                                    }
                                     if let Some(dim) = dim_opt {
                                         view.record_fallback_dimension(dim);
                                         if let Some(slot) = view.dimensions.get_mut(page_idx) {
@@ -571,6 +963,20 @@ impl ReaderView {
                                             }
                                         }
                                     }
+                                    let target_box_matches = is_cached_frame_fresh_for_box(
+                                        &img,
+                                        target_box,
+                                        orig_dim,
+                                        view.target_box_for_page(page_idx),
+                                    );
+                                    if let Some(prev) = view.page_cache.insert(page_idx, img) {
+                                        prev.retire(&view.gc);
+                                    }
+                                    view.page_cache_phys_size.insert(page_idx, target_box);
+                                    cache_inserted = true;
+                                    if in_current {
+                                        needs_notify = true;
+                                    }
                                     if !target_box_matches
                                         && view.prefetch_queue.is_job_relevant(gen_id, page_idx)
                                     {
@@ -591,7 +997,10 @@ impl ReaderView {
                                     }
                                 }
                                 PageLoadOutcome::Skipped => {
-                                    if in_current && !view.page_cache.contains_key(&page_idx) {
+                                    if !view.is_opening_book
+                                        && in_current
+                                        && !view.page_cache.contains_key(&page_idx)
+                                    {
                                         needs_resync = true;
                                         needs_notify = true;
                                     }
@@ -616,6 +1025,7 @@ impl ReaderView {
                             );
                             view.page_cache_phys_size
                                 .retain(|&p, _| view.page_cache.contains_key(&p));
+                            view.report_page_cache_perf();
                         }
                         if needs_resync {
                             view.sync_media_or_prefetch();
@@ -782,6 +1192,129 @@ impl ReaderView {
         })
         .detach();
 
+        // 書籍オープン結果受信タスク（直列化キューからの完了反映・陳腐化結果の即破棄）
+        let open_req_ref = Arc::clone(&open_req_gen);
+        cx.spawn(async move |this, cx| {
+            while let Ok(outcome) = open_rx.recv_async().await {
+                let ok = this
+                    .update(cx, |view, cx| {
+                        let OpenBookOutcome {
+                            req_id,
+                            path,
+                            default_view_mode,
+                            auto_left_second,
+                            result,
+                        } = outcome;
+                        if open_req_ref.load(Ordering::SeqCst) != req_id {
+                            if let Ok((_, _, Some((img, _, _)))) = result {
+                                img.retire(&view.gc);
+                            }
+                            return;
+                        }
+                        view.is_opening_book = false;
+                        view.opening_path = None;
+                        match result {
+                            Ok((archive, saved_opt, first_page_opt)) => {
+                                #[cfg(feature = "perf-log")]
+                                crate::platform::perf_log::set_view(2);
+                                view.release_active_resources(false);
+                                let gen_id = view.generation.load(Ordering::SeqCst);
+                                view.cached_book_title = Self::format_book_title(&path);
+                                view.book_path = Some(path);
+                                let total = archive.page_count();
+                                view.total_pages = total;
+                                view.dimensions = vec![None; total];
+                                view.video_pages = archive
+                                    .entries()
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, e)| {
+                                        if is_video_entry(&e.name) {
+                                            Some(i)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect();
+                                view.view_mode = saved_opt
+                                    .as_ref()
+                                    .and_then(|s| s.view_mode)
+                                    .unwrap_or(default_view_mode);
+                                let has_saved_front_matter =
+                                    saved_opt.as_ref().and_then(|s| s.front_matter).is_some();
+                                view.front_matter =
+                                    saved_opt.as_ref().and_then(|s| s.front_matter).or(
+                                        if !auto_left_second {
+                                            Some(FrontMatterSpec {
+                                                body_start: 2,
+                                                pair_prev_with_body: true,
+                                            })
+                                        } else {
+                                            None
+                                        },
+                                    );
+                                view.is_manual_offset_adjusted = has_saved_front_matter;
+                                view.anchor_page = None;
+                                view.archive = Some(Arc::clone(&archive));
+                                view.status_message = None;
+
+                                if let Some((img0, dim0, box0)) = first_page_opt {
+                                    view.record_fallback_dimension(dim0);
+                                    if let Some(slot) = view.dimensions.get_mut(0) {
+                                        *slot = Some(dim0);
+                                    }
+                                    if let Some(prev) = view.page_cache.insert(0, img0) {
+                                        prev.retire(&view.gc);
+                                    }
+                                    view.page_cache_phys_size.insert(0, box0);
+                                    view.report_page_cache_perf();
+                                }
+
+                                if archive.ugoira_metadata().is_some() {
+                                    if let Some(meta) = archive.ugoira_metadata().cloned() {
+                                        let ugoira_box = view.current_stage_target_box();
+                                        view.ugoira_state = Some(UgoiraPlayerState::new_loading(
+                                            gen_id,
+                                            Arc::clone(&archive),
+                                            meta,
+                                            ugoira_box,
+                                            view.ugoira_tx.clone(),
+                                        ));
+                                    }
+                                    cx.notify();
+                                    return;
+                                }
+
+                                view.recompute_spreads();
+                                view.sync_media_or_prefetch();
+                                view.spawn_dimension_scan(gen_id, req_id, Arc::clone(&archive), cx);
+
+                                if auto_left_second && view.front_matter.is_none() && total >= 2 {
+                                    view.spawn_front_matter_detection(gen_id, archive, cx);
+                                }
+                            }
+                            Err(e) => {
+                                view.emit_event(
+                                    ReaderEvent::OpenFailed(format!(
+                                        "{}: {}",
+                                        i18n::t().reader_open_failed_prefix,
+                                        i18n::format_core_error(&e)
+                                    )),
+                                    cx,
+                                );
+                                view.resume_background_scans_if_needed(req_id, cx);
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let reader_bg_rgb = {
             let mgr = config_manager.lock();
             let cfg = mgr.config();
@@ -820,6 +1353,8 @@ impl ReaderView {
             generation,
             open_req_gen,
             is_opening_book: false,
+            opening_path: None,
+            open_book_queue,
             prefetch_queue,
             front_matter_cancel: None,
             dimension_scan_cancel: None,
@@ -947,12 +1482,27 @@ impl ReaderView {
     }
 
     pub fn open_book(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        // オープン進行中に同じ最新ターゲットパスが再度届いた場合のみ重複投入を抑止する。
+        // ワーカー完了 (finish_in) 直後から UI 側の open_rx 受信までの隙間も opening_path で補う。
+        let latest_target = self
+            .open_book_queue
+            .latest_target_path()
+            .or_else(|| self.opening_path.clone());
+        if should_suppress_duplicate_open(
+            self.is_opening_book,
+            latest_target.as_deref(),
+            &path,
+        ) {
+            return;
+        }
+
         let has_prev_content = self.archive.is_some()
             || self.ugoira_state.is_some()
             || self.video_frame.is_some();
 
         self.is_reader_active.store(true, Ordering::SeqCst);
         self.is_opening_book = true;
+        self.opening_path = Some(path.clone());
         self.is_scrubbing = false;
         self.scrubber_hovered = false;
 
@@ -963,9 +1513,15 @@ impl ReaderView {
             self.book_path = Some(path.clone());
             self.status_message = Some(i18n::t().reader_opening_book.to_string());
         } else {
-            // 新本オープン中は旧本の待機中先読みジョブを即解放し、帯域・メモリ競合を抑える
+            // 新本オープン中は旧本の待機中先読み・寸法スキャン・前付け判定を即キャンセルして I/O 競合を抑える
             for dropped in self.prefetch_queue.clear_pending_only() {
                 self.loading_pages.remove(&dropped);
+            }
+            if let Some(cancel) = self.dimension_scan_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(cancel) = self.front_matter_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
             }
         }
         self.show_top_hud = false;
@@ -987,137 +1543,45 @@ impl ReaderView {
             )
         };
 
-        let open_req_ref = Arc::clone(&self.open_req_gen);
-        let open_req_bg = Arc::clone(&self.open_req_gen);
-        let open_target_box = self.current_stage_target_box();
-        let path_bg = path.clone();
-        cx.spawn(async move |this, cx| {
-            let open_res = cx
-                .background_executor()
-                .spawn(async move {
-                    let archive = Arc::new(MangaArchive::open(&path_bg)?);
-                    if open_req_bg.load(Ordering::SeqCst) != req_id {
-                        return Ok::<_, manga_core::CoreError>((archive, None, None));
-                    }
-                    let saved_settings = load_book_settings_from_store(&cache_dir, &path_bg);
-                    let first_page_opt = if archive.ugoira_metadata().is_none()
-                        && archive.page_count() > 0
-                        && !archive
-                            .entries()
-                            .first()
-                            .is_some_and(|e| is_video_entry(&e.name))
-                    {
-                        archive.decode_page(0).ok().and_then(|dyn_img| {
-                            if open_req_bg.load(Ordering::SeqCst) != req_id {
-                                return None;
-                            }
-                            let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
-                            Some((
-                                dynamic_image_to_visual_frame(dyn_img, open_target_box),
-                                dim,
-                                open_target_box,
-                            ))
-                        })
-                    } else {
-                        None
-                    };
-                    Ok::<_, manga_core::CoreError>((archive, saved_settings, first_page_opt))
-                })
-                .await;
+        self.open_book_queue.enqueue(OpenBookJob {
+            req_id,
+            path,
+            cache_dir,
+            default_view_mode,
+            auto_left_second,
+            target_box: self.current_stage_target_box(),
+            enqueued_at: Instant::now(),
+        });
+    }
 
-            let _ = this.update(cx, |view, cx| {
-                if open_req_ref.load(Ordering::SeqCst) != req_id {
-                    if let Ok((_, _, Some((img, _, _)))) = open_res {
-                        img.retire(&view.gc);
-                    }
-                    return;
-                }
-                view.is_opening_book = false;
-                match open_res {
-                    Ok((archive, saved_opt, first_page_opt)) => {
-                        view.release_active_resources(false);
-                        let gen_id = view.generation.load(Ordering::SeqCst);
-                        view.cached_book_title = Self::format_book_title(&path);
-                        view.book_path = Some(path);
-                        let total = archive.page_count();
-                        view.total_pages = total;
-                        view.dimensions = vec![None; total];
-                        view.video_pages = archive
-                            .entries()
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, e)| if is_video_entry(&e.name) { Some(i) } else { None })
-                            .collect();
-                        view.view_mode = saved_opt
-                            .as_ref()
-                            .and_then(|s| s.view_mode)
-                            .unwrap_or(default_view_mode);
-                        let has_saved_front_matter =
-                            saved_opt.as_ref().and_then(|s| s.front_matter).is_some();
-                        view.front_matter = saved_opt.as_ref().and_then(|s| s.front_matter).or(
-                            if !auto_left_second {
-                                Some(FrontMatterSpec {
-                                    body_start: 2,
-                                    pair_prev_with_body: true,
-                                })
-                            } else {
-                                None
-                            },
-                        );
-                        view.is_manual_offset_adjusted = has_saved_front_matter;
-                        view.anchor_page = None;
-                        view.archive = Some(Arc::clone(&archive));
-                        view.status_message = None;
-
-                        if let Some((img0, dim0, box0)) = first_page_opt {
-                            view.record_fallback_dimension(dim0);
-                            if let Some(slot) = view.dimensions.get_mut(0) {
-                                *slot = Some(dim0);
-                            }
-                            if let Some(prev) = view.page_cache.insert(0, img0) {
-                                prev.retire(&view.gc);
-                            }
-                            view.page_cache_phys_size.insert(0, box0);
-                        }
-
-                        if archive.ugoira_metadata().is_some() {
-                            if let Some(meta) = archive.ugoira_metadata().cloned() {
-                                let ugoira_box = view.current_stage_target_box();
-                                view.ugoira_state = Some(UgoiraPlayerState::new_loading(
-                                    gen_id,
-                                    Arc::clone(&archive),
-                                    meta,
-                                    ugoira_box,
-                                    view.ugoira_tx.clone(),
-                                ));
-                            }
-                            cx.notify();
-                            return;
-                        }
-
-                        view.recompute_spreads();
-                        view.sync_media_or_prefetch();
-                        view.spawn_dimension_scan(gen_id, Arc::clone(&archive), cx);
-
-                        if auto_left_second && view.front_matter.is_none() && total >= 2 {
-                            view.spawn_front_matter_detection(gen_id, archive, cx);
-                        }
-                    }
-                    Err(e) => {
-                        view.emit_event(
-                            ReaderEvent::OpenFailed(format!(
-                                "{}: {}",
-                                i18n::t().reader_open_failed_prefix,
-                                i18n::format_core_error(&e)
-                            )),
-                            cx,
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    pub(super) fn resume_background_scans_if_needed(&mut self, req_id: u64, cx: &mut Context<Self>) {
+        let auto_left_second = self.config_manager.lock().config().auto_left_second_page;
+        let (resume_prefetch, resume_dim_scan, resume_front_matter) =
+            plan_resume_scans_after_open_failure(
+                self.is_reader_active.load(Ordering::SeqCst),
+                self.archive.is_some(),
+                self.ugoira_state.is_some(),
+                self.dimensions.iter().any(Option::is_none),
+                self.dimension_scan_cancel.is_some(),
+                auto_left_second,
+                self.front_matter.is_some(),
+                self.front_matter_cancel.is_some(),
+                self.total_pages,
+            );
+        if !resume_prefetch {
+            return;
+        }
+        let Some(archive) = self.archive.clone() else {
+            return;
+        };
+        let gen_id = self.generation.load(Ordering::SeqCst);
+        self.sync_media_or_prefetch();
+        if resume_dim_scan {
+            self.spawn_dimension_scan(gen_id, req_id, Arc::clone(&archive), cx);
+        }
+        if resume_front_matter {
+            self.spawn_front_matter_detection(gen_id, archive, cx);
+        }
     }
 
     pub(super) fn recover_stale_gpu_frames_if_needed(&mut self) {
@@ -1139,6 +1603,7 @@ impl ReaderView {
                 }
                 self.page_cache_phys_size.remove(&idx);
             }
+            self.report_page_cache_perf();
             self.sync_media_or_prefetch();
         }
         if let Some(frame) = self.video_frame.as_ref() {
@@ -1175,17 +1640,31 @@ impl ReaderView {
     pub fn close_book(&mut self) {
         self.is_reader_active.store(false, Ordering::SeqCst);
         self.open_req_gen.fetch_add(1, Ordering::SeqCst);
+        self.open_book_queue.clear_pending();
         self.is_opening_book = false;
+        self.opening_path = None;
         self.release_active_resources(false);
         self.book_path = None;
+        #[cfg(feature = "perf-log")]
+        {
+            crate::platform::perf_log::set_view(1);
+            crate::platform::perf_log::record_event("book_close", "{}");
+        }
     }
 
     pub fn close_book_sync(&mut self) {
         self.is_reader_active.store(false, Ordering::SeqCst);
         self.open_req_gen.fetch_add(1, Ordering::SeqCst);
+        self.open_book_queue.clear_pending();
         self.is_opening_book = false;
+        self.opening_path = None;
         self.release_active_resources(true);
         self.book_path = None;
+        #[cfg(feature = "perf-log")]
+        {
+            crate::platform::perf_log::set_view(1);
+            crate::platform::perf_log::record_event("book_close", "{\"sync\":true}");
+        }
     }
 
     fn release_active_resources(&mut self, wait_archive: bool) {
@@ -1212,6 +1691,7 @@ impl ReaderView {
             frame.retire(&self.gc);
         }
         self.page_cache_phys_size.clear();
+        self.report_page_cache_perf();
         self.loading_pages.clear();
         self.page_errors.clear();
         self.dimensions.clear();
@@ -1294,6 +1774,19 @@ impl ReaderView {
         .detach();
     }
 
+    #[inline]
+    fn report_page_cache_perf(&self) {
+        #[cfg(feature = "perf-log")]
+        {
+            let bytes: u64 = self
+                .page_cache
+                .values()
+                .map(VisualFrame::estimated_bytes)
+                .sum();
+            crate::platform::perf_log::set_page_cache(self.page_cache.len(), bytes);
+        }
+    }
+
     fn current_anchor_page(&self) -> usize {
         self.spreads
             .get(self.current_spread_idx)
@@ -1333,6 +1826,8 @@ impl ReaderView {
             self.front_matter
         };
         let engine = LayoutEngine::with_options(auto_left);
+        #[cfg(feature = "perf-log")]
+        let _perf_lay_t0 = Instant::now();
         self.spreads = engine.calculate_spreads_full(
             self.total_pages,
             &self.dimensions,
@@ -1344,6 +1839,8 @@ impl ReaderView {
                 video_pages: &self.video_pages,
             },
         );
+        #[cfg(feature = "perf-log")]
+        crate::platform::perf_log::record_agg("layout_spreads", _perf_lay_t0.elapsed());
         self.page_in_paired_spread = build_paired_spread_flags(self.total_pages, &self.spreads);
         self.current_spread_idx =
             LayoutEngine::find_spread_index(&self.spreads, current_page).unwrap_or(0);
@@ -1366,6 +1863,15 @@ impl ReaderView {
             .unwrap_or(false);
         let page_dim = self.dimensions.get(page_idx).copied().flatten();
         compute_target_box_for_page(self.stage_phys_size, self.view_mode, in_paired, page_dim)
+    }
+
+    /// 初回表示前（`stage_phys_size == (0, 0)`）のみ、ウィンドウの物理サイズを先読み用ヒントとして設定する。
+    pub fn seed_stage_phys_size_if_unset(&mut self, phys: (u32, u32)) {
+        if self.stage_phys_size == (0, 0) && phys.0 > 0 && phys.1 > 0 {
+            self.stage_phys_size = phys;
+            self.video_target_box
+                .store(pack_target_box(phys.0, phys.1), Ordering::Relaxed);
+        }
     }
 
     fn update_stage_phys_size(&mut self, new_phys: (u32, u32), cx: &mut Context<Self>) {
@@ -1872,74 +2378,117 @@ impl Render for ReaderView {
                         stage_w,
                         stage_h,
                     );
+                    let paired_sizes = if narrow_right_frame.is_none() {
+                        match (left_page, right_page, left_dim, right_dim) {
+                            (Some(_), Some(_), Some(ld), Some(rd)) => {
+                                compute_paired_spread_sizes(ld, rd, stage_w, stage_h)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
 
-                    let active_dim = left_page
-                        .or(right_page)
-                        .and_then(|p| self.dimensions.get(p).copied().flatten());
-                    let dummy_blank_size = compute_dummy_blank_size(
-                        &spread,
-                        active_dim.map(|d| d.width as f32).unwrap_or(0.0),
-                        active_dim.map(|d| d.height as f32).unwrap_or(0.0),
-                        stage_w,
-                        stage_h,
-                        self.last_known_portrait_dim,
-                    );
+                    if let (Some(lp), Some(rp), Some(((lw, lh), (rw, rh)))) =
+                        (left_page, right_page, paired_sizes)
+                    {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(px(lw))
+                                    .h(px(lh))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .child(self.render_spread_exact_media(lp, lw, lh)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(rw))
+                                    .h(px(rh))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_start()
+                                    .child(self.render_spread_exact_media(rp, rw, rh)),
+                            )
+                            .into_any_element()
+                    } else {
+                        let active_dim = left_page
+                            .or(right_page)
+                            .and_then(|p| self.dimensions.get(p).copied().flatten());
+                        let dummy_blank_size = compute_dummy_blank_size(
+                            &spread,
+                            active_dim.map(|d| d.width as f32).unwrap_or(0.0),
+                            active_dim.map(|d| d.height as f32).unwrap_or(0.0),
+                            stage_w,
+                            stage_h,
+                            self.last_known_portrait_dim,
+                        );
 
-                    div()
-                        .flex()
-                        .flex_row()
-                        .size_full()
-                        .overflow_hidden()
-                        // 左半面（進む側: 右寄せで中央綴じ目にピッタリ密着）
-                        .child(
-                            div()
-                                .flex_1()
-                                .h_full()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .child(if let Some(lp) = left_page {
-                                    self.render_spread_half_media(lp, stage_w, stage_h, None)
-                                } else if let Some((bw, bh)) = dummy_blank_size {
-                                    div()
-                                        .w(px(bw))
-                                        .h(px(bh))
-                                        .bg(rgb(0xffffff))
-                                        .flex_shrink_0()
-                                        .into_any_element()
-                                } else {
-                                    div().into_any_element()
-                                }),
-                        )
-                        // 右半面（前側: 左寄せで中央綴じ目にピッタリ密着）
-                        .child(
-                            div()
-                                .flex_1()
-                                .h_full()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .justify_start()
-                                .child(if let Some(rp) = right_page {
-                                    self.render_spread_half_media(
-                                        rp,
-                                        stage_w,
-                                        stage_h,
-                                        narrow_right_frame,
-                                    )
-                                } else if let Some((bw, bh)) = dummy_blank_size {
-                                    div()
-                                        .w(px(bw))
-                                        .h(px(bh))
-                                        .bg(rgb(0xffffff))
-                                        .flex_shrink_0()
-                                        .into_any_element()
-                                } else {
-                                    div().into_any_element()
-                                }),
-                        )
-                        .into_any_element()
+                        div()
+                            .flex()
+                            .flex_row()
+                            .size_full()
+                            .overflow_hidden()
+                            // 左半面（進む側: 右寄せで中央綴じ目にピッタリ密着）
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .child(if let Some(lp) = left_page {
+                                        self.render_spread_half_media(lp, stage_w, stage_h, None)
+                                    } else if let Some((bw, bh)) = dummy_blank_size {
+                                        div()
+                                            .w(px(bw))
+                                            .h(px(bh))
+                                            .bg(rgb(0xffffff))
+                                            .flex_shrink_0()
+                                            .into_any_element()
+                                    } else {
+                                        div().into_any_element()
+                                    }),
+                            )
+                            // 右半面（前側: 左寄せで中央綴じ目にピッタリ密着）
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_start()
+                                    .child(if let Some(rp) = right_page {
+                                        self.render_spread_half_media(
+                                            rp,
+                                            stage_w,
+                                            stage_h,
+                                            narrow_right_frame,
+                                        )
+                                    } else if let Some((bw, bh)) = dummy_blank_size {
+                                        div()
+                                            .w(px(bw))
+                                            .h(px(bh))
+                                            .bg(rgb(0xffffff))
+                                            .flex_shrink_0()
+                                            .into_any_element()
+                                    } else {
+                                        div().into_any_element()
+                                    }),
+                            )
+                            .into_any_element()
+                    }
                 }
             }
         } else {
@@ -2226,8 +2775,37 @@ impl Render for ReaderView {
 
 impl Drop for ReaderView {
     fn drop(&mut self) {
+        self.open_req_gen.fetch_add(1, Ordering::SeqCst);
+        self.open_book_queue.close();
+        if let Some(tok) = self.front_matter_cancel.take() {
+            tok.store(true, Ordering::Relaxed);
+        }
+        if let Some(tok) = self.dimension_scan_cancel.take() {
+            tok.store(true, Ordering::Relaxed);
+        }
         self.prefetch_queue.close();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_resume_scans_after_open_failure(
+    is_reader_active: bool,
+    has_archive: bool,
+    has_ugoira: bool,
+    has_unresolved_dims: bool,
+    dim_scan_running: bool,
+    auto_left_second: bool,
+    has_front_matter: bool,
+    front_matter_running: bool,
+    total_pages: usize,
+) -> (bool, bool, bool) {
+    if !is_reader_active || !has_archive || has_ugoira {
+        return (false, false, false);
+    }
+    let resume_dim_scan = has_unresolved_dims && !dim_scan_running;
+    let resume_front_matter =
+        auto_left_second && !has_front_matter && !front_matter_running && total_pages >= 2;
+    (true, resume_dim_scan, resume_front_matter)
 }
 
 #[cfg(test)]
@@ -2385,6 +2963,22 @@ mod tests {
             Some(orig),
             Some((1920, 2160)),
         ));
+
+        // フル幅や元解像度で保持済みのフレームは、縮小方向の desired_box が来ても再デコードしないこと
+        let full_orig = dummy_visual(4000, 6000);
+        assert!(super::is_cached_frame_fresh_for_box(
+            &full_orig,
+            None,
+            Some(orig),
+            Some((1280, 1440)),
+        ));
+        let wide_fitted = dummy_visual(1440, 2160);
+        assert!(super::is_cached_frame_fresh_for_box(
+            &wide_fitted,
+            Some((2560, 2160)),
+            Some(orig),
+            Some((1280, 1440)),
+        ));
     }
 
     #[test]
@@ -2425,6 +3019,456 @@ mod tests {
         assert_eq!(
             super::compute_target_box_for_page((0, 1400), ViewMode::Spread, flags[1], dims[1]),
             None
+        );
+    }
+
+    fn make_open_job(req_id: u64, path: &str) -> super::OpenBookJob {
+        super::OpenBookJob {
+            req_id,
+            path: std::path::PathBuf::from(path),
+            cache_dir: std::path::PathBuf::new(),
+            default_view_mode: manga_core::ViewMode::Spread,
+            auto_left_second: true,
+            target_box: None,
+            enqueued_at: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn open_book_queue_serializes_and_keeps_only_latest_pending() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let executed = Arc::new(Mutex::new(Vec::<(u64, std::path::PathBuf)>::new()));
+        let (a_started_tx, a_started_rx) = mpsc::channel();
+        let (release_a_tx, release_a_rx) = mpsc::channel();
+        let release_a_rx = Arc::new(Mutex::new(release_a_rx));
+        let (d_done_tx, d_done_rx) = mpsc::channel();
+
+        let active_w = Arc::clone(&active);
+        let max_active_w = Arc::clone(&max_active);
+        let executed_w = Arc::clone(&executed);
+        let mut queue = super::OpenBookQueue::spawn_with_executor(move |job, _wait_ms| {
+            let cur = active_w.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active_w.fetch_max(cur, Ordering::SeqCst);
+            executed_w.lock().unwrap().push((job.req_id, job.path.clone()));
+            if job.req_id == 1 {
+                let _ = a_started_tx.send(());
+                let _ = release_a_rx.lock().unwrap().recv();
+            } else if job.req_id == 4 {
+                let _ = d_done_tx.send(());
+            }
+            active_w.fetch_sub(1, Ordering::SeqCst);
+        });
+
+        queue.enqueue(make_open_job(1, "A.zip"));
+        a_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // A 実行中に B -> C -> D を連続投入すると、B・C は上書き破棄され D だけが残る
+        queue.enqueue(make_open_job(2, "B.zip"));
+        queue.enqueue(make_open_job(3, "C.zip"));
+        queue.enqueue(make_open_job(4, "D.zip"));
+        assert_eq!(
+            queue.latest_target_path(),
+            Some(std::path::PathBuf::from("D.zip"))
+        );
+
+        let _ = release_a_tx.send(());
+        d_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.close();
+        queue.take_worker().unwrap().join().unwrap();
+
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *executed.lock().unwrap(),
+            vec![
+                (1, std::path::PathBuf::from("A.zip")),
+                (4, std::path::PathBuf::from("D.zip")),
+            ]
+        );
+    }
+
+    #[test]
+    fn open_book_queue_latest_target_and_duplicate_guard() {
+        use std::path::Path;
+        use std::sync::atomic::Ordering;
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        // is_opening_book == false のときは同一パスでも抑止しない
+        assert!(!super::should_suppress_duplicate_open(
+            false,
+            Some(Path::new("A.zip")),
+            Path::new("A.zip")
+        ));
+        assert!(!super::should_suppress_duplicate_open(
+            false,
+            None,
+            Path::new("A.zip")
+        ));
+
+        // B が実行中 (in_flight) に A が来た場合 (A -> B -> A) は抑止しない
+        let (b_started_tx, b_started_rx) = mpsc::channel();
+        let (release_b_tx, release_b_rx) = mpsc::channel();
+        let release_b_rx = Arc::new(Mutex::new(release_b_rx));
+        let (a_done_tx, a_done_rx) = mpsc::channel();
+        let executed = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let executed_w = Arc::clone(&executed);
+        let worker_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_count_w = Arc::clone(&worker_count);
+
+        let mut queue = super::OpenBookQueue::spawn_with_executor(move |job, _wait_ms| {
+            worker_count_w.fetch_add(1, Ordering::SeqCst);
+            executed_w.lock().unwrap().push(job.req_id);
+            if job.req_id == 1 {
+                let _ = b_started_tx.send(());
+                let _ = release_b_rx.lock().unwrap().recv();
+            } else if job.req_id == 2 {
+                let _ = a_done_tx.send(());
+            }
+        });
+
+        queue.enqueue(make_open_job(1, "B.zip"));
+        b_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // in_flight=B に対して B は抑止、A は許可される
+        assert!(super::should_suppress_duplicate_open(
+            true,
+            queue.latest_target_path().as_deref(),
+            Path::new("B.zip")
+        ));
+        assert!(!super::should_suppress_duplicate_open(
+            true,
+            queue.latest_target_path().as_deref(),
+            Path::new("A.zip")
+        ));
+
+        // A を積んだ後は pending=A が優先され、A は抑止・B は許可される
+        queue.enqueue(make_open_job(2, "A.zip"));
+        assert_eq!(
+            queue.latest_target_path(),
+            Some(std::path::PathBuf::from("A.zip"))
+        );
+        assert!(super::should_suppress_duplicate_open(
+            true,
+            queue.latest_target_path().as_deref(),
+            Path::new("A.zip")
+        ));
+        assert!(!super::should_suppress_duplicate_open(
+            true,
+            queue.latest_target_path().as_deref(),
+            Path::new("B.zip")
+        ));
+
+        let _ = release_b_tx.send(());
+        a_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.close();
+        queue.take_worker().unwrap().join().unwrap();
+
+        assert_eq!(*executed.lock().unwrap(), vec![1, 2]);
+        assert_eq!(worker_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn execute_open_steps_skips_remaining_steps_when_req_id_is_stale() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        // 1. open 前に陳腐化 -> open / settings / decode / build のいずれも呼ばれない
+        let gen1 = AtomicU64::new(2);
+        let called = AtomicBool::new(false);
+        let res1 = super::execute_open_steps(
+            1,
+            &gen1,
+            || {
+                called.store(true, Ordering::SeqCst);
+                Ok::<_, &str>("archive")
+            },
+            |_| {
+                called.store(true, Ordering::SeqCst);
+                "settings"
+            },
+            |_| {
+                called.store(true, Ordering::SeqCst);
+                Some("img")
+            },
+            |_| {
+                called.store(true, Ordering::SeqCst);
+                Some("frame")
+            },
+        );
+        assert!(res1.is_none());
+        assert!(!called.load(Ordering::SeqCst));
+
+        // 2. open 完了直後に陳腐化 -> settings / decode / build は呼ばれない
+        let gen2 = AtomicU64::new(1);
+        let after_open = AtomicBool::new(false);
+        let res2 = super::execute_open_steps(
+            1,
+            &gen2,
+            || {
+                gen2.store(2, Ordering::SeqCst);
+                Ok::<_, &str>("archive")
+            },
+            |_| {
+                after_open.store(true, Ordering::SeqCst);
+                "settings"
+            },
+            |_| {
+                after_open.store(true, Ordering::SeqCst);
+                Some("img")
+            },
+            |_| {
+                after_open.store(true, Ordering::SeqCst);
+                Some("frame")
+            },
+        );
+        assert!(res2.is_none());
+        assert!(!after_open.load(Ordering::SeqCst));
+
+        // 3. settings 読込中に陳腐化 -> decode_page(0) 相当 / build_frame は呼ばれない
+        let gen3 = AtomicU64::new(1);
+        let decode_called = AtomicBool::new(false);
+        let res3 = super::execute_open_steps(
+            1,
+            &gen3,
+            || Ok::<_, &str>("archive"),
+            |_| {
+                gen3.store(2, Ordering::SeqCst);
+                "settings"
+            },
+            |_| {
+                decode_called.store(true, Ordering::SeqCst);
+                Some("img")
+            },
+            |_| {
+                decode_called.store(true, Ordering::SeqCst);
+                Some("frame")
+            },
+        );
+        assert!(res3.is_none());
+        assert!(!decode_called.load(Ordering::SeqCst));
+
+        // 4. decode 中に陳腐化 -> build_frame は呼ばれない
+        let gen4 = AtomicU64::new(1);
+        let build_called = AtomicBool::new(false);
+        let res4 = super::execute_open_steps(
+            1,
+            &gen4,
+            || Ok::<_, &str>("archive"),
+            |_| "settings",
+            |_| {
+                gen4.store(2, Ordering::SeqCst);
+                Some("img")
+            },
+            |_| {
+                build_called.store(true, Ordering::SeqCst);
+                Some("frame")
+            },
+        );
+        assert!(res4.is_none());
+        assert!(!build_called.load(Ordering::SeqCst));
+
+        // 5. build_frame 中に陳腐化 -> 結果は送信されない (None)
+        let gen5 = AtomicU64::new(1);
+        let res5 = super::execute_open_steps(
+            1,
+            &gen5,
+            || Ok::<_, &str>("archive"),
+            |_| "settings",
+            |_| Some("img"),
+            |_| {
+                gen5.store(2, Ordering::SeqCst);
+                Some("frame")
+            },
+        );
+        assert!(res5.is_none());
+
+        // 6. open が Err でも既に陳腐化していれば送信しない (None)
+        let gen6 = AtomicU64::new(1);
+        let res6 = super::execute_open_steps(
+            1,
+            &gen6,
+            || {
+                gen6.store(2, Ordering::SeqCst);
+                Err::<&str, _>("io error")
+            },
+            |_| "settings",
+            |_| Some("img"),
+            |_| Some("frame"),
+        );
+        assert!(res6.is_none());
+
+        // 7. 正常完了時は結果が返る
+        let gen7 = AtomicU64::new(7);
+        let res7 = super::execute_open_steps(
+            7,
+            &gen7,
+            || Ok::<_, &str>("archive"),
+            |_| "settings",
+            |_| Some("img"),
+            |_| Some("frame"),
+        );
+        assert_eq!(res7, Some(Ok(("archive", "settings", Some("frame")))));
+    }
+
+    #[test]
+    fn open_book_queue_close_terminates_worker_and_drops_pending() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let executed = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let executed_w = Arc::clone(&executed);
+
+        let mut queue = super::OpenBookQueue::spawn_with_executor(move |job, _wait_ms| {
+            executed_w.lock().unwrap().push(job.req_id);
+            let _ = started_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        });
+
+        queue.enqueue(make_open_job(1, "A.zip"));
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.enqueue(make_open_job(2, "B.zip"));
+
+        // close で待機中の B を破棄し、A 解放後にワーカーが正常終了すること
+        queue.close();
+        assert_eq!(queue.latest_target_path(), Some(std::path::PathBuf::from("A.zip")));
+        let _ = release_tx.send(());
+        queue.take_worker().unwrap().join().unwrap();
+
+        assert_eq!(*executed.lock().unwrap(), vec![1]);
+        assert_eq!(queue.latest_target_path(), None);
+        // close 後の enqueue は無視される
+        queue.enqueue(make_open_job(3, "C.zip"));
+        assert_eq!(queue.latest_target_path(), None);
+    }
+
+    #[test]
+    fn open_book_queue_drop_terminates_worker_without_explicit_close() {
+        use std::time::Duration;
+
+        let mut queue = super::OpenBookQueue::spawn_with_executor(|_job, _wait_ms| {});
+        let handle = queue.take_worker().unwrap();
+        drop(queue);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = handle.join();
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "OpenBookQueue の Drop 時にワーカースレッドが終了するべき"
+        );
+    }
+
+    #[test]
+    fn run_open_book_job_respects_stale_req_and_reports_active_error() {
+        use std::sync::atomic::AtomicU64;
+
+        let (tx, rx) = flume::unbounded();
+        let req_gen = AtomicU64::new(2);
+
+        // 1. 開始前に既に陳腐化しているジョブは送信されない
+        super::run_open_book_job(
+            make_open_job(1, "nonexistent_stale.zip"),
+            0.0,
+            &req_gen,
+            &tx,
+        );
+        assert!(rx.try_recv().is_err());
+
+        // 2. 最新 req_id のジョブで存在しないパスを開くと Err が送信される
+        super::run_open_book_job(
+            make_open_job(2, "nonexistent_active.zip"),
+            0.5,
+            &req_gen,
+            &tx,
+        );
+        let outcome = rx.try_recv().expect("active error outcome should be sent");
+        assert_eq!(outcome.req_id, 2);
+        assert!(outcome.result.is_err());
+    }
+
+    #[test]
+    fn duplicate_open_guard_suppresses_same_path_during_finish_to_rx_gap() {
+        use std::path::{Path, PathBuf};
+
+        // ワーカーの finish_in 後・open_rx 受信前で queue.latest_target_path() が None でも、
+        // opening_path が Some(A) なら同一パス A の重複投入は抑止される
+        let queue_latest: Option<PathBuf> = None;
+        let opening_path: Option<PathBuf> = Some(PathBuf::from("A.zip"));
+        let effective = queue_latest.or(opening_path);
+        assert!(super::should_suppress_duplicate_open(
+            true,
+            effective.as_deref(),
+            Path::new("A.zip")
+        ));
+        assert!(!super::should_suppress_duplicate_open(
+            true,
+            effective.as_deref(),
+            Path::new("B.zip")
+        ));
+    }
+
+    #[test]
+    fn resume_scans_after_open_failure_plan() {
+        // 旧本表示中でキャンセル済みスキャン（running=false）なら再開する
+        assert_eq!(
+            super::plan_resume_scans_after_open_failure(
+                true, true, false, true, false, true, false, false, 10
+            ),
+            (true, true, true)
+        );
+        // 既に全寸法解決済み・前付け確定済みなら先読みのみ再開
+        assert_eq!(
+            super::plan_resume_scans_after_open_failure(
+                true, true, false, false, false, true, true, false, 10
+            ),
+            (true, false, false)
+        );
+        // 非アクティブ・アーカイブなし・うごイラ中は再開しない
+        assert_eq!(
+            super::plan_resume_scans_after_open_failure(
+                false, true, false, true, false, true, false, false, 10
+            ),
+            (false, false, false)
+        );
+        assert_eq!(
+            super::plan_resume_scans_after_open_failure(
+                true, false, false, true, false, true, false, false, 10
+            ),
+            (false, false, false)
+        );
+        assert_eq!(
+            super::plan_resume_scans_after_open_failure(
+                true, true, true, true, false, true, false, false, 10
+            ),
+            (false, false, false)
+        );
+        // 既に動作中（running=true）なら二重起動しない
+        assert_eq!(
+            super::plan_resume_scans_after_open_failure(
+                true, true, false, true, true, true, false, true, 10
+            ),
+            (true, false, false)
+        );
+        // 単一ページ本や auto_left_second=false では前付け判定を再開しない
+        assert_eq!(
+            super::plan_resume_scans_after_open_failure(
+                true, true, false, true, false, false, false, false, 10
+            ),
+            (true, true, false)
+        );
+        assert_eq!(
+            super::plan_resume_scans_after_open_failure(
+                true, true, false, true, false, true, false, false, 1
+            ),
+            (true, true, false)
         );
     }
 }

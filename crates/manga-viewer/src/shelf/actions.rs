@@ -160,6 +160,7 @@ impl ShelfView {
                 self.apply_batch_item_to_book(&book_path, &item);
                 if let Some(img) = render_image {
                     self.thumbnails.insert(book_path, img);
+                    self.report_thumb_cache_perf();
                 } else if self.is_book_near_visible(&book_path)
                     && !self.thumbnails.contains_key(&book_path)
                     && !item.thumbnail_path.is_empty()
@@ -596,6 +597,7 @@ impl ShelfView {
                         self.mark_internal_fs_action();
                         let new_path = updated_item.path.clone();
                         self.thumbnails.rename_key(&old_path, new_path.clone());
+                        self.report_thumb_cache_perf();
                         self.failed_thumbs.remove(&old_path);
                         self.queued_thumbs.remove(&old_path);
                         self.queued_uncached.remove(&old_path);
@@ -730,6 +732,7 @@ impl ShelfView {
                 self.queued_uncached.remove(p);
                 self.selected_paths.remove(p);
             }
+            self.report_thumb_cache_perf();
             self.all_books.retain(|b| !deleted_paths.contains(&b.path));
             if self.selected_paths.len() <= 1 {
                 self.selected_paths.clear();
@@ -953,6 +956,7 @@ impl ShelfView {
                             *slot = updated_item;
                         }
                     }
+                    self.report_thumb_cache_perf();
                     let sort_order = self.current_sort_order();
                     LibraryManager::sort_books(&mut self.all_books, sort_order);
                     self.refresh_duplicates_if_active();

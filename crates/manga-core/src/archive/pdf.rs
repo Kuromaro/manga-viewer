@@ -36,7 +36,7 @@ pub struct PdfPageImageInfo {
 /// PDFバイト列を読み込み、空パスワード（権限保護のみ）で自動復号する。
 /// ユーザーパスワードが必要な場合や復号に失敗した場合は `CoreError::EncryptedPdf` を返す。
 /// PDF ロード時の単一ストリーム（オブジェクト/xref ストリーム）最大展開サイズ（64MB）
-const PDF_LOAD_MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
+pub(super) const PDF_LOAD_MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
 /// サムネイル抽出時に 2 パス省メモリロードへ切り替えるファイルサイズ閾値（16MB）
 const PDF_TWO_PASS_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -484,16 +484,16 @@ pub fn is_pdf_1bit_decode_inverted(doc: &lopdf::Document, dict: &lopdf::Dictiona
 }
 
 /// PNG Predictor (10..=15) の逆変換を行う（展開サイズ上限チェック付き）
-fn decode_png_predictor(
+pub(super) fn decode_png_predictor(
     data: &[u8],
     colors: usize,
     bpc: usize,
     columns: usize,
     max_limit: u64,
 ) -> Option<Vec<u8>> {
-    let bits_per_pixel = colors.saturating_mul(bpc);
+    let bits_per_pixel = colors.checked_mul(bpc)?;
     let bpp = bits_per_pixel.div_ceil(8).max(1);
-    let row_bytes = columns.saturating_mul(bits_per_pixel).div_ceil(8);
+    let row_bytes = columns.checked_mul(bits_per_pixel)?.div_ceil(8);
     if row_bytes == 0 {
         return Some(Vec::new());
     }
@@ -549,7 +549,7 @@ fn decode_png_predictor(
 }
 
 /// TIFF Predictor 2 (Horizontal Differencing, 8bit) の逆変換を行う
-fn decode_tiff_predictor2(data: &mut [u8], colors: usize, bpc: usize, columns: usize) -> bool {
+pub(super) fn decode_tiff_predictor2(data: &mut [u8], colors: usize, bpc: usize, columns: usize) -> bool {
     if bpc != 8 || colors == 0 || columns == 0 {
         return false;
     }
@@ -680,7 +680,7 @@ fn decompress_pdf_stream(
 }
 
 /// 埋め込み JPEG/PNG バイト列の実ヘッダ寸法を検証した上でデコードする（画像爆弾 DoS 防止）
-fn decode_embedded_pdf_image_with_limits(bytes: &[u8]) -> CoreResult<DynamicImage> {
+pub(super) fn decode_embedded_pdf_image_with_limits(bytes: &[u8]) -> CoreResult<DynamicImage> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     reader.limits(super::build_image_decode_limits());
     let (w, h) = reader.into_dimensions()?;
@@ -703,7 +703,7 @@ enum PdfColorSpace {
 
 /// CMYK 4バイトを RGB8 3バイトに変換する
 #[inline]
-fn cmyk_to_rgb(c: u8, m: u8, y: u8, k: u8) -> [u8; 3] {
+pub(super) fn cmyk_to_rgb(c: u8, m: u8, y: u8, k: u8) -> [u8; 3] {
     let (c, m, y, k) = (c as u32, m as u32, y as u32, k as u32);
     [
         255u32.saturating_sub((c * (255 - k) / 255) + k) as u8,
@@ -796,7 +796,7 @@ fn parse_pdf_color_space(doc: &lopdf::Document, dict: &lopdf::Dictionary) -> Pdf
 }
 
 /// 1bit / 2bit / 4bit パック済みピクセルデータを行末バイト境界パディングを考慮して展開する
-fn unpack_sub_byte_samples(
+pub(super) fn unpack_sub_byte_samples(
     data: &[u8],
     width: usize,
     height: usize,
@@ -825,7 +825,7 @@ fn unpack_sub_byte_samples(
 }
 
 /// `/Indexed` カラー空間のインデックス配列を解決する（8bit または 1/2/4bit パック済み対応）
-fn resolve_indexed_indices<'a>(
+pub(super) fn resolve_indexed_indices<'a>(
     decompressed: &'a [u8],
     unpacked_buf: &'a mut Option<Vec<u8>>,
     w: u32,
@@ -1041,7 +1041,7 @@ fn extract_smask_luma(
 }
 
 /// `/SMask` のアルファ合成と `/Rotate` 回転を `DynamicImage` に適用する
-fn apply_smask_and_rotation(
+pub(super) fn apply_smask_and_rotation(
     mut img: DynamicImage,
     smask: Option<Vec<u8>>,
     rotation: u16,
@@ -1249,6 +1249,15 @@ pub fn extract_pdf_first_image_and_count_for_thumbnail(
         });
     }
     let mmap = super::SharedArchiveData::from_file(path, file, size, super::MAX_NETWORK_ARCHIVE_BYTES)?;
+    if let Some((first, page_count)) = super::pdf_lazy::try_open_lazy_pdf_first_page(&mmap) {
+        match super::pdf_lazy::extract_lazy_pdf_image_for_thumbnail(&mmap, &first, "page_0001") {
+            Ok(extracted) => return Ok((extracted, page_count)),
+            Err(
+                e @ (CoreError::ZipBombDetected { .. } | CoreError::ImageDimensionTooLarge { .. }),
+            ) => return Err(e),
+            Err(_) => {}
+        }
+    }
     let use_two_pass = size > PDF_TWO_PASS_THRESHOLD_BYTES;
     let (mut doc, first, page_count) =
         load_first_page_doc_for_thumbnail(&mmap, path, use_two_pass)?;
@@ -1273,6 +1282,15 @@ pub fn extract_pdf_first_image_and_count(path: &Path) -> CoreResult<(Vec<u8>, u3
         });
     }
     let mmap = super::SharedArchiveData::from_file(path, file, size, super::MAX_NETWORK_ARCHIVE_BYTES)?;
+    if let Some((first, page_count)) = super::pdf_lazy::try_open_lazy_pdf_first_page(&mmap) {
+        match super::pdf_lazy::extract_lazy_pdf_image_bytes(&mmap, &first, "page_0001") {
+            Ok(bytes) => return Ok((bytes, page_count)),
+            Err(
+                e @ (CoreError::ZipBombDetected { .. } | CoreError::ImageDimensionTooLarge { .. }),
+            ) => return Err(e),
+            Err(_) => {}
+        }
+    }
     let use_two_pass = size > PDF_TWO_PASS_THRESHOLD_BYTES;
     let (mut doc, first, page_count) =
         load_first_page_doc_for_thumbnail(&mmap, path, use_two_pass)?;
@@ -1424,5 +1442,84 @@ mod tests {
             .unwrap()
             .content
             .is_empty());
+    }
+
+    #[test]
+    fn test_decode_png_predictor_rejects_overflow() {
+        assert!(decode_png_predictor(&[0], usize::MAX, 2, 1, u64::MAX).is_none());
+        assert!(decode_png_predictor(&[0], 3, 8, usize::MAX / 8, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn test_extract_pdf_first_image_falls_back_when_lazy_decode_fails() {
+        // Rotate=90 の DCTDecode に不正な JPEG バイト列を入れると、
+        // pdf_lazy::try_open_lazy_pdf_first_page はヘッダ上 Some を返す一方、
+        // extract_lazy_pdf_image_* はデコード失敗 (Err) となり lopdf フォールバック分岐へ到達する。
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let img_id = doc.add_object(lopdf::Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            b"not-a-valid-jpeg".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Rotate" => 90,
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => img_id } },
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let cat_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat_id);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let (first, count) =
+            super::super::pdf_lazy::try_open_lazy_pdf_first_page(&pdf_bytes).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(first.rotation, 90);
+        let lazy_bytes_err =
+            super::super::pdf_lazy::extract_lazy_pdf_image_bytes(&pdf_bytes, &first, "page_0001")
+                .unwrap_err();
+        assert!(!matches!(
+            lazy_bytes_err,
+            CoreError::ZipBombDetected { .. } | CoreError::ImageDimensionTooLarge { .. }
+        ));
+        let Err(lazy_thumb_err) = super::super::pdf_lazy::extract_lazy_pdf_image_for_thumbnail(
+            &pdf_bytes,
+            &first,
+            "page_0001",
+        ) else {
+            panic!("expected lazy thumbnail decode error");
+        };
+        assert!(!matches!(
+            lazy_thumb_err,
+            CoreError::ZipBombDetected { .. } | CoreError::ImageDimensionTooLarge { .. }
+        ));
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bad_rotated_jpeg.pdf");
+        std::fs::write(&path, &pdf_bytes).unwrap();
+
+        // pdf_lazy 失敗後に lopdf フォールバック経路を通ってもパニックせず安全に返る
+        let res_bytes = extract_pdf_first_image_and_count(&path);
+        assert!(res_bytes.is_err());
+        let res_thumb = extract_pdf_first_image_and_count_for_thumbnail(&path);
+        assert!(res_thumb.is_err());
     }
 }

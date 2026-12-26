@@ -310,7 +310,20 @@ impl ShelfView {
 
     pub(super) fn refresh_duplicates_if_active(&mut self) {
         if self.duplicate_mode {
-            self.duplicate_result = Some(detect_duplicate_books(&self.all_books, 5));
+            #[cfg(feature = "perf-log")]
+            let _perf_dup_t0 = Instant::now();
+            let res = detect_duplicate_books(&self.all_books, 5);
+            #[cfg(feature = "perf-log")]
+            crate::platform::perf_log::record_span(
+                "dup_detect",
+                _perf_dup_t0.elapsed(),
+                &format!(
+                    "{{\"books\":{},\"groups\":{}}}",
+                    self.all_books.len(),
+                    res.group_count
+                ),
+            );
+            self.duplicate_result = Some(res);
         }
     }
 

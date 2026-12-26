@@ -25,12 +25,16 @@ impl TextureGcQueue {
     pub fn push(&self, img: Arc<RenderImage>) {
         let mut guard = self.pending.lock();
         guard.push_back(img);
+        #[cfg(feature = "perf-log")]
+        crate::platform::perf_log::set_gc_pending(guard.len());
     }
 
     /// 複数枚の画像をまとめて回収キューへ積む
     pub fn push_all<I: IntoIterator<Item = Arc<RenderImage>>>(&self, images: I) {
         let mut guard = self.pending.lock();
         guard.extend(images);
+        #[cfg(feature = "perf-log")]
+        crate::platform::perf_log::set_gc_pending(guard.len());
     }
 
     /// 溜まった画像を `Window::drop_image` 経由で GPU アトラスから段階解放する
@@ -41,7 +45,10 @@ impl TextureGcQueue {
                 return;
             }
             let count = guard.len().min(MAX_GC_DRAIN_PER_FRAME);
-            guard.drain(0..count).collect()
+            let drained = guard.drain(0..count).collect();
+            #[cfg(feature = "perf-log")]
+            crate::platform::perf_log::set_gc_pending(guard.len());
+            drained
         };
         for img in items {
             let _ = window.drop_image(img);
@@ -73,6 +80,10 @@ impl<K: Eq + Hash + Clone> ManagedImageCache<K> {
             next_gen: 0,
             gc,
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
     }
 
     pub fn contains_key(&self, key: &K) -> bool {

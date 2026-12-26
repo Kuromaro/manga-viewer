@@ -1,12 +1,17 @@
 [package]
 name = "manga-viewer"
-version = "2.15.0"
+version = "2.16.0"
 edition = "2021"
 description = "Fast, lightweight native Windows manga and comic viewer built with Rust and GPUI"
 authors = ["Kuromaro"]
 repository = "https://github.com/Kuromaro/manga-viewer"
 license = "MIT OR Apache-2.0"
 publish = false
+
+[features]
+default = []
+# AI 診断・改善検討向けの構造化 JSONL パフォーマンスログ（RAM/VRAM・各処理時間）
+perf-log = []
 
 [dependencies]
 manga-core = { path = "../manga-core" }

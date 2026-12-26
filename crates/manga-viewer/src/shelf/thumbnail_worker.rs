@@ -65,9 +65,13 @@ pub fn spawn_cached_thumbnails_loader(
             if folder_gen_ref.load(Ordering::SeqCst) != folder_gen {
                 return;
             }
+            #[cfg(feature = "perf-log")]
+            let _perf_cr_t0 = std::time::Instant::now();
             let decoded = LibraryManager::read_thumbnail_by_token(&cache_dir, &token)
                 .ok()
                 .and_then(|bytes| decode_bytes_to_render_image(&bytes).ok());
+            #[cfg(feature = "perf-log")]
+            crate::platform::perf_log::record_agg("thumb_cache_read", _perf_cr_t0.elapsed());
             let failed = decoded.is_none();
             let _ = tx.send(ThumbnailReadyEvent {
                 folder_gen,
@@ -132,6 +136,8 @@ pub fn spawn_uncached_thumbnail_generator(job: UncachedThumbnailJob) {
 
         let mut succeeded: HashSet<PathBuf> = HashSet::new();
 
+        #[cfg(feature = "perf-log")]
+        let _perf_tb_t0 = std::time::Instant::now();
         // 未キャッシュ書籍のプログレッシブ生成（既知メタデータ再利用で fs::metadata を排除）
         let (_, video_fallbacks) = LibraryManager::generate_thumbnails_batch_with_meta_cancellable(
             &uncached_targets,
@@ -159,6 +165,16 @@ pub fn spawn_uncached_thumbnail_generator(job: UncachedThumbnailJob) {
                 });
             },
             is_cancelled,
+        );
+        #[cfg(feature = "perf-log")]
+        crate::platform::perf_log::record_span(
+            "thumb_batch",
+            _perf_tb_t0.elapsed(),
+            &format!(
+                "{{\"targets\":{},\"succeeded\":{}}}",
+                uncached_targets.len(),
+                succeeded.len()
+            ),
         );
 
         let mut video_fallback_set: HashSet<PathBuf> = HashSet::new();

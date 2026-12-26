@@ -1,4 +1,5 @@
 pub mod hooks;
+pub mod perf_log;
 
 #[cfg(windows)]
 pub mod windows;

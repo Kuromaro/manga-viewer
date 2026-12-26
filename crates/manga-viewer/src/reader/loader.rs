@@ -19,40 +19,68 @@ impl ReaderView {
     pub(super) fn spawn_dimension_scan(
         &mut self,
         gen_id: u64,
+        #[cfg_attr(not(feature = "perf-log"), allow(unused_variables))] req_id: u64,
         archive: Arc<MangaArchive>,
         cx: &mut Context<Self>,
     ) {
+        let pending_indices: Vec<usize> = self
+            .dimensions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| d.is_none().then_some(i))
+            .collect();
+        if pending_indices.is_empty() {
+            return;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.dimension_scan_cancel = Some(Arc::clone(&cancel));
         let gen_ref = Arc::clone(&self.generation);
-        let start_idx = if self.dimensions.first().copied().flatten().is_some() {
-            1
-        } else {
-            0
-        };
-        let total = self.total_pages;
-        if start_idx >= total {
-            return;
-        }
+        #[cfg(feature = "perf-log")]
+        let ext_for_log = self
+            .book_path
+            .as_deref()
+            .map(crate::platform::perf_log::safe_ext)
+            .unwrap_or_else(|| "unknown".to_string());
         cx.spawn(async move |this, cx| {
-            let mut cursor = start_idx;
+            let mut cursor = 0usize;
             let mut is_first_chunk = true;
-            while cursor < total {
+            while cursor < pending_indices.len() {
                 if cancel.load(Ordering::Relaxed) || gen_ref.load(Ordering::SeqCst) != gen_id {
                     break;
                 }
                 let chunk_len = if is_first_chunk { 16 } else { 48 };
                 is_first_chunk = false;
-                let end = (cursor + chunk_len).min(total);
-                let indices: Vec<usize> = (cursor..end).collect();
+                let end = (cursor + chunk_len).min(pending_indices.len());
+                let indices: Vec<usize> = pending_indices[cursor..end].to_vec();
                 cursor = end;
 
                 let archive_chunk = Arc::clone(&archive);
                 let cancel_chunk = Arc::clone(&cancel);
+                #[cfg(feature = "perf-log")]
+                let gen_ref_chunk = Arc::clone(&gen_ref);
+                #[cfg(feature = "perf-log")]
+                let ext_chunk = ext_for_log.clone();
                 let dims = cx
                     .background_executor()
                     .spawn(async move {
-                        archive_chunk.get_dimensions_batch_with_cancel(&indices, Some(&cancel_chunk))
+                        #[cfg(feature = "perf-log")]
+                        let _perf_dim_t0 = std::time::Instant::now();
+                        let res = archive_chunk
+                            .get_dimensions_batch_with_cancel(&indices, Some(&cancel_chunk));
+                        #[cfg(feature = "perf-log")]
+                        if let Ok(ref v) = res {
+                            let canceled = cancel_chunk.load(Ordering::Relaxed)
+                                || gen_ref_chunk.load(Ordering::SeqCst) != gen_id;
+                            crate::platform::perf_log::record_span(
+                                "dim_batch",
+                                _perf_dim_t0.elapsed(),
+                                &format!(
+                                    "{{\"count\":{},\"req_id\":{req_id},\"ext\":\"{ext_chunk}\",\"canceled\":{canceled}}}",
+                                    v.len()
+                                ),
+                            );
+                        }
+                        res
                     })
                     .await;
 
@@ -62,7 +90,9 @@ impl ReaderView {
                     }
                     let alive = this
                         .update(cx, |view, cx| {
-                            if gen_ref.load(Ordering::SeqCst) != gen_id {
+                            if cancel.load(Ordering::Relaxed)
+                                || gen_ref.load(Ordering::SeqCst) != gen_id
+                            {
                                 return;
                             }
                             let prev_spreads = view.spreads.clone();
@@ -119,6 +149,7 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
         self.front_matter_cancel = Some(Arc::clone(&cancel));
         let gen_ref = Arc::clone(&self.generation);
         let video_pages = self.video_pages.clone();
@@ -130,16 +161,16 @@ impl ReaderView {
             let detected = cx
                 .background_executor()
                 .spawn(async move {
-                    if cancel.load(Ordering::Relaxed) {
+                    if cancel_bg.load(Ordering::Relaxed) {
                         return None;
                     }
                     let res = classify_front_matter_with_video(total, &video_pages, |idx| {
-                        if cancel.load(Ordering::Relaxed) {
+                        if cancel_bg.load(Ordering::Relaxed) {
                             return None;
                         }
                         archive.extract_page_bytes(idx).ok()
                     })?;
-                    if !cancel.load(Ordering::Relaxed) {
+                    if !cancel_bg.load(Ordering::Relaxed) {
                         if let Some(ref p) = book_path {
                             if let Ok((store, key)) = resolve_book_store_and_key(&cache_dir, p) {
                                 let _ = store.set_book_front_matter(&key, res.spec);
@@ -152,7 +183,9 @@ impl ReaderView {
 
             if let Some(res) = detected {
                 let _ = this.update(cx, |view, cx| {
-                    if gen_ref.load(Ordering::SeqCst) != gen_id {
+                    if cancel.load(Ordering::Relaxed)
+                        || gen_ref.load(Ordering::SeqCst) != gen_id
+                    {
                         return;
                     }
                     for (idx, dim) in &res.scanned_dimensions {
@@ -176,7 +209,7 @@ impl ReaderView {
     }
 
     pub(super) fn sync_media_or_prefetch(&mut self) {
-        if self.ugoira_state.is_some() {
+        if self.is_opening_book || self.ugoira_state.is_some() {
             return;
         }
         let Some(archive) = self.archive.clone() else {

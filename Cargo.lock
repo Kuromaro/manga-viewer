@@ -1680,6 +1680,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fearless_simd"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
+
+[[package]]
 name = "filetime"
 version = "0.2.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3370,7 +3376,7 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "manga-core"
-version = "6.1.0"
+version = "6.2.0"
 dependencies = [
  "crc32fast",
  "directories",
@@ -3394,13 +3400,14 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "wpd",
  "zip",
  "zune-jpeg",
 ]
 
 [[package]]
 name = "manga-viewer"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "embed-resource",
  "fast_image_resize",
@@ -7282,6 +7289,15 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "wpd"
+version = "0.2.0"
+source = "git+https://github.com/halidecx/wpd.git?rev=32db2ea1759d2ebf05b6c38bc0d99d84b5876c17#32db2ea1759d2ebf05b6c38bc0d99d84b5876c17"
+dependencies = [
+ "fearless_simd",
+ "zerocopy",
+]
 
 [[package]]
 name = "writeable"

@@ -407,7 +407,12 @@ impl MangaApp {
         self.current_book_path = Some(book_path.clone());
         cx.set_cursor_hide_mode(CursorHideMode::OnTypingAndAction);
         self.apply_window_appearance(window);
+        let viewport = window.viewport_size();
+        let scale = window.scale_factor();
+        let phys_w = (f32::from(viewport.width) * scale).round().max(0.0) as u32;
+        let phys_h = (f32::from(viewport.height) * scale).round().max(0.0) as u32;
         self.reader.update(cx, |r, cx| {
+            r.seed_stage_phys_size_if_unset((phys_w, phys_h));
             r.open_book(book_path, cx);
             r.focus(window, cx);
         });

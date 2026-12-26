@@ -101,6 +101,44 @@ pub fn compute_dummy_blank_size(
     fit_size_in_half_stage(eff_w, eff_h, stage_w, stage_h)
 }
 
+/// 見開き 2 枚表示時に、左右ページの高さ（上端・下端）を揃えてステージに収める描画サイズを算出する。
+/// 戻り値は `((left_w, common_h), (right_w, common_h))`。
+pub fn compute_paired_spread_sizes(
+    left_dim: ImageDimension,
+    right_dim: ImageDimension,
+    stage_w: f32,
+    stage_h: f32,
+) -> Option<((f32, f32), (f32, f32))> {
+    if left_dim.width == 0
+        || left_dim.height == 0
+        || right_dim.width == 0
+        || right_dim.height == 0
+        || stage_w <= 0.0
+        || stage_h <= 0.0
+    {
+        return None;
+    }
+    let a_l = left_dim.width as f32 / left_dim.height as f32;
+    let a_r = right_dim.width as f32 / right_dim.height as f32;
+    let aspect_sum = a_l + a_r;
+    if !aspect_sum.is_finite() || aspect_sum <= 0.0 {
+        return None;
+    }
+    let mut h = stage_h.min(stage_w / aspect_sum).floor().max(1.0);
+    let mut lw = (h * a_l).floor().max(1.0);
+    let mut rw = (h * a_r).floor().max(1.0);
+    while lw + rw > stage_w && h > 1.0 {
+        let next_h = (h - 1.0).max(1.0);
+        if next_h == h {
+            break;
+        }
+        h = next_h;
+        lw = (h * a_l).floor().max(1.0);
+        rw = (h * a_r).floor().max(1.0);
+    }
+    Some(((lw, h), (rw, h)))
+}
+
 /// 見開き 2 枚表示時に右ページが左ページ幅の 85% 以下の細幅である場合、
 /// 左ページの描画サイズに合わせた白地枠サイズを算出する（`layoutUtils.ts` `computeNarrowRightPageFrame` 準拠）
 pub fn compute_narrow_right_page_frame(
@@ -919,7 +957,8 @@ fn render_hud_icon_button(
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_dummy_blank_size, compute_narrow_right_page_frame, fit_size_in_half_stage,
+        compute_dummy_blank_size, compute_narrow_right_page_frame, compute_paired_spread_sizes,
+        fit_size_in_half_stage,
         fit_size_in_stage, format_spread_current_page_text, resolve_cover_menu_options,
         resolve_step_next_page_state, rtl_scrubber_target_page,
     };
@@ -977,6 +1016,58 @@ mod tests {
             900.0,
         );
         assert_eq!(normal, None);
+    }
+
+    #[test]
+    fn computes_paired_spread_sizes_with_matching_height() {
+        // 横ピッタリ・縦に隙間が出るサイズでも、アスペクト比が微妙に異なる左右ページの上下を揃える
+        let ((lw, lh), (rw, rh)) = compute_paired_spread_sizes(
+            ImageDimension::new(2400, 3685),
+            ImageDimension::new(2400, 3493),
+            1200.0,
+            1000.0,
+        )
+        .unwrap();
+        assert_eq!(lh, rh);
+        assert!(lh < 1000.0);
+        assert!(lw + rw <= 1200.0);
+        // 元の横幅差(3685 vs 3493)に応じて左がやや細く、右がやや広くなること
+        assert!(lw < rw);
+
+        // 縦律速時は高さがステージいっぱいに揃うこと
+        let ((lw2, lh2), (rw2, rh2)) = compute_paired_spread_sizes(
+            ImageDimension::new(2080, 3026),
+            ImageDimension::new(2067, 3033),
+            1600.0,
+            900.0,
+        )
+        .unwrap();
+        assert_eq!(lh2, 900.0);
+        assert_eq!(rh2, 900.0);
+        assert!(lw2 + rw2 <= 1600.0);
+
+        // 無効サイズでは None
+        assert_eq!(
+            compute_paired_spread_sizes(
+                ImageDimension::new(0, 1000),
+                ImageDimension::new(800, 1000),
+                1200.0,
+                900.0,
+            ),
+            None
+        );
+
+        // 極端な縦長ペア・小数ステージ幅でも lw + rw が stage_w を超えないこと
+        let ((lw3, lh3), (rw3, rh3)) = compute_paired_spread_sizes(
+            ImageDimension::new(51, 1000),
+            ImageDimension::new(51, 1000),
+            9.5,
+            200.0,
+        )
+        .unwrap();
+        assert_eq!(lh3, rh3);
+        assert!(lw3 + rw3 <= 9.5);
+        assert!(lw3 >= 1.0 && rw3 >= 1.0 && lh3 >= 1.0);
     }
 
     #[test]

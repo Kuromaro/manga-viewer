@@ -2,7 +2,7 @@
 
 [日本語](README.md) | **English**
 
-A fast, lightweight, low-overhead native manga and comic viewer optimized for Windows (supporting ZIP, CBZ, 7z, CB7, EPUB, PDF, MP4, M4V, and WebM).  
+A fast, lightweight, low-overhead native manga and comic viewer optimized for Windows.  
 Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it launches instantly and runs smoothly even with large libraries and HDD storage.
 
 <img src="docs/screenshot-shelf.jpg" width="600" alt="Manga Viewer shelf view">
@@ -20,12 +20,15 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
   Prefetches adjacent pages using a bounded worker thread pool (4 workers, 6 pages ahead / 2 behind, automatic retry). When switching to the next/previous book, the previous view is kept on screen until the new cover is ready to prevent black-screen flicker.
 
 ### 2. Wide Format Support
-- **ZIP (`.zip`) / CBZ (`.cbz`)**: Fast extraction with zero-copy mapping for standard comic archives.
-- **7z (`.7z`) / CB7 (`.cb7`)**: Pure Rust extraction via `sevenz-rust2` (cover-first priority in solid archives, cancellation-friendly zapping, AES-256 / Bzip2 / PPMd support).
-- **EPUB (`.epub`)**: Parses OPF manifests and spine order to display embedded images in the correct reading sequence.
-- **PDF (`.pdf`)**: Pure Rust direct image stream extraction via `lopdf` (supports `/Rotate`, `/Indexed`, CMYK, `/SMask` alpha compositing, empty-password decryption, and two-pass low-memory thumbnail extraction for large PDFs).
-- **Video files (`.mp4`, `.m4v`, `.webm`)**: Inline auto-loop playback (video-only; audio and seek bar UI are not yet supported) via Windows Media Foundation (WMF) for both standalone files and videos inside archives. Prefers D3D11VA hardware decoding with zero-copy shared textures for 4K/60fps and 10-bit HDR (PQ-to-SDR tone mapping) playback with high-resolution pacing and frame dropping, automatically falling back to software RGB32 playback when unavailable. Thumbnail generation prefers Pure Rust decoding (VP8 / VP9 / H.264) and falls back to WMF capture when needed.
-- **pixiv Ugoira (`animation.json` / `ugoira.json`)**: Starts smooth auto-loop playback immediately with first-frame-first decoding, multithreaded parallel streaming, and GPU shared-texture rendering.
+- **Archives & E-books**:
+  - **ZIP / CBZ** (`.zip`, `.cbz`) & **7z / CB7** (`.7z`, `.cb7`): Standard comic archive formats, including large files.
+  - **EPUB** (`.epub`): Displays pages in the book's reading order.
+  - **PDF** (`.pdf`): Opens and displays smoothly, including large files (with rotation, transparency, and permission-protected PDF support).
+- **Still Images (inside archives)**:
+  - **JPEG** (`.jpg`, `.jpeg`) / **PNG** (`.png`) / **WebP** (`.webp`, with transparency) / **BMP** (`.bmp`) / **GIF** (`.gif`)
+- **Video & Animation**:
+  - **MP4 / M4V / WebM** (`.mp4`, `.m4v`, `.webm`): Auto-loop playback for standalone files and videos inside archives (video-only; no audio or seek bar yet).
+  - **pixiv Ugoira** (`animation.json` / `ugoira.json`): Smooth auto-loop playback.
 
 ### 3. Smart Library Management, Search & Duplicate Detection
 - **Windows natural sorting (`StrCmpLogicalW`) & per-folder preferences**: Matches Windows Explorer ordering and re-sorts immediately without rescanning. Shelf sort order and default view mode are remembered per folder with no history entry limit (defaulting to natural order and spread view for new folders).
@@ -37,7 +40,7 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 ### 4. Comfortable Reading UI & Layout
 - **Seamless center-gutter spread stage & front-matter detection**: Automatically displays covers, final pages, and landscape pages centered singly, and pads narrow right-side pages on the right edge. Supports `S` (advance 1 page), `V` (toggle spread / single page), and `T` (set current page as cover), saved per book.
 - **Floating island pill HUD**: Top header bar unified with the shelf header (with fullscreen and close buttons) and bottom floating pill HUD (monospace page counter, RTL seek bar, settings flyout, tooltips with shortcuts), auto-hiding cursor while reading, and fast 85ms key-repeat page turning.
-- **D3D11 shared-texture video/ugoira & O(1) Mitchell downsampling for still images (512 MiB budget)**: Renders D3D11VA video and ugoira via D3D11 shared textures (`PaintSurface`), while downscaling still images in their native `RGB8`/`L8` format to the physical stage size via SIMD Mitchell filtering before converting to `BGRA` for predictable O(1) memory and low peak RAM. Combined with lock-free Stored/Deflated ZIP caching, SIMD CRC32 (`crc32fast`) verification, single-pass decoding (`zune-jpeg` / `into_decoder()`), direct PDF decoding without PNG round-trips, zero-copy 7z decoding, and chunked dimension scanning, rapid page flipping and book switching stay responsive even on high-resolution manga (page cache limit: 24 pages / estimated 512 MiB).
+- **D3D11 shared-texture video/ugoira & O(1) Mitchell downsampling for still images (256 MiB budget)**: Renders D3D11VA video and ugoira via D3D11 shared textures (`PaintSurface`), while downscaling still images to the physical stage size via SIMD Mitchell filtering before converting to `BGRA` for predictable O(1) memory and low peak RAM. Combined with lock-free Stored/Deflated ZIP caching, SIMD CRC32 (`crc32fast`) verification, single-pass decoding (`zune-jpeg` / `wpd`), lazy `mmap` direct PDF decoding, zero-copy 7z decoding, serialized `open_book` loading, and chunked dimension scanning, rapid page flipping and book switching stay responsive even on high-resolution manga (page cache limit: 16 pages / estimated 256 MiB).
 
 ### 5. Customization, About & Security
 - **Native Windows 11 look (Mica / Mica Alt & integrated custom titlebar)**: Integrates the titlebar into the shelf header with native window dragging, Snap Layouts, and caption buttons. Choose between **Mica**, **Mica Alt**, or **Solid** backgrounds for the shelf, and customize the reader background color via presets (Black / Dark Gray / Gray / White) or a custom HEX value.
@@ -136,7 +139,7 @@ Download either package from the GitHub **Releases** page:
   - `zip` (`deflate-flate2` / `flate2`) / `crc32fast`: ZIP / CBZ / EPUB archive parsing, low-contention fast extraction, and SIMD CRC32 verification
   - `sevenz-rust2`: Pure Rust 7z / CB7 archive parsing and extraction (AES-256 / Bzip2 / PPMd)
   - `lopdf`: Pure Rust PDF embedded image extraction and empty-password decryption
-  - `image` / `fast_image_resize` / `zune-jpeg`: Image decoding, fast resizing, and JPEG encoding
+  - `image` / `fast_image_resize` / `zune-jpeg` / `wpd` (`fearless_simd`): Image decoding (SIMD-accelerated JPEG / WebP), fast resizing, and JPEG encoding
   - `media` / `rust_h264` / `rvp9-decoder` / `windows` (Media Foundation): Video container parsing, frame decoding, and inline playback
   - `notify` / `notify-debouncer-mini`: Debounced filesystem watching
   - `Shlwapi.dll` (`StrCmpLogicalW`): Windows natural sorting

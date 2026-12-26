@@ -6,7 +6,7 @@ use gpui::TestAppContext;
 use manga_viewer::i18n::{self, Locale, LocaleGuard};
 use manga_viewer::platform::hooks::PlatformHooks;
 
-use common::{click_selector, open_app_window, wait_until, TestLibraryEnv};
+use common::{click_selector, open_app_window, wait_until, write_test_zip, TestLibraryEnv};
 
 #[gpui::test]
 async fn settings_tabs_theme_language_and_ng_keywords_via_ui_clicks(cx: &mut TestAppContext) {
@@ -94,7 +94,12 @@ async fn settings_tabs_theme_language_and_ng_keywords_via_ui_clicks(cx: &mut Tes
 async fn settings_clear_cache_confirm_dialog_via_ui_clicks(cx: &mut TestAppContext) {
     let _locale = LocaleGuard::set(Locale::Ja);
     let env = TestLibraryEnv::new();
-    let book = env.write_zip_book("[作者A] キャッシュ本.zip", 1, 0);
+    // 表示中フォルダ（env.manga_dir）と別フォルダのキャッシュを用意する。
+    // クリア後の reload_current_folder() による自動再生成レースを避け、削除結果そのものを決定論的に検証する。
+    let other_dir = env._temp_dir.path().join("other_manga");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let book = other_dir.join("[作者A] キャッシュ本.zip");
+    write_test_zip(&book, 1, 0);
     manga_core::LibraryManager::generate_thumbnail_cache(&book, &env.cache_dir).unwrap();
     assert!(manga_core::LibraryManager::calculate_cache_size(&env.cache_dir).unwrap() > 0);
 
@@ -123,7 +128,7 @@ async fn settings_clear_cache_confirm_dialog_via_ui_clicks(cx: &mut TestAppConte
     assert!(!modal.read_with(&vcx, |m, _| m.is_confirm_dialog_open()));
     assert!(manga_core::LibraryManager::calculate_cache_size(&env.cache_dir).unwrap() > 0);
 
-    // 2. キャッシュクリア -> 確認ダイアログの確定ボタン実クリックで 0 になること
+    // 2. キャッシュクリア -> 確認ダイアログの確定ボタン実クリックで 0 になり完了トーストが出ること
     click_selector(&mut vcx, "btn-cache-clear");
     assert!(modal.read_with(&vcx, |m, _| m.is_confirm_dialog_open()));
     click_selector(&mut vcx, "confirm-ok-btn");
@@ -131,5 +136,9 @@ async fn settings_clear_cache_confirm_dialog_via_ui_clicks(cx: &mut TestAppConte
         manga_core::LibraryManager::calculate_cache_size(&env.cache_dir).unwrap_or(1) == 0
     });
     assert!(cleared, "キャッシュクリア確定後はキャッシュサイズが 0 になるべき");
+    assert_eq!(
+        app.read_with(&vcx, |a, _| a.last_toast_message().map(|s| s.to_string())),
+        Some(i18n::t().settings_cache_cleared.to_string())
+    );
     assert!(vcx.simulate_close());
 }

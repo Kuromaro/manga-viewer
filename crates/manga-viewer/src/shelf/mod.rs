@@ -230,6 +230,7 @@ impl ShelfView {
                                 || view.is_book_near_visible(&ev.book_path);
                             if keep_in_cache {
                                 view.thumbnails.insert(ev.book_path, render_image);
+                                view.report_thumb_cache_perf();
                                 should_notify = true;
                             } else {
                                 view.gc.push(render_image);
@@ -590,6 +591,7 @@ impl ShelfView {
     ) {
         if let Ok(render_img) = decode_bytes_to_render_image(jpeg_bytes) {
             self.thumbnails.insert(book_path.to_path_buf(), render_img);
+            self.report_thumb_cache_perf();
             if let Some(tok) = token_path {
                 if let Some(book) = self.all_books.iter_mut().find(|b| b.path == book_path) {
                     book.thumbnail_path = Some(tok);
@@ -597,6 +599,12 @@ impl ShelfView {
             }
             cx.notify();
         }
+    }
+
+    #[inline]
+    pub(super) fn report_thumb_cache_perf(&self) {
+        #[cfg(feature = "perf-log")]
+        crate::platform::perf_log::set_thumb_cache(self.thumbnails.len());
     }
 
     fn apply_batch_item_to_book(
@@ -919,6 +927,7 @@ impl ShelfView {
         self.duplicate_result = None;
         self.is_checking_duplicates = false;
         self.thumbnails.clear();
+        self.report_thumb_cache_perf();
         self.queued_thumbs.clear();
         self.queued_uncached.clear();
         self.active_priority_uncached.clear();
@@ -966,8 +975,19 @@ impl ShelfView {
                     manga_core::store::clear_all_pending_thumbnails();
 
                     let parser = BookNameParser::new(ng_words);
+                    #[cfg(feature = "perf-log")]
+                    let _perf_scan_t0 = std::time::Instant::now();
                     let mut books = LibraryManager::scan_folder(&folder, &cache_dir, &parser)?;
                     LibraryManager::sort_books(&mut books, sort_order);
+                    #[cfg(feature = "perf-log")]
+                    {
+                        crate::platform::perf_log::set_view(1);
+                        crate::platform::perf_log::record_span(
+                            "shelf_scan",
+                            _perf_scan_t0.elapsed(),
+                            &format!("{{\"books\":{}}}", books.len()),
+                        );
+                    }
                     Ok::<_, manga_core::CoreError>(books)
                 })
                 .await;

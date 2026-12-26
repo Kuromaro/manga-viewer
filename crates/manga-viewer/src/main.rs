@@ -21,6 +21,7 @@ const MIN_WINDOW_WIDTH_PX: f32 = 1024.0;
 const MIN_WINDOW_HEIGHT_PX: f32 = 684.0;
 
 fn main() {
+    let _perf_log = manga_viewer::platform::perf_log::init();
     let initial_arg = std::env::args_os().nth(1).map(PathBuf::from);
     let _single_instance = match SingleInstanceGuard::try_acquire(initial_arg.as_ref()) {
         Some(guard) => Some(guard),

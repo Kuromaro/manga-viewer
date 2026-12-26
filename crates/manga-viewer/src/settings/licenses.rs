@@ -113,6 +113,18 @@ pub const RUST_THIRD_PARTY_LICENSES: &[RustCrateLicense] = &[
         description: "SIMD 最適化高速 JPEG デコーダー",
     },
     RustCrateLicense {
+        name: "wpd",
+        version: "0.2.0 (git: 32db2ea1)",
+        license: "BSD-2-Clause",
+        description: "SIMD 最適化高速 WebP デコーダー",
+    },
+    RustCrateLicense {
+        name: "fearless_simd",
+        version: "1.4.0",
+        license: "Apache-2.0 OR MIT",
+        description: "安全志向 SIMD 抽象化レイヤー（wpd デフォルト機能依存）",
+    },
+    RustCrateLicense {
         name: "fast_image_resize",
         version: "6.2.0",
         license: "MIT OR Apache-2.0",

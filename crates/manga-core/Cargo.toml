@@ -1,6 +1,6 @@
 [package]
 name = "manga-core"
-version = "6.1.0"
+version = "6.2.0"
 edition = "2021"
 description = "Core engine for manga viewer (ZIP/CBZ/7z/CB7/EPUB/PDF parsing, spread layout, thumbnail caching, natural sorting)"
 authors = ["Kuromaro"]
@@ -23,6 +23,7 @@ lopdf = "0.48"
 # 画像デコード & 高速リサイズ
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif"] }
 zune-jpeg = "0.5"
+wpd = { git = "https://github.com/halidecx/wpd.git", rev = "32db2ea1759d2ebf05b6c38bc0d99d84b5876c17" }
 fast_image_resize = "6.2"
 
 # Pure Rust 動画デコード・サムネイル生成

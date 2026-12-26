@@ -794,8 +794,78 @@ impl FolderRedbStore {
 
 }
 
+/// オンメモリに強参照保持する FolderRedbStore の上限数
+/// （1 ストアあたり最大 32MB の内部キャッシュを保持するため、多数フォルダ切替時の肥大化を防止）
+const MAX_OPEN_REDB_STORES: usize = 8;
+
+/// 簡易 LRU で上限管理する `FolderRedbStore` レジストリ
+struct StoreRegistry {
+    map: HashMap<PathBuf, Arc<FolderRedbStore>>,
+    order: std::collections::VecDeque<PathBuf>,
+    capacity: usize,
+}
+
+impl StoreRegistry {
+    fn new(capacity: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn get(&self, key: &Path) -> Option<Arc<FolderRedbStore>> {
+        self.map.get(key).map(Arc::clone)
+    }
+
+    fn touch(&mut self, key: &Path) {
+        if !self.map.contains_key(key) {
+            return;
+        }
+        if self.order.back().is_some_and(|back| back == key) {
+            return;
+        }
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.to_path_buf());
+    }
+
+    fn insert(&mut self, key: PathBuf, store: Arc<FolderRedbStore>) {
+        if self.map.insert(key.clone(), store).is_some() {
+            self.order.retain(|k| k != &key);
+            self.order.push_back(key);
+            return;
+        }
+        self.order.push_back(key);
+        while self.map.len() > self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, key: &Path) {
+        if self.map.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+
+    fn retain(&mut self, mut predicate: impl FnMut(&PathBuf, &mut Arc<FolderRedbStore>) -> bool) {
+        self.map.retain(&mut predicate);
+        self.order.retain(|k| self.map.contains_key(k));
+    }
+
+    fn find_by_file_name(&self, expected_file: &str) -> Vec<(PathBuf, Arc<FolderRedbStore>)> {
+        self.map
+            .iter()
+            .filter(|(k, _)| k.file_name().and_then(|n| n.to_str()) == Some(expected_file))
+            .map(|(k, s)| (k.clone(), Arc::clone(s)))
+            .collect()
+    }
+}
+
 /// プロセス全体で共有するオンメモリ・redbストアレジストリ（高頻度な読み出しを並列化するため RwLock を使用）
-static REDB_STORES: OnceLock<RwLock<HashMap<PathBuf, Arc<FolderRedbStore>>>> = OnceLock::new();
+static REDB_STORES: OnceLock<RwLock<StoreRegistry>> = OnceLock::new();
 /// アンロード後も他スレッドが保持中の `Arc<FolderRedbStore>` を追跡し、二重オープン (`DatabaseAlreadyOpen`) を防ぐ
 static REDB_WEAK_STORES: OnceLock<RwLock<HashMap<PathBuf, std::sync::Weak<FolderRedbStore>>>> =
     OnceLock::new();
@@ -828,9 +898,9 @@ fn register_store(key: PathBuf, store: Arc<FolderRedbStore>) {
             wmap.retain(|_, w| w.strong_count() > 0);
         }
     }
-    let registry = REDB_STORES.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Ok(mut map) = registry.write() {
-        map.insert(key, store);
+    let registry = REDB_STORES.get_or_init(|| RwLock::new(StoreRegistry::new(MAX_OPEN_REDB_STORES)));
+    if let Ok(mut reg) = registry.write() {
+        reg.insert(key, store);
     }
 }
 
@@ -847,36 +917,35 @@ fn normalize_store_key(path: &Path) -> PathBuf {
 
 /// 既にディスク上に .redb ファイルが存在する場合のみオープンする（存在しない場合は空ファイルを作らず None を返す）
 pub fn get_existing_redb_store(db_path: &Path) -> Option<Arc<FolderRedbStore>> {
-    let registry = REDB_STORES.get_or_init(|| RwLock::new(HashMap::new()));
+    let registry = REDB_STORES.get_or_init(|| RwLock::new(StoreRegistry::new(MAX_OPEN_REDB_STORES)));
     let key = normalize_store_key(db_path);
 
     // 1. 共有ロックでの高速キャッシュヒット確認
-    if let Ok(map) = registry.read() {
-        if let Some(store) = map.get(&key) {
-            return Some(Arc::clone(store));
+    if let Some(store) = registry.read().ok().and_then(|reg| reg.get(&key)) {
+        if let Ok(mut reg) = registry.try_write() {
+            reg.touch(&key);
         }
+        return Some(store);
     }
 
     // 2. キャッシュミス時はパス単位ロックのみ取得し、グローバルロック外で FolderRedbStore::open を実行
     let path_lock = get_path_open_lock(&key);
     let _open_guard = path_lock.lock().ok()?;
 
-    if let Ok(map) = registry.read() {
-        if let Some(store) = map.get(&key) {
-            return Some(Arc::clone(store));
-        }
+    if let Some(store) = registry.read().ok().and_then(|reg| reg.get(&key)) {
+        return Some(store);
     }
 
     if !db_path.exists() {
-        if let Ok(mut map) = registry.write() {
-            map.remove(&key);
+        if let Ok(mut reg) = registry.write() {
+            reg.remove(&key);
         }
         return None;
     }
 
     if let Some(alive) = try_upgrade_weak_store(&key) {
-        if let Ok(mut map) = registry.write() {
-            map.insert(key, Arc::clone(&alive));
+        if let Ok(mut reg) = registry.write() {
+            reg.insert(key, Arc::clone(&alive));
         }
         return Some(alive);
     }
@@ -888,13 +957,14 @@ pub fn get_existing_redb_store(db_path: &Path) -> Option<Arc<FolderRedbStore>> {
 
 /// 実際にサムネイルを書き込む際にのみ .redb ファイルをオープン（未作成なら新規作成）する
 pub fn get_or_create_redb_store(db_path: &Path) -> CoreResult<Arc<FolderRedbStore>> {
-    let registry = REDB_STORES.get_or_init(|| RwLock::new(HashMap::new()));
+    let registry = REDB_STORES.get_or_init(|| RwLock::new(StoreRegistry::new(MAX_OPEN_REDB_STORES)));
     let key = normalize_store_key(db_path);
 
-    if let Ok(map) = registry.read() {
-        if let Some(store) = map.get(&key) {
-            return Ok(Arc::clone(store));
+    if let Some(store) = registry.read().ok().and_then(|reg| reg.get(&key)) {
+        if let Ok(mut reg) = registry.try_write() {
+            reg.touch(&key);
         }
+        return Ok(store);
     }
 
     let path_lock = get_path_open_lock(&key);
@@ -902,17 +972,15 @@ pub fn get_or_create_redb_store(db_path: &Path) -> CoreResult<Arc<FolderRedbStor
         CoreError::Io(std::io::Error::other("Failed to lock redb path open mutex"))
     })?;
 
-    if let Ok(map) = registry.read() {
-        if let Some(store) = map.get(&key) {
-            return Ok(Arc::clone(store));
-        }
+    if let Some(store) = registry.read().ok().and_then(|reg| reg.get(&key)) {
+        return Ok(store);
     }
 
     if let Some(alive) = try_upgrade_weak_store(&key) {
-        let mut map = registry.write().map_err(|_| {
+        let mut reg = registry.write().map_err(|_| {
             CoreError::Io(std::io::Error::other("Failed to lock redb store registry"))
         })?;
-        map.insert(key, Arc::clone(&alive));
+        reg.insert(key, Arc::clone(&alive));
         return Ok(alive);
     }
 
@@ -927,8 +995,8 @@ pub fn remove_redb_file(db_path: &Path) {
     let path_lock = get_path_open_lock(&key);
     let _open_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(registry) = REDB_STORES.get() {
-        if let Ok(mut map) = registry.write() {
-            map.remove(&key);
+        if let Ok(mut reg) = registry.write() {
+            reg.remove(&key);
         }
     }
     if let Some(weak_reg) = REDB_WEAK_STORES.get() {
@@ -944,14 +1012,14 @@ pub fn remove_redb_file(db_path: &Path) {
 /// キャッシュディレクトリ内の全 redb ファイルをレジストリ（強参照・弱参照とも）からアンロードする
 pub fn clear_cache_stores(cache_dir: &Path) -> CoreResult<()> {
     let norm_cache = normalize_store_key(cache_dir);
-    let registry = REDB_STORES.get_or_init(|| RwLock::new(HashMap::new()));
-    let mut map = registry.write().map_err(|_| {
+    let registry = REDB_STORES.get_or_init(|| RwLock::new(StoreRegistry::new(MAX_OPEN_REDB_STORES)));
+    let mut reg = registry.write().map_err(|_| {
         CoreError::Io(std::io::Error::other(
             "Failed to lock redb store registry for clear_cache",
         ))
     })?;
-    map.retain(|k, _| !k.starts_with(&norm_cache));
-    drop(map);
+    reg.retain(|k, _| !k.starts_with(&norm_cache));
+    drop(reg);
     if let Some(weak_reg) = REDB_WEAK_STORES.get() {
         if let Ok(mut wmap) = weak_reg.write() {
             wmap.retain(|k, _| !k.starts_with(&norm_cache));
@@ -972,11 +1040,8 @@ pub fn remove_keys_by_folder_hash_in_cache(
     let expected_file = format!("{}.redb", folder_hash);
     let mut targets: Vec<(PathBuf, Arc<FolderRedbStore>)> = if let Some(registry) = REDB_STORES.get()
     {
-        if let Ok(map) = registry.read() {
-            map.iter()
-                .filter(|(k, _)| k.file_name().and_then(|n| n.to_str()) == Some(&expected_file))
-                .map(|(k, s)| (k.clone(), Arc::clone(s)))
-                .collect()
+        if let Ok(reg) = registry.read() {
+            reg.find_by_file_name(&expected_file)
         } else {
             Vec::new()
         }
@@ -1001,8 +1066,8 @@ pub fn remove_keys_by_folder_hash_in_cache(
         if store.is_empty() {
             drop(store);
             if let Some(registry) = REDB_STORES.get() {
-                if let Ok(mut map) = registry.write() {
-                    map.remove(&p);
+                if let Ok(mut reg) = registry.write() {
+                    reg.remove(&p);
                 }
             }
             if let Some(weak_reg) = REDB_WEAK_STORES.get() {
@@ -1131,9 +1196,9 @@ pub fn remove_pending_book_meta(keys: &[&str]) {
 /// 現在のアクティブな本棚 DB 以外の古い FolderRedbStore をオンメモリレジストリから解放する（フォルダ遷移時のメモリ解放）
 pub fn retain_active_store(active_db_path: &Path) {
     if let Some(registry) = REDB_STORES.get() {
-        if let Ok(mut map) = registry.write() {
+        if let Ok(mut reg) = registry.write() {
             let norm_active = normalize_store_key(active_db_path);
-            map.retain(|p, _| p == &norm_active);
+            reg.retain(|p, _| p == &norm_active);
         }
     }
 }
@@ -1357,5 +1422,43 @@ mod tests {
         let reopened = FolderRedbStore::open(&db_path).unwrap();
         let meta_reopened = reopened.get_meta("book_pattern").unwrap();
         assert_eq!(meta_reopened.cover_dhash, Some(expected_hash));
+    }
+
+    #[test]
+    fn test_store_registry_evicts_oldest_and_keeps_weak_ref() {
+        let dir = tempdir().unwrap();
+        let mut reg = StoreRegistry::new(2);
+        let p1 = dir.path().join("s1.redb");
+        let p2 = dir.path().join("s2.redb");
+        let p3 = dir.path().join("s3.redb");
+
+        let s1 = Arc::new(FolderRedbStore::open(&p1).unwrap());
+        let s2 = Arc::new(FolderRedbStore::open(&p2).unwrap());
+        let s3 = Arc::new(FolderRedbStore::open(&p3).unwrap());
+
+        reg.insert(p1.clone(), Arc::clone(&s1));
+        reg.insert(p2.clone(), Arc::clone(&s2));
+        // s1 を最新化すると、次挿入時に退避されるのは s2 になること
+        reg.touch(&p1);
+        reg.insert(p3.clone(), Arc::clone(&s3));
+        assert!(reg.get(&p1).is_some());
+        assert!(reg.get(&p2).is_none());
+        assert!(reg.get(&p3).is_some());
+
+        // グローバルレジストリでも上限超過時に退避されつつ、弱参照から同一インスタンスを再取得できること
+        let total = MAX_OPEN_REDB_STORES + 2;
+        let first_path = dir.path().join("g0.redb");
+        let first_store = get_or_create_redb_store(&first_path).unwrap();
+        for i in 1..total {
+            let p = dir.path().join(format!("g{i}.redb"));
+            let _ = get_or_create_redb_store(&p).unwrap();
+        }
+        let registry = REDB_STORES.get().unwrap().read().unwrap();
+        assert!(registry.map.len() <= MAX_OPEN_REDB_STORES);
+        drop(registry);
+
+        let reacquired = get_existing_redb_store(&first_path).unwrap();
+        assert!(Arc::ptr_eq(&first_store, &reacquired));
+        let _ = clear_cache_stores(dir.path());
     }
 }
