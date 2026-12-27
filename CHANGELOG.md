@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+## [v2.17.0] - 2026-12-27
+
+### ✨ 新機能 (`manga-core` `v7.1.0`)
+- **アーカイブ内アニメーション WebP / GIF 対応**:
+  - ZIP / CBZ / 7z / CB7 / EPUB 内の複数フレーム WebP / GIF を高速ヘッダ・コンテナ走査（`probe_pages_batch_with_cancel` / `detect_animated_image_format`）で自動検出し、リーダー上で見開きモード時も単独表示（`PageSpread::Single`）を強制して自動ループ再生するようにしました。
+  - WebP は `wpd`（`Animation::Composited`）優先＋`image::codecs::webp::WebPDecoder` フォールバック、GIF は `image::codecs::gif::GifDecoder` による逐次キャンバス合成デコード（寸法・512 MiB 割当上限・2,000 フレーム上限付き）を採用しました。
+  - 再生側は 96 MiB キャッシュ予算超過時のストリーミング自動移行、Windows での D3D11 共有テクスチャ／NT ハンドル数抑制（`MAX_CACHED_GPU_FRAMES = 128` 超過時は `CpuBgra` キャッシュへフォールバック）、0ms 遅延の 100ms 補正、最小化時の一時停止、リサイズ拡大時のキャッシュ再構築、D3D11 デバイスロスト時のストリーミング復帰に対応しました。
+  - 32 MiB 超で一次プローブが仮判定（`is_animated = true`）となった静止画 GIF / WebP について、フルデコードで静止画確定した際に `animated_pages` 解除・プレイヤー停止・スプレッド再結合を行い、遅延プローブによる再登録を防ぐ `decoded_static_pages` ガードを追加しました。
+  - 本棚・サムネイル・`MediaType`・`.redb` スキーマ・表紙設定は従来の通常静止画と同一のままです（単体 `.webp` / `.gif` 直接オープンおよび再生操作 UI は対象外）。
+
+### 🔧 公開 API 追加 (`manga-core` `v7.1.0` MINOR)
+- `archive::animated` モジュール（`AnimatedImageFormat`, `is_animated_image_candidate_entry`, `probe_animated_image_from_prefix`, `detect_animated_image_format`, `decode_animated_frames_streaming`）を追加しました。
+- `PageProbeResult` および `MangaArchive::probe_pages_batch_with_cancel` / `decode_page_with_animation_flag` / `decode_page_timed_with_animation_flag` を追加しました（既存 `decode_page` / `get_dimensions_batch_with_cancel` の互換性を維持）。
+
+### 🧪 テスト
+- `manga-core` 185 件（integration 1 / doc 4）、`manga-viewer` 単体 110 件・E2E 全 18 件（`e2e_reader` 6 / `e2e_settings` 2 / `e2e_shelf` 7 / `e2e_ui_components` 3）の通過を確認しました。
+
+### 🔧 依存関係
+- 依存クレートの追加・更新はありません（`RUST_THIRD_PARTY_LICENSES` 同期不要）。
+
 ## [v2.16.1] - 2026-12-27
 
 ### 🐛 バグ修正・安定性強化 (`manga-core` `v7.0.0`)

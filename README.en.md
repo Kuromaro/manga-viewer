@@ -27,6 +27,7 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 - **Still Images (inside archives)**:
   - **JPEG** (`.jpg`, `.jpeg`) / **PNG** (`.png`) / **WebP** (`.webp`, with transparency) / **BMP** (`.bmp`) / **GIF** (`.gif`)
 - **Video & Animation**:
+  - **Animated WebP / GIF** (`.webp`, `.gif`, inside archives): Automatically detects multi-frame images and plays them in an auto-loop with forced single-page display (treated as regular still images for the shelf, thumbnails, and cover setting).
   - **MP4 / M4V / WebM** (`.mp4`, `.m4v`, `.webm`): Auto-loop playback for standalone files and videos inside archives (video-only; no audio or seek bar yet).
   - **pixiv Ugoira** (`animation.json` / `ugoira.json`): Smooth auto-loop playback.
 

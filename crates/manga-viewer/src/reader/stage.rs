@@ -41,6 +41,20 @@ impl ReaderView {
             return self.render_loading_or_video_msg(page_idx, true);
         }
 
+        if self.animated_page_idx == Some(page_idx) {
+            if let Some(frame) = self.animated_frame.clone() {
+                let fitted = self
+                    .resolve_page_dimension(page_idx, &frame)
+                    .and_then(|d| {
+                        fit_size_in_stage(d.width as f32, d.height as f32, stage_w, stage_h)
+                    });
+                return match fitted {
+                    Some((w, h)) => frame.render_sized(w, h, ObjectFit::Contain),
+                    None => frame.render_full(ObjectFit::Contain),
+                };
+            }
+        }
+
         if let Some(frame) = self.page_cache.get(&page_idx).cloned() {
             let fitted = self
                 .resolve_page_dimension(page_idx, &frame)
@@ -48,6 +62,20 @@ impl ReaderView {
             match fitted {
                 Some((w, h)) => frame.render_sized(w, h, ObjectFit::Contain),
                 None => frame.render_full(ObjectFit::Contain),
+            }
+        } else if self.animated_page_idx == Some(page_idx) {
+            if let Some(err) = self.animated_error.clone() {
+                div()
+                    .flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(self.reader_status_text_color(true))
+                    .child(err)
+                    .into_any_element()
+            } else {
+                self.render_loading_or_video_msg(page_idx, false)
             }
         } else {
             self.render_loading_or_video_msg(page_idx, false)
@@ -65,6 +93,12 @@ impl ReaderView {
                 return frame.render_sized(w, h, ObjectFit::Fill);
             }
             return self.render_loading_or_video_msg(page_idx, true);
+        }
+
+        if self.animated_page_idx == Some(page_idx) {
+            if let Some(frame) = self.animated_frame.clone() {
+                return frame.render_sized(w, h, ObjectFit::Fill);
+            }
         }
 
         if let Some(frame) = self.page_cache.get(&page_idx).cloned() {
@@ -93,6 +127,19 @@ impl ReaderView {
                 };
             }
             return self.render_loading_or_video_msg(page_idx, true);
+        }
+
+        if self.animated_page_idx == Some(page_idx) {
+            if let Some(frame) = self.animated_frame.clone() {
+                let fitted = target_frame.or_else(|| {
+                    let dim = self.resolve_page_dimension(page_idx, &frame)?;
+                    fit_size_in_half_stage(dim.width as f32, dim.height as f32, stage_w, stage_h)
+                });
+                return match fitted {
+                    Some((w, h)) => frame.render_sized(w, h, ObjectFit::Contain),
+                    None => frame.render_full(ObjectFit::Contain),
+                };
+            }
         }
 
         if let Some(frame) = self.page_cache.get(&page_idx).cloned() {

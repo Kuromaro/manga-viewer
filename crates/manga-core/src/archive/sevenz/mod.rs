@@ -23,11 +23,11 @@ use crate::naming::natural_compare;
 
 use super::zip::{parse_ugoira_metadata, read_entry_limited};
 use super::{
-    get_image_dimension_from_bytes, is_macos_system_entry, is_valid_image_entry,
+    animated, get_image_dimension_from_bytes, is_macos_system_entry, is_valid_image_entry,
     is_valid_static_image_entry, is_video_entry, ArchiveImageEntry, ByteRangeSpec,
-    FastInspectResult, MangaArchive, MediaRangeResult, MediaType, SharedArchiveData,
-    UgoiraMetadata, VideoPreviewRangeResult, MAX_ENTRY_UNCOMPRESSED_SIZE,
-    MAX_METADATA_UNCOMPRESSED_SIZE, MAX_VIDEO_UNCOMPRESSED_SIZE,
+    FastInspectResult, MangaArchive, MediaRangeResult, MediaType, PageProbeResult,
+    SharedArchiveData, UgoiraMetadata, VideoPreviewRangeResult, MAX_ANIMATION_FULL_PROBE_BYTES,
+    MAX_ENTRY_UNCOMPRESSED_SIZE, MAX_METADATA_UNCOMPRESSED_SIZE, MAX_VIDEO_UNCOMPRESSED_SIZE,
 };
 
 /// 7z ヘッダー・辞書デコード時のメモリ上限（256 MB）
@@ -508,13 +508,13 @@ impl SevenZArchiveState {
         Ok(arc_bytes.as_ref().clone())
     }
 
-    /// 複数ページの画像寸法を一括取得する（ソリッドブロックは段階キャッシュ経由、非ソリッドは先頭2KBのみ）
-    pub(crate) fn get_dimensions_batch_with_cancel(
+    /// 複数ページの画像寸法とアニメーション有無を一括取得する（ソリッドブロックは段階キャッシュ経由、非ソリッドは先頭2KBのみ）
+    pub(crate) fn probe_pages_batch_with_cancel(
         &self,
         entries: &[ArchiveImageEntry],
         page_indices: &[usize],
         cancel_token: Option<&AtomicBool>,
-    ) -> CoreResult<Vec<(usize, ImageDimension)>> {
+    ) -> CoreResult<Vec<PageProbeResult>> {
         let mut results = Vec::with_capacity(page_indices.len());
 
         for &page_index in page_indices {
@@ -531,7 +531,11 @@ impl SevenZArchiveState {
                 continue;
             };
             if is_video_entry(&entry.name) {
-                results.push((page_index, ImageDimension::new(1920, 1080)));
+                results.push(PageProbeResult {
+                    page_index,
+                    dimension: Some(ImageDimension::new(1920, 1080)),
+                    is_animated: false,
+                });
                 continue;
             }
 
@@ -544,10 +548,16 @@ impl SevenZArchiveState {
 
             if loc.is_solid_block {
                 if let Ok(bytes) = self.extract_solid_page_arc(block_index, page_index) {
-                    if let Some(dim) = get_image_dimension_from_bytes(&bytes)
-                        .filter(|d| MangaArchive::validate_image_dimensions(d.width, d.height).is_ok())
-                    {
-                        results.push((page_index, dim));
+                    let dimension = get_image_dimension_from_bytes(&bytes).filter(|d| {
+                        MangaArchive::validate_image_dimensions(d.width, d.height).is_ok()
+                    });
+                    let is_animated = animated::detect_animated_image_format(&bytes).is_some();
+                    if dimension.is_some() || is_animated {
+                        results.push(PageProbeResult {
+                            page_index,
+                            dimension,
+                            is_animated,
+                        });
                     }
                 }
             } else {
@@ -563,10 +573,35 @@ impl SevenZArchiveState {
                     2048,
                     &self.path,
                 ) {
-                    if let Some(dim) = get_image_dimension_from_bytes(&header_bytes).filter(|d| {
+                    let dimension = get_image_dimension_from_bytes(&header_bytes).filter(|d| {
                         MangaArchive::validate_image_dimensions(d.width, d.height).is_ok()
-                    }) {
-                        results.push((page_index, dim));
+                    });
+                    let is_animated = match animated::probe_animated_image_from_prefix(&header_bytes)
+                    {
+                        Some(v) => v,
+                        None => {
+                            if self.cancel_flag.load(Ordering::Acquire)
+                                || cancel_token.is_some_and(|c| c.load(Ordering::Relaxed))
+                            {
+                                break;
+                            }
+                            if entry.uncompressed_size <= MAX_ANIMATION_FULL_PROBE_BYTES {
+                                self.extract_page_bytes_arc(page_index, &entry.name)
+                                    .ok()
+                                    .is_some_and(|b| {
+                                        animated::detect_animated_image_format(&b).is_some()
+                                    })
+                            } else {
+                                true
+                            }
+                        }
+                    };
+                    if dimension.is_some() || is_animated {
+                        results.push(PageProbeResult {
+                            page_index,
+                            dimension,
+                            is_animated,
+                        });
                     }
                 }
             }

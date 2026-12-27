@@ -23,6 +23,7 @@ use crate::input_bindings::{
     format_key_display, resolve_mouse_button_action, resolve_reader_key_action,
     resolve_wheel_action, ReaderAction,
 };
+use crate::media::animated_player::{AnimatedFrameEvent, AnimatedImagePlayer};
 use crate::media::ugoira_player::{AdvanceOutcome, UgoiraEvent, UgoiraPlayerState};
 use crate::media::wmf_player::{VideoFrameEvent, WmfVideoPlayer};
 use crate::reader::hud::{
@@ -290,7 +291,7 @@ impl Drop for PrefetchJobGuard<'_> {
 }
 
 enum PageLoadOutcome {
-    Loaded(VisualFrame, Option<ImageDimension>, Option<(u32, u32)>),
+    Loaded(VisualFrame, Option<ImageDimension>, Option<(u32, u32)>, bool),
     Failed(String),
     Skipped,
 }
@@ -308,7 +309,7 @@ struct OpenBookJob {
 type OpenBookPayload = (
     Arc<MangaArchive>,
     Option<manga_core::store::BookSettings>,
-    Option<(VisualFrame, ImageDimension, Option<(u32, u32)>)>,
+    Option<(VisualFrame, ImageDimension, Option<(u32, u32)>, bool)>,
 );
 
 struct OpenBookOutcome {
@@ -478,7 +479,7 @@ fn run_open_book_job(
             }
             #[cfg(feature = "perf-log")]
             let _perf_p0_t0 = Instant::now();
-            let decoded_res = archive.decode_page(0);
+            let decoded_res = archive.decode_page_with_animation_flag(0);
             #[cfg(feature = "perf-log")]
             {
                 let superseded = open_req_bg.load(Ordering::SeqCst) != req_id;
@@ -497,12 +498,13 @@ fn run_open_book_job(
             }
             decoded_res.ok()
         },
-        |dyn_img| {
+        |(dyn_img, is_animated)| {
             let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
             Some((
                 dynamic_image_to_visual_frame(dyn_img, target_box),
                 dim,
                 target_box,
+                is_animated,
             ))
         },
     );
@@ -717,6 +719,11 @@ pub struct ReaderView {
     dimensions: Vec<Option<ImageDimension>>,
     last_known_portrait_dim: Option<ImageDimension>,
     video_pages: Vec<usize>,
+    animated_pages: HashSet<usize>,
+    /// フルデコードで静止画と確定したページ（遅延到着したプローブの仮判定による再登録を防ぐ）
+    decoded_static_pages: HashSet<usize>,
+    /// フルデコードで複数フレームアニメーションと確定したページ（巨大ページの二重展開防止用）
+    confirmed_animated_pages: HashSet<usize>,
     view_mode: ViewMode,
     front_matter: Option<FrontMatterSpec>,
     is_manual_offset_adjusted: bool,
@@ -755,6 +762,14 @@ pub struct ReaderView {
     video_error: Option<String>,
     video_target_box: Arc<AtomicU64>,
     video_tx: flume::Sender<VideoFrameEvent>,
+
+    // アニメーション GIF / WebP 再生状態
+    animated_player: Option<AnimatedImagePlayer>,
+    animated_gen: u64,
+    animated_frame: Option<VisualFrame>,
+    animated_page_idx: Option<usize>,
+    animated_error: Option<String>,
+    animated_tx: flume::Sender<AnimatedFrameEvent>,
 
     // HUD / スクラブ / フライアウト設定 / カーソル自動非表示 / 85ms 連射制御
     show_top_hud: bool,
@@ -816,6 +831,7 @@ impl ReaderView {
         let prefetch_queue = PrefetchQueue::new();
         let (ugoira_tx, ugoira_rx) = flume::unbounded::<UgoiraEvent>();
         let (video_tx, video_rx) = flume::bounded::<VideoFrameEvent>(2);
+        let (animated_tx, animated_rx) = flume::bounded::<AnimatedFrameEvent>(2);
         let generation = Arc::new(AtomicU64::new(0));
         let open_req_gen = Arc::new(AtomicU64::new(0));
         let open_book_queue = OpenBookQueue::spawn(Arc::clone(&open_req_gen), open_tx);
@@ -846,9 +862,11 @@ impl ReaderView {
                         continue;
                     }
                     #[cfg(not(feature = "perf-log"))]
-                    let mut decoded = job.archive.decode_page(job.page_idx);
+                    let mut decoded = job.archive.decode_page_with_animation_flag(job.page_idx);
                     #[cfg(feature = "perf-log")]
-                    let mut decoded = job.archive.decode_page_timed(job.page_idx);
+                    let mut decoded = job
+                        .archive
+                        .decode_page_timed_with_animation_flag(job.page_idx);
                     if decoded.is_err()
                         && gen_ref.load(Ordering::SeqCst) == job.gen_id
                         && queue.is_job_relevant(job.gen_id, job.page_idx)
@@ -859,11 +877,13 @@ impl ReaderView {
                         {
                             #[cfg(not(feature = "perf-log"))]
                             {
-                                decoded = job.archive.decode_page(job.page_idx);
+                                decoded = job.archive.decode_page_with_animation_flag(job.page_idx);
                             }
                             #[cfg(feature = "perf-log")]
                             {
-                                decoded = job.archive.decode_page_timed(job.page_idx);
+                                decoded = job
+                                    .archive
+                                    .decode_page_timed_with_animation_flag(job.page_idx);
                             }
                         }
                     }
@@ -879,7 +899,7 @@ impl ReaderView {
                     }
                     let outcome = match decoded {
                         #[cfg(not(feature = "perf-log"))]
-                        Ok(dyn_img) => {
+                        Ok((dyn_img, is_animated)) => {
                             let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
                             let render_img = dynamic_image_to_visual_frame(dyn_img, job.target_box);
                             if gen_ref.load(Ordering::SeqCst) != job.gen_id
@@ -888,10 +908,15 @@ impl ReaderView {
                                 drop(render_img);
                                 continue;
                             }
-                            PageLoadOutcome::Loaded(render_img, Some(dim), job.target_box)
+                            PageLoadOutcome::Loaded(
+                                render_img,
+                                Some(dim),
+                                job.target_box,
+                                is_animated,
+                            )
                         }
                         #[cfg(feature = "perf-log")]
-                        Ok((dyn_img, timing)) => {
+                        Ok((dyn_img, timing, is_animated)) => {
                             let dim = ImageDimension::new(dyn_img.width(), dyn_img.height());
                             let _perf_rs_t0 = Instant::now();
                             let render_img = dynamic_image_to_visual_frame(dyn_img, job.target_box);
@@ -932,7 +957,12 @@ impl ReaderView {
                                 drop(render_img);
                                 continue;
                             }
-                            PageLoadOutcome::Loaded(render_img, Some(dim), job.target_box)
+                            PageLoadOutcome::Loaded(
+                                render_img,
+                                Some(dim),
+                                job.target_box,
+                                is_animated,
+                            )
                         }
                         Err(e) => PageLoadOutcome::Failed(e.to_string()),
                     };
@@ -957,124 +987,7 @@ impl ReaderView {
                 }
                 let ok = this
                     .update(cx, |view, cx| {
-                        let cur_gen = view.generation.load(Ordering::SeqCst);
-                        let mut cache_inserted = false;
-                        let mut needs_notify = false;
-                        let mut needs_resync = false;
-                        let mut dim_update_snapshot: Option<(Vec<PageSpread>, usize)> = None;
-
-                        for (gen_id, page_idx, res) in batch {
-                            if cur_gen != gen_id {
-                                if let PageLoadOutcome::Loaded(img, _, _) = res {
-                                    img.retire(&view.gc);
-                                }
-                                continue;
-                            }
-                            view.loading_pages.remove(&page_idx);
-                            let in_current = view
-                                .spreads
-                                .get(view.current_spread_idx)
-                                .is_some_and(|s| s.page_indices().contains(&page_idx));
-                            match res {
-                                PageLoadOutcome::Loaded(img, dim_opt, target_box) => {
-                                    view.page_errors.remove(&page_idx);
-                                    let orig_dim = dim_opt.or_else(|| {
-                                        view.dimensions.get(page_idx).copied().flatten()
-                                    });
-                                    if let Some(dim) = dim_opt {
-                                        view.record_fallback_dimension(dim);
-                                        if let Some(slot) = view.dimensions.get_mut(page_idx) {
-                                            if slot.is_none() {
-                                                if dim_update_snapshot.is_none() {
-                                                    dim_update_snapshot = Some((
-                                                        view.spreads.clone(),
-                                                        view.current_spread_idx,
-                                                    ));
-                                                }
-                                                *slot = Some(dim);
-                                            }
-                                        }
-                                    }
-                                    let target_box_matches = is_cached_frame_fresh_for_box(
-                                        &img,
-                                        target_box,
-                                        orig_dim,
-                                        view.target_box_for_page(page_idx),
-                                    );
-                                    if let Some(prev) = view.page_cache.insert(page_idx, img) {
-                                        prev.retire(&view.gc);
-                                    }
-                                    view.page_cache_phys_size.insert(page_idx, target_box);
-                                    cache_inserted = true;
-                                    if in_current {
-                                        needs_notify = true;
-                                    }
-                                    if !target_box_matches
-                                        && view.prefetch_queue.is_job_relevant(gen_id, page_idx)
-                                    {
-                                        needs_resync = true;
-                                    }
-                                }
-                                PageLoadOutcome::Failed(e) => {
-                                    view.page_errors.insert(
-                                        page_idx,
-                                        format!(
-                                            "{}: {}",
-                                            i18n::t().reader_page_load_error_prefix,
-                                            e
-                                        ),
-                                    );
-                                    if in_current {
-                                        needs_notify = true;
-                                    }
-                                }
-                                PageLoadOutcome::Skipped => {
-                                    if !view.is_opening_book
-                                        && in_current
-                                        && !view.page_cache.contains_key(&page_idx)
-                                    {
-                                        needs_resync = true;
-                                        needs_notify = true;
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Some((prev_spreads, prev_idx)) = dim_update_snapshot {
-                            view.recompute_spreads();
-                            if view.spreads != prev_spreads || view.current_spread_idx != prev_idx {
-                                needs_notify = true;
-                                if view.spreads.get(view.current_spread_idx)
-                                    != prev_spreads.get(prev_idx)
-                                {
-                                    needs_resync = true;
-                                }
-                            }
-                        }
-
-                        if cache_inserted {
-                            let anchor = view.current_anchor_page();
-                            let protected = view
-                                .spreads
-                                .get(view.current_spread_idx)
-                                .map(|s| s.page_indices())
-                                .unwrap_or_default();
-                            retain_page_cache_by_distance(
-                                &mut view.page_cache,
-                                &view.gc,
-                                PAGE_CACHE_LIMIT,
-                                PAGE_CACHE_MAX_BYTES,
-                                anchor,
-                                &protected,
-                            );
-                            view.page_cache_phys_size
-                                .retain(|&p, _| view.page_cache.contains_key(&p));
-                            view.report_page_cache_perf();
-                        }
-                        if needs_resync {
-                            view.sync_media_or_prefetch();
-                        }
-                        if needs_notify {
+                        if view.apply_page_load_batch(batch) {
                             cx.notify();
                         }
                     })
@@ -1240,6 +1153,60 @@ impl ReaderView {
         })
         .detach();
 
+        // アニメーション GIF / WebP フレーム受信タスク
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = animated_rx.recv_async().await {
+                let ok = this
+                    .update(cx, |view, cx| {
+                        match ev {
+                            AnimatedFrameEvent::Frame { generation, image } => {
+                                if view.animated_player.is_none()
+                                    || generation != view.animated_gen
+                                {
+                                    image.retire(&view.gc);
+                                    return;
+                                }
+                                if let Some(player) = &view.animated_player {
+                                    player.set_paused((view.hooks.is_own_window_minimized)());
+                                }
+                                if let Some((w, h)) = image.dimensions() {
+                                    let dim = ImageDimension::new(w, h);
+                                    view.record_fallback_dimension(dim);
+                                    if let Some(ap) = view.animated_page_idx {
+                                        if let Some(slot) = view.dimensions.get_mut(ap) {
+                                            if slot.is_none() {
+                                                *slot = Some(dim);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(prev) = view.animated_frame.replace(image) {
+                                    prev.retire(&view.gc);
+                                }
+                                view.animated_error = None;
+                            }
+                            AnimatedFrameEvent::Error {
+                                generation,
+                                message,
+                            } => {
+                                if view.animated_player.is_none()
+                                    || generation != view.animated_gen
+                                {
+                                    return;
+                                }
+                                view.animated_error = Some(message);
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // 書籍オープン結果受信タスク（直列化キューからの完了反映・陳腐化結果の即破棄）
         let open_req_ref = Arc::clone(&open_req_gen);
         cx.spawn(async move |this, cx| {
@@ -1254,7 +1221,7 @@ impl ReaderView {
                             result,
                         } = outcome;
                         if open_req_ref.load(Ordering::SeqCst) != req_id {
-                            if let Ok((_, _, Some((img, _, _)))) = result {
+                            if let Ok((_, _, Some((img, _, _, _)))) = result {
                                 img.retire(&view.gc);
                             }
                             return;
@@ -1306,10 +1273,16 @@ impl ReaderView {
                                 view.archive = Some(Arc::clone(&archive));
                                 view.status_message = None;
 
-                                if let Some((img0, dim0, box0)) = first_page_opt {
+                                if let Some((img0, dim0, box0, is_anim0)) = first_page_opt {
                                     view.record_fallback_dimension(dim0);
                                     if let Some(slot) = view.dimensions.get_mut(0) {
                                         *slot = Some(dim0);
+                                    }
+                                    if is_anim0 {
+                                        view.animated_pages.insert(0);
+                                        view.confirmed_animated_pages.insert(0);
+                                    } else {
+                                        view.decoded_static_pages.insert(0);
                                     }
                                     if let Some(prev) = view.page_cache.insert(0, img0) {
                                         prev.retire(&view.gc);
@@ -1384,6 +1357,9 @@ impl ReaderView {
             dimensions: Vec::new(),
             last_known_portrait_dim: None,
             video_pages: Vec::new(),
+            animated_pages: HashSet::new(),
+            decoded_static_pages: HashSet::new(),
+            confirmed_animated_pages: HashSet::new(),
             view_mode: ViewMode::Spread,
             front_matter: None,
             is_manual_offset_adjusted: false,
@@ -1416,6 +1392,12 @@ impl ReaderView {
             video_error: None,
             video_target_box,
             video_tx,
+            animated_player: None,
+            animated_gen: 0,
+            animated_frame: None,
+            animated_page_idx: None,
+            animated_error: None,
+            animated_tx,
             show_top_hud: false,
             show_bottom_hud: false,
             is_settings_open: false,
@@ -1665,6 +1647,13 @@ impl ReaderView {
                 }
             }
         }
+        if let Some(frame) = self.animated_frame.as_ref() {
+            if !frame.is_valid_for_current_device() {
+                if let Some(prev) = self.animated_frame.take() {
+                    prev.retire(&self.gc);
+                }
+            }
+        }
         let ugoira_stale = self
             .ugoira_state
             .as_ref()
@@ -1728,6 +1717,7 @@ impl ReaderView {
         }
         self.stop_ugoira();
         self.stop_video();
+        self.stop_animated();
         if let Some(prev) = self.archive.take() {
             if wait_archive {
                 prev.cancel_and_wait_background_work(Duration::from_millis(500));
@@ -1747,6 +1737,9 @@ impl ReaderView {
         self.dimensions.clear();
         self.last_known_portrait_dim = None;
         self.video_pages.clear();
+        self.animated_pages.clear();
+        self.decoded_static_pages.clear();
+        self.confirmed_animated_pages.clear();
         self.spreads.clear();
         self.page_in_paired_spread.clear();
         self.cached_book_title = SharedString::default();
@@ -1779,6 +1772,221 @@ impl ReaderView {
         }
         self.video_page_idx = None;
         self.video_error = None;
+    }
+
+    fn stop_animated(&mut self) {
+        self.animated_gen = self.animated_gen.wrapping_add(1);
+        if let Some(p) = self.animated_player.take() {
+            p.stop();
+        }
+        if let Some(prev) = self.animated_frame.take() {
+            prev.retire(&self.gc);
+        }
+        self.animated_page_idx = None;
+        self.animated_error = None;
+    }
+
+    /// デコード結果のアニメーション判定を反映する。
+    /// 状態が変化した場合（追加・プローブ仮判定からの解除・再生停止）は `true` を返す。
+    fn apply_decoded_animation_flag(&mut self, page_idx: usize, is_animated: bool) -> bool {
+        if is_animated {
+            self.decoded_static_pages.remove(&page_idx);
+            let inserted = self.animated_pages.insert(page_idx);
+            let confirmed = self.confirmed_animated_pages.insert(page_idx);
+            inserted || (confirmed && self.animated_page_idx != Some(page_idx))
+        } else {
+            self.confirmed_animated_pages.remove(&page_idx);
+            self.decoded_static_pages.insert(page_idx);
+            let removed = self.animated_pages.remove(&page_idx);
+            let stopped = if self.animated_page_idx == Some(page_idx) {
+                self.stop_animated();
+                true
+            } else {
+                false
+            };
+            removed || stopped
+        }
+    }
+
+    /// `spawn_dimension_scan` のプローブ結果を反映する。
+    /// 既にフルデコードで静止画確定済みのページは仮判定（`is_animated = true`）で再登録しない。
+    pub(super) fn apply_dimension_probe_results(
+        &mut self,
+        probed: Vec<manga_core::PageProbeResult>,
+    ) -> bool {
+        let prev_spreads = self.spreads.clone();
+        let prev_idx = self.current_spread_idx;
+        let prev_cur_dims: Vec<Option<manga_core::ImageDimension>> = prev_spreads
+            .get(prev_idx)
+            .map(|s| {
+                s.page_indices()
+                    .into_iter()
+                    .map(|p| self.dimensions.get(p).copied().flatten())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut animated_changed = false;
+        for p in probed {
+            if let Some(dim) = p.dimension {
+                self.record_fallback_dimension(dim);
+                if let Some(slot) = self.dimensions.get_mut(p.page_index) {
+                    *slot = Some(dim);
+                }
+            }
+            if p.is_animated
+                && !self.decoded_static_pages.contains(&p.page_index)
+                && self.animated_pages.insert(p.page_index)
+            {
+                animated_changed = true;
+            }
+        }
+        self.recompute_spreads();
+        let new_cur_dims: Vec<Option<manga_core::ImageDimension>> = self
+            .spreads
+            .get(self.current_spread_idx)
+            .map(|s| {
+                s.page_indices()
+                    .into_iter()
+                    .map(|p| self.dimensions.get(p).copied().flatten())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if animated_changed
+            || self.spreads != prev_spreads
+            || self.current_spread_idx != prev_idx
+            || new_cur_dims != prev_cur_dims
+        {
+            self.sync_media_or_prefetch();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_page_load_batch(&mut self, batch: Vec<PageLoadResult>) -> bool {
+        let cur_gen = self.generation.load(Ordering::SeqCst);
+        let mut cache_inserted = false;
+        let mut needs_notify = false;
+        let mut needs_resync = false;
+        let mut dim_update_snapshot: Option<(Vec<PageSpread>, usize)> = None;
+
+        for (gen_id, page_idx, res) in batch {
+            if cur_gen != gen_id {
+                if let PageLoadOutcome::Loaded(img, _, _, _) = res {
+                    img.retire(&self.gc);
+                }
+                continue;
+            }
+            self.loading_pages.remove(&page_idx);
+            let in_current = self
+                .spreads
+                .get(self.current_spread_idx)
+                .is_some_and(|s| s.page_indices().contains(&page_idx));
+            match res {
+                PageLoadOutcome::Loaded(img, dim_opt, target_box, is_animated) => {
+                    self.page_errors.remove(&page_idx);
+                    let was_playing = self.animated_page_idx == Some(page_idx);
+                    if self.apply_decoded_animation_flag(page_idx, is_animated) {
+                        if dim_update_snapshot.is_none() {
+                            dim_update_snapshot =
+                                Some((self.spreads.clone(), self.current_spread_idx));
+                        }
+                        if in_current || was_playing {
+                            needs_resync = true;
+                            needs_notify = true;
+                        }
+                    }
+                    let orig_dim = dim_opt
+                        .or_else(|| self.dimensions.get(page_idx).copied().flatten());
+                    if let Some(dim) = dim_opt {
+                        self.record_fallback_dimension(dim);
+                        if let Some(slot) = self.dimensions.get_mut(page_idx) {
+                            if slot.is_none() {
+                                if dim_update_snapshot.is_none() {
+                                    dim_update_snapshot = Some((
+                                        self.spreads.clone(),
+                                        self.current_spread_idx,
+                                    ));
+                                }
+                                *slot = Some(dim);
+                            }
+                        }
+                    }
+                    let target_box_matches = is_cached_frame_fresh_for_box(
+                        &img,
+                        target_box,
+                        orig_dim,
+                        self.target_box_for_page(page_idx),
+                    );
+                    if let Some(prev) = self.page_cache.insert(page_idx, img) {
+                        prev.retire(&self.gc);
+                    }
+                    self.page_cache_phys_size.insert(page_idx, target_box);
+                    cache_inserted = true;
+                    if in_current {
+                        needs_notify = true;
+                    }
+                    if !target_box_matches
+                        && self.prefetch_queue.is_job_relevant(gen_id, page_idx)
+                    {
+                        needs_resync = true;
+                    }
+                }
+                PageLoadOutcome::Failed(e) => {
+                    self.page_errors.insert(
+                        page_idx,
+                        format!("{}: {}", i18n::t().reader_page_load_error_prefix, e),
+                    );
+                    if in_current {
+                        needs_notify = true;
+                    }
+                }
+                PageLoadOutcome::Skipped => {
+                    if !self.is_opening_book
+                        && in_current
+                        && !self.page_cache.contains_key(&page_idx)
+                    {
+                        needs_resync = true;
+                        needs_notify = true;
+                    }
+                }
+            }
+        }
+
+        if let Some((prev_spreads, prev_idx)) = dim_update_snapshot {
+            self.recompute_spreads();
+            if self.spreads != prev_spreads || self.current_spread_idx != prev_idx {
+                needs_notify = true;
+                if self.spreads.get(self.current_spread_idx) != prev_spreads.get(prev_idx) {
+                    needs_resync = true;
+                }
+            }
+        }
+
+        if cache_inserted {
+            let anchor = self.current_anchor_page();
+            let protected = self
+                .spreads
+                .get(self.current_spread_idx)
+                .map(|s| s.page_indices())
+                .unwrap_or_default();
+            retain_page_cache_by_distance(
+                &mut self.page_cache,
+                &self.gc,
+                PAGE_CACHE_LIMIT,
+                PAGE_CACHE_MAX_BYTES,
+                anchor,
+                &protected,
+            );
+            self.page_cache_phys_size
+                .retain(|&p, _| self.page_cache.contains_key(&p));
+            self.report_page_cache_perf();
+        }
+        if needs_resync {
+            self.sync_media_or_prefetch();
+        }
+        needs_notify
     }
 
     fn start_ugoira_animation_loop(&self, initial_delay: Duration, cx: &mut Context<Self>) {
@@ -1875,6 +2083,8 @@ impl ReaderView {
         } else {
             self.front_matter
         };
+        let mut force_single_pages = self.video_pages.clone();
+        force_single_pages.extend(self.animated_pages.iter().copied());
         let engine = LayoutEngine::with_options(auto_left);
         #[cfg(feature = "perf-log")]
         let _perf_lay_t0 = Instant::now();
@@ -1886,7 +2096,7 @@ impl ReaderView {
             manga_core::layout::SpreadLayoutOptions {
                 anchor_page: self.anchor_page,
                 front_matter: effective_fm,
-                video_pages: &self.video_pages,
+                video_pages: &force_single_pages,
             },
         );
         #[cfg(feature = "perf-log")]
@@ -2244,6 +2454,11 @@ impl ReaderView {
         }
         if self.video_page_idx.is_some() {
             return self.video_frame.is_some() || self.video_error.is_some();
+        }
+        if let Some(ap) = self.animated_page_idx {
+            return self.animated_frame.is_some()
+                || self.animated_error.is_some()
+                || self.page_cache.contains_key(&ap);
         }
         let Some(spread) = self.spreads.get(self.current_spread_idx) else {
             return true;
@@ -2605,6 +2820,9 @@ impl Render for ReaderView {
         let ent_hud = ent.clone();
 
         if let Some(player) = &self.video_player {
+            player.set_paused((self.hooks.is_own_window_minimized)());
+        }
+        if let Some(player) = &self.animated_player {
             player.set_paused((self.hooks.is_own_window_minimized)());
         }
 
@@ -3539,5 +3757,279 @@ mod tests {
         assert!(super::should_throttle_held_nav(false, false, true));
         assert!(!super::should_throttle_held_nav(false, true, false));
         assert!(!super::should_throttle_held_nav(false, false, false));
+    }
+
+    #[gpui::test]
+    async fn static_decode_clears_probed_animated_page_stops_player_and_recomputes_spreads(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext;
+        cx.executor().allow_parking();
+        use std::io::Write;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use manga_core::{
+            ConfigManager, ImageDimension, MangaArchive, PageSpread, StoragePaths, ThemeMode,
+            ViewMode, WindowMaterial,
+        };
+        use parking_lot::Mutex;
+
+        let temp = tempfile::tempdir().unwrap();
+        let zip_path = temp.path().join("static_large_probe.zip");
+        let mut png_bytes = Vec::new();
+        image::RgbaImage::from_pixel(40, 60, image::Rgba([180, 180, 180, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 1..=5 {
+                zw.start_file(format!("{i:03}.png"), opts).unwrap();
+                zw.write_all(&png_bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
+
+        let paths = StoragePaths::from_custom_base(temp.path(), true);
+        let mut cfg = ConfigManager::new(paths);
+        cfg.config_mut().auto_left_second_page = false;
+        let config_manager = Arc::new(Mutex::new(cfg));
+        let is_reader_active = Arc::new(AtomicBool::new(true));
+        let gc = crate::ui::image_cache::TextureGcQueue::new();
+        let theme = crate::ui::theme::ThemeTokens::resolve_with_material_support(
+            ThemeMode::Dark,
+            WindowMaterial::Solid,
+            false,
+        );
+
+        let reader = cx.new(|cx| {
+            super::ReaderView::new_with_hooks(
+                config_manager,
+                is_reader_active,
+                gc,
+                theme,
+                crate::platform::hooks::PlatformHooks::headless_test(),
+                cx,
+            )
+        });
+
+        let dummy_img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            40,
+            60,
+            image::Rgba([100, 150, 200, 255]),
+        ));
+        let loaded_frame = crate::image_util::dynamic_image_to_visual_frame(dummy_img, None);
+
+        reader.update(cx, |view, _cx| {
+            let gen_id = view.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            view.is_opening_book = false;
+            view.archive = Some(Arc::clone(&archive));
+            view.total_pages = 5;
+            view.dimensions = vec![Some(ImageDimension::new(40, 60)); 5];
+            view.view_mode = ViewMode::Spread;
+            view.front_matter = None;
+            view.is_manual_offset_adjusted = false;
+            // >32 MiB のプローブ保留により page 2 がアニメ仮判定されている状態を模擬
+            view.animated_pages.insert(2);
+            view.recompute_spreads();
+            assert_eq!(
+                view.spreads,
+                vec![
+                    PageSpread::Single { page_index: 0 },
+                    PageSpread::Single { page_index: 1 },
+                    PageSpread::Single { page_index: 2 },
+                    PageSpread::Spread {
+                        right_page: Some(3),
+                        left_page: Some(4),
+                    },
+                ]
+            );
+
+            // page 2 を表示し、アニメーションプレイヤー起動済みの状態を作る
+            view.current_spread_idx = 2;
+            view.sync_media_or_prefetch();
+            let gen_before_stop = view.animated_gen;
+            assert_eq!(view.animated_page_idx, Some(2));
+            assert!(view.animated_player.is_some());
+
+            // 本デコードが静止画（is_animated = false）と判明したバッチを反映
+            let needs_notify = view.apply_page_load_batch(vec![(
+                gen_id,
+                2,
+                super::PageLoadOutcome::Loaded(
+                    loaded_frame,
+                    Some(ImageDimension::new(40, 60)),
+                    None,
+                    false,
+                ),
+            )]);
+            assert!(needs_notify);
+            assert!(!view.animated_pages.contains(&2));
+            assert!(view.animated_player.is_none());
+            assert_eq!(view.animated_page_idx, None);
+            assert!(view.animated_frame.is_none());
+            assert!(view.animated_gen > gen_before_stop);
+            assert!(view.page_cache.contains_key(&2));
+            assert_eq!(
+                view.spreads,
+                vec![
+                    PageSpread::Single { page_index: 0 },
+                    PageSpread::Spread {
+                        right_page: Some(1),
+                        left_page: Some(2),
+                    },
+                    PageSpread::Spread {
+                        right_page: Some(3),
+                        left_page: Some(4),
+                    },
+                ]
+            );
+            assert_eq!(view.current_spread_idx, 1);
+
+            // 再訪問・再同期してもアニメーションプレイヤーは再起動されない
+            view.sync_media_or_prefetch();
+            assert!(view.animated_player.is_none());
+            assert_eq!(view.animated_page_idx, None);
+
+            // page_cache から退避された後に遅延プローブ（>32 MiB 仮判定）が到着しても再登録されない
+            view.page_cache.clear();
+            let probe_changed = view.apply_dimension_probe_results(vec![
+                manga_core::PageProbeResult {
+                    page_index: 2,
+                    dimension: Some(ImageDimension::new(40, 60)),
+                    is_animated: true,
+                },
+            ]);
+            assert!(!probe_changed);
+            assert!(!view.animated_pages.contains(&2));
+            assert!(view.animated_player.is_none());
+            assert_eq!(view.animated_page_idx, None);
+            assert_eq!(view.spreads.len(), 3);
+        });
+    }
+
+    #[gpui::test]
+    async fn static_decode_of_prefetched_page_clears_probed_flag_and_merges_current_spread(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext;
+        cx.executor().allow_parking();
+        use std::io::Write;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use manga_core::{
+            ConfigManager, ImageDimension, MangaArchive, PageSpread, StoragePaths, ThemeMode,
+            ViewMode, WindowMaterial,
+        };
+        use parking_lot::Mutex;
+
+        let temp = tempfile::tempdir().unwrap();
+        let zip_path = temp.path().join("static_prefetch_probe.zip");
+        let mut png_bytes = Vec::new();
+        image::RgbaImage::from_pixel(40, 60, image::Rgba([180, 180, 180, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 1..=5 {
+                zw.start_file(format!("{i:03}.png"), opts).unwrap();
+                zw.write_all(&png_bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
+
+        let paths = StoragePaths::from_custom_base(temp.path(), true);
+        let mut cfg = ConfigManager::new(paths);
+        cfg.config_mut().auto_left_second_page = false;
+        let config_manager = Arc::new(Mutex::new(cfg));
+        let is_reader_active = Arc::new(AtomicBool::new(true));
+        let gc = crate::ui::image_cache::TextureGcQueue::new();
+        let theme = crate::ui::theme::ThemeTokens::resolve_with_material_support(
+            ThemeMode::Dark,
+            WindowMaterial::Solid,
+            false,
+        );
+
+        let reader = cx.new(|cx| {
+            super::ReaderView::new_with_hooks(
+                config_manager,
+                is_reader_active,
+                gc,
+                theme,
+                crate::platform::hooks::PlatformHooks::headless_test(),
+                cx,
+            )
+        });
+
+        let dummy_img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            40,
+            60,
+            image::Rgba([100, 150, 200, 255]),
+        ));
+        let loaded_frame = crate::image_util::dynamic_image_to_visual_frame(dummy_img, None);
+
+        reader.update(cx, |view, _cx| {
+            let gen_id = view.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            view.is_opening_book = false;
+            view.archive = Some(Arc::clone(&archive));
+            view.total_pages = 5;
+            view.dimensions = vec![Some(ImageDimension::new(40, 60)); 5];
+            view.view_mode = ViewMode::Spread;
+            view.front_matter = None;
+            view.is_manual_offset_adjusted = false;
+            view.animated_pages.insert(2);
+            view.recompute_spreads();
+            // 現在表示中はスプレッド1（page 1 単独）。page 2 は先読み対象（非再生中）
+            view.current_spread_idx = 1;
+            assert_eq!(view.spreads[1], PageSpread::Single { page_index: 1 });
+
+            let needs_notify = view.apply_page_load_batch(vec![(
+                gen_id,
+                2,
+                super::PageLoadOutcome::Loaded(
+                    loaded_frame,
+                    Some(ImageDimension::new(40, 60)),
+                    None,
+                    false,
+                ),
+            )]);
+            assert!(needs_notify);
+            assert!(!view.animated_pages.contains(&2));
+            assert!(view.decoded_static_pages.contains(&2));
+            assert_eq!(
+                view.spreads[1],
+                PageSpread::Spread {
+                    right_page: Some(1),
+                    left_page: Some(2),
+                }
+            );
+            assert_eq!(view.current_spread_idx, 1);
+            assert!(view.animated_player.is_none());
+
+            // 既に静止画確定済みのページ 0 に対しても遅延プローブが仮判定を入れないこと
+            view.decoded_static_pages.insert(0);
+            let probe_changed = view.apply_dimension_probe_results(vec![
+                manga_core::PageProbeResult {
+                    page_index: 0,
+                    dimension: Some(ImageDimension::new(40, 60)),
+                    is_animated: true,
+                },
+            ]);
+            assert!(!probe_changed);
+            assert!(!view.animated_pages.contains(&0));
+        });
     }
 }

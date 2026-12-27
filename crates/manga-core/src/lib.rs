@@ -34,10 +34,11 @@ pub mod video;
 pub mod watcher;
 
 pub use archive::{
-    get_image_dimension_from_bytes, ArchiveImageEntry, FastInspectResult, MangaArchive, MediaType,
-    PageDecodeTiming,
-    SupportedFormat, UgoiraFrame, UgoiraMetadata, MAX_ENTRY_UNCOMPRESSED_SIZE, MAX_IMAGE_DIMENSION,
-    MAX_IMAGE_PIXELS,
+    decode_animated_frames_streaming, detect_animated_image_format, get_image_dimension_from_bytes,
+    is_animated_image_candidate_entry, probe_animated_image_from_prefix, AnimatedImageFormat,
+    ArchiveImageEntry, FastInspectResult, MangaArchive, MediaType, PageDecodeTiming,
+    PageProbeResult, SupportedFormat, UgoiraFrame, UgoiraMetadata, MAX_ENTRY_UNCOMPRESSED_SIZE,
+    MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
 };
 pub use config::{
     format_hex_color, normalize_folder_path, parse_hex_color, AppConfig, ConfigManager,

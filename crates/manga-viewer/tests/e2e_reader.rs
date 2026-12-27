@@ -265,3 +265,94 @@ async fn fullscreen_close_button_invokes_close_hook(cx: &mut TestAppContext) {
     click_selector(&mut vcx, "win-ctrl-close-fullscreen");
     assert_eq!(close_calls.load(Ordering::SeqCst), 1);
 }
+
+#[gpui::test]
+async fn reader_forces_single_spread_for_animated_portrait_gif_in_zip(cx: &mut TestAppContext) {
+    use std::io::Write;
+    let _locale = LocaleGuard::set(Locale::Ja);
+    let env = TestLibraryEnv::new();
+    env.config_manager.lock().config_mut().auto_left_second_page = false;
+
+    let mut portrait_png = Vec::new();
+    image::RgbaImage::from_pixel(40, 60, image::Rgba([200, 200, 200, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut portrait_png),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+    let mut anim_gif = Vec::new();
+    {
+        let mut enc = image::codecs::gif::GifEncoder::new(&mut anim_gif);
+        enc.set_repeat(image::codecs::gif::Repeat::Infinite)
+            .unwrap();
+        for rgba in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+            let img = image::RgbaImage::from_pixel(40, 60, image::Rgba(rgba));
+            let frame = image::Frame::from_parts(
+                img,
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(30, 1),
+            );
+            enc.encode_frame(frame).unwrap();
+        }
+    }
+
+    // 5ページ縦長: 0=表紙PNG, 1=PNG, 2=アニメGIF(単独強制), 3=PNG, 4=PNG
+    // 通常見開きなら [0], [1,2], [3,4] で 3 スプレッド。
+    // アニメGIF単独強制なら [0], [1], [2], [3,4] で 4 スプレッド。
+    let book_path = env.manga_dir.join("[作者A] anim_test.zip");
+    {
+        let f = std::fs::File::create(&book_path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for name in ["001.png", "002.png", "004.png", "005.png"] {
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(&portrait_png).unwrap();
+        }
+        zw.start_file("003.gif", opts).unwrap();
+        zw.write_all(&anim_gif).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let (app, mut vcx) = open_app_window(
+        cx,
+        &env,
+        PlatformHooks::headless_test(),
+        Some(env.manga_dir.clone()),
+    );
+
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_scanning() && s.total_book_count() == 1
+        })
+    }));
+
+    vcx.simulate_keystrokes("enter");
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let r = a.reader_entity().read(cx);
+            a.is_reader_active()
+                && !r.is_opening_book()
+                && r.total_pages() == 5
+                && r.view_mode() == ViewMode::Spread
+                && r.spread_count() == 4
+        })
+    }));
+
+    // アニメページ（スプレッド2）へ移動してクラッシュ・異常なしに本棚へ戻れること
+    vcx.simulate_keystrokes("left");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("left");
+    vcx.run_until_parked();
+    assert_eq!(
+        app.read_with(&vcx, |a, cx| a.reader_entity().read(cx).current_spread_idx()),
+        2
+    );
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!app.read_with(&vcx, |a, _| a.is_reader_active()));
+}

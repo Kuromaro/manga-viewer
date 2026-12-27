@@ -1,6 +1,7 @@
 //! 漫画アーカイブ（ZIP / CBZ / 7z / CB7 / EPUB / PDF / WebM）統合モジュール
 //! ゼロコピー展開、オンデマンド寸法取得、高速サムネイル抽出を提供します。
 
+pub mod animated;
 pub mod epub;
 pub mod pdf;
 mod pdf_lazy;
@@ -25,6 +26,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, CoreResult};
 use crate::layout::ImageDimension;
 
+pub use animated::{
+    decode_animated_frames_streaming, detect_animated_image_format,
+    is_animated_image_candidate_entry, probe_animated_image_from_prefix, AnimatedImageFormat,
+};
 pub use zip::read_entry_limited;
 
 thread_local! {
@@ -47,6 +52,19 @@ pub const MAX_METADATA_UNCOMPRESSED_SIZE: u64 = 10 * 1024 * 1024;
 pub const MAX_IMAGE_DIMENSION: u32 = 16_384;
 /// 許容される画像の最大総画素数（1億画素）
 pub const MAX_IMAGE_PIXELS: u64 = 100_000_000;
+/// 寸法スキャン時にアニメーション二次判定のためエントリ全体を抽出する最大サイズ（32MB）
+pub const MAX_ANIMATION_FULL_PROBE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// ページ寸法およびアニメーション画像判定結果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageProbeResult {
+    /// 0始まりのページインデックス
+    pub page_index: usize,
+    /// ヘッダから取得した画像寸法（取得成功時）
+    pub dimension: Option<ImageDimension>,
+    /// 複数フレームのアニメーション GIF / WebP かどうか
+    pub is_animated: bool,
+}
 
 /// サポート対象の電子書籍・アーカイブファイル形式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -599,7 +617,8 @@ fn decode_bytes_with_timing(
     bytes: &[u8],
     timing: Option<&mut PageDecodeTiming>,
     extract_start: Option<std::time::Instant>,
-) -> CoreResult<DynamicImage> {
+) -> CoreResult<(DynamicImage, bool)> {
+    let is_animated = animated::detect_animated_image_format(bytes).is_some();
     let (extract_ms, img_fmt, dec_start) = match timing {
         Some(_) => {
             let now = std::time::Instant::now();
@@ -621,7 +640,7 @@ fn decode_bytes_with_timing(
         t.img_fmt = img_fmt;
         t.webp_decoder = webp_decoder;
     }
-    Ok(img)
+    Ok((img, is_animated))
 }
 
 impl MangaArchive {
@@ -1216,12 +1235,12 @@ impl MangaArchive {
         }
     }
 
-    /// キャンセルシグナルが true になった場合は残りの走査を中断して即座に返却
-    pub fn get_dimensions_batch_with_cancel(
+    /// キャンセルシグナルを監視しつつ複数ページの寸法およびアニメーション有無を一括高速判定する
+    pub fn probe_pages_batch_with_cancel(
         &self,
         page_indices: &[usize],
         cancel_token: Option<&AtomicBool>,
-    ) -> CoreResult<Vec<(usize, ImageDimension)>> {
+    ) -> CoreResult<Vec<PageProbeResult>> {
         if page_indices.is_empty() {
             return Ok(Vec::new());
         }
@@ -1242,7 +1261,11 @@ impl MangaArchive {
                             (p.width, p.height)
                         };
                         if Self::validate_image_dimensions(w, h).is_ok() {
-                            results.push((page_index, ImageDimension::new(w, h)));
+                            results.push(PageProbeResult {
+                                page_index,
+                                dimension: Some(ImageDimension::new(w, h)),
+                                is_animated: false,
+                            });
                         }
                     }
                 }
@@ -1281,7 +1304,11 @@ impl MangaArchive {
                             (pw, ph)
                         };
                         if Self::validate_image_dimensions(w, h).is_ok() {
-                            results.push((page_index, ImageDimension::new(w, h)));
+                            results.push(PageProbeResult {
+                                page_index,
+                                dimension: Some(ImageDimension::new(w, h)),
+                                is_animated: false,
+                            });
                         }
                     }
                 }
@@ -1307,7 +1334,11 @@ impl MangaArchive {
                     };
 
                     if is_video_entry(&entry.name) {
-                        results.push((page_index, ImageDimension::new(1920, 1080)));
+                        results.push(PageProbeResult {
+                            page_index,
+                            dimension: Some(ImageDimension::new(1920, 1080)),
+                            is_animated: false,
+                        });
                         continue;
                     }
 
@@ -1318,8 +1349,10 @@ impl MangaArchive {
                         .and_then(|g| g.get(page_index).and_then(|l| *l));
 
                     let mut header_buf;
+                    let mut stored_full_slice: Option<&[u8]> = None;
                     let header_slice: &[u8] = if let Some(cached) = cached {
                         if let Some(slice) = zip::stored_entry_slice(mmap, cached.loc) {
+                            stored_full_slice = Some(slice);
                             &slice[..slice.len().min(2048)]
                         } else if let Some((start, end)) = cached.deflated_span {
                             header_buf = Vec::with_capacity(2048);
@@ -1375,6 +1408,7 @@ impl MangaArchive {
                             }
                         }
                         if let Some(slice) = zip::stored_entry_slice(mmap, meta.loc) {
+                            stored_full_slice = Some(slice);
                             &slice[..slice.len().min(2048)]
                         } else if let Some((start, end)) = meta.deflated_span {
                             header_buf = Vec::with_capacity(2048);
@@ -1390,32 +1424,85 @@ impl MangaArchive {
                         }
                     };
 
-                    if let Ok(reader) =
-                        image::ImageReader::new(Cursor::new(header_slice)).with_guessed_format()
+                    let dimension = image::ImageReader::new(Cursor::new(header_slice))
+                        .with_guessed_format()
+                        .ok()
+                        .and_then(|r| r.into_dimensions().ok())
+                        .filter(|&(w, h)| Self::validate_image_dimensions(w, h).is_ok())
+                        .map(|(w, h)| ImageDimension::new(w, h));
+
+                    let is_animated = match animated::probe_animated_image_from_prefix(header_slice)
                     {
-                        if let Ok((width, height)) = reader.into_dimensions() {
-                            if Self::validate_image_dimensions(width, height).is_ok() {
-                                results.push((page_index, ImageDimension::new(width, height)));
+                        Some(v) => v,
+                        None => {
+                            if let Some(full_slice) = stored_full_slice {
+                                if let Some(cancel) = cancel_token {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                }
+                                animated::detect_animated_image_format(full_slice).is_some()
+                            } else {
+                                if let Some(cancel) = cancel_token {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                }
+                                if entry.uncompressed_size <= MAX_ANIMATION_FULL_PROBE_BYTES {
+                                    self.extract_page_bytes(page_index)
+                                        .ok()
+                                        .is_some_and(|b| {
+                                            animated::detect_animated_image_format(&b).is_some()
+                                        })
+                                } else {
+                                    // 巨大ファイルは二重展開回避のためアニメーション候補として扱い、再生側でフレーム数を確認する
+                                    true
+                                }
                             }
                         }
+                    };
+
+                    if dimension.is_some() || is_animated {
+                        results.push(PageProbeResult {
+                            page_index,
+                            dimension,
+                            is_animated,
+                        });
                     }
                 }
 
                 Ok(results)
             }
             ArchiveBackend::SevenZ(state) => {
-                state.get_dimensions_batch_with_cancel(&self.entries, page_indices, cancel_token)
+                state.probe_pages_batch_with_cancel(&self.entries, page_indices, cancel_token)
             }
             ArchiveBackend::SingleVideo { .. } => {
                 let mut results = Vec::with_capacity(page_indices.len());
                 for &page_index in page_indices {
                     if page_index == 0 {
-                        results.push((0, ImageDimension::new(1920, 1080)));
+                        results.push(PageProbeResult {
+                            page_index: 0,
+                            dimension: Some(ImageDimension::new(1920, 1080)),
+                            is_animated: false,
+                        });
                     }
                 }
                 Ok(results)
             }
         }
+    }
+
+    /// キャンセルシグナルが true になった場合は残りの走査を中断して即座に返却
+    pub fn get_dimensions_batch_with_cancel(
+        &self,
+        page_indices: &[usize],
+        cancel_token: Option<&AtomicBool>,
+    ) -> CoreResult<Vec<(usize, ImageDimension)>> {
+        let probed = self.probe_pages_batch_with_cancel(page_indices, cancel_token)?;
+        Ok(probed
+            .into_iter()
+            .filter_map(|p| p.dimension.map(|d| (p.page_index, d)))
+            .collect())
     }
 
     /// 複数ページの画像寸法（幅・高さ）を一括高速取得する
@@ -1632,6 +1719,15 @@ impl MangaArchive {
     /// Stored / Deflated ZIP エントリはキャッシュ済みの配置情報でロックフリー展開・デコードし、
     /// 7z は `Arc<Vec<u8>>` からコピーゼロで、PDF は PNG 往復なしで直接デコードする。
     pub fn decode_page(&self, page_index: usize) -> CoreResult<DynamicImage> {
+        let (img, _) = self.decode_page_inner(page_index, None)?;
+        Ok(img)
+    }
+
+    /// 指定されたページをデコードし、複数フレームのアニメーション画像かどうかも併せて返す。
+    pub fn decode_page_with_animation_flag(
+        &self,
+        page_index: usize,
+    ) -> CoreResult<(DynamicImage, bool)> {
         self.decode_page_inner(page_index, None)
     }
 
@@ -1641,15 +1737,25 @@ impl MangaArchive {
         page_index: usize,
     ) -> CoreResult<(DynamicImage, PageDecodeTiming)> {
         let mut timing = PageDecodeTiming::default();
-        let img = self.decode_page_inner(page_index, Some(&mut timing))?;
+        let (img, _) = self.decode_page_inner(page_index, Some(&mut timing))?;
         Ok((img, timing))
+    }
+
+    /// `decode_page_timed` に加え、複数フレームのアニメーション画像かどうかも併せて返す。
+    pub fn decode_page_timed_with_animation_flag(
+        &self,
+        page_index: usize,
+    ) -> CoreResult<(DynamicImage, PageDecodeTiming, bool)> {
+        let mut timing = PageDecodeTiming::default();
+        let (img, is_animated) = self.decode_page_inner(page_index, Some(&mut timing))?;
+        Ok((img, timing, is_animated))
     }
 
     fn decode_page_inner(
         &self,
         page_index: usize,
         mut timing: Option<&mut PageDecodeTiming>,
-    ) -> CoreResult<DynamicImage> {
+    ) -> CoreResult<(DynamicImage, bool)> {
         let extract_start = timing.as_ref().map(|_| std::time::Instant::now());
         let prefetched_arc = self.prefetched_page.lock().ok().and_then(|guard| {
             guard
@@ -1795,7 +1901,7 @@ impl MangaArchive {
                     t.decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     t.img_fmt = "pdf";
                 }
-                return Ok(img);
+                return Ok((img, false));
             }
             ArchiveBackend::PdfLazy {
                 mmap,
@@ -1835,7 +1941,7 @@ impl MangaArchive {
                     t.decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     t.img_fmt = "pdf";
                 }
-                return Ok(img);
+                return Ok((img, false));
             }
             ArchiveBackend::SingleVideo { .. } => {}
         }

@@ -13,6 +13,7 @@ use manga_core::{
 
 use super::{PrefetchJob, ReaderEvent, ReaderView, PREFETCH_AHEAD, PREFETCH_BEHIND};
 use crate::i18n;
+use crate::media::animated_player::AnimatedImagePlayer;
 use crate::media::wmf_player::{WmfVideoPlayer, WmfVideoSource};
 
 impl ReaderView {
@@ -60,13 +61,13 @@ impl ReaderView {
                 let gen_ref_chunk = Arc::clone(&gen_ref);
                 #[cfg(feature = "perf-log")]
                 let ext_chunk = ext_for_log.clone();
-                let dims = cx
+                let probed = cx
                     .background_executor()
                     .spawn(async move {
                         #[cfg(feature = "perf-log")]
                         let _perf_dim_t0 = std::time::Instant::now();
                         let res = archive_chunk
-                            .get_dimensions_batch_with_cancel(&indices, Some(&cancel_chunk));
+                            .probe_pages_batch_with_cancel(&indices, Some(&cancel_chunk));
                         #[cfg(feature = "perf-log")]
                         if let Ok(ref v) = res {
                             let canceled = cancel_chunk.load(Ordering::Relaxed)
@@ -84,8 +85,8 @@ impl ReaderView {
                     })
                     .await;
 
-                if let Ok(dims) = dims {
-                    if dims.is_empty() {
+                if let Ok(probed) = probed {
+                    if probed.is_empty() {
                         continue;
                     }
                     let alive = this
@@ -95,40 +96,7 @@ impl ReaderView {
                             {
                                 return;
                             }
-                            let prev_spreads = view.spreads.clone();
-                            let prev_idx = view.current_spread_idx;
-                            let prev_cur_dims: Vec<Option<manga_core::ImageDimension>> = prev_spreads
-                                .get(prev_idx)
-                                .map(|s| {
-                                    s.page_indices()
-                                        .into_iter()
-                                        .map(|p| view.dimensions.get(p).copied().flatten())
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-
-                            for (idx, dim) in dims {
-                                view.record_fallback_dimension(dim);
-                                if let Some(slot) = view.dimensions.get_mut(idx) {
-                                    *slot = Some(dim);
-                                }
-                            }
-                            view.recompute_spreads();
-                            let new_cur_dims: Vec<Option<manga_core::ImageDimension>> = view
-                                .spreads
-                                .get(view.current_spread_idx)
-                                .map(|s| {
-                                    s.page_indices()
-                                        .into_iter()
-                                        .map(|p| view.dimensions.get(p).copied().flatten())
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            if view.spreads != prev_spreads
-                                || view.current_spread_idx != prev_idx
-                                || new_cur_dims != prev_cur_dims
-                            {
-                                view.sync_media_or_prefetch();
+                            if view.apply_dimension_probe_results(probed) {
                                 cx.notify();
                             }
                         })
@@ -227,6 +195,7 @@ impl ReaderView {
             .find(|&p| archive.entries().get(p).is_some_and(|e| is_video_entry(&e.name)));
 
         if let Some(vp) = active_video_page {
+            self.stop_animated();
             if self.video_page_idx != Some(vp) {
                 self.stop_video();
                 self.video_page_idx = Some(vp);
@@ -261,6 +230,34 @@ impl ReaderView {
             }
         } else {
             self.stop_video();
+            let active_animated_page = spread
+                .page_indices()
+                .into_iter()
+                .find(|p| self.animated_pages.contains(p));
+            if let Some(ap) = active_animated_page {
+                let is_large_unconfirmed = archive.entries().get(ap).is_some_and(|e| {
+                    e.uncompressed_size > manga_core::archive::MAX_ANIMATION_FULL_PROBE_BYTES
+                }) && !self.confirmed_animated_pages.contains(&ap)
+                    && !self.page_errors.contains_key(&ap);
+                if is_large_unconfirmed {
+                    self.stop_animated();
+                } else if self.animated_page_idx != Some(ap) {
+                    self.stop_animated();
+                    self.animated_page_idx = Some(ap);
+                    self.animated_gen = self.animated_gen.wrapping_add(1);
+                    let a_gen = self.animated_gen;
+                    self.animated_player = Some(AnimatedImagePlayer::start(
+                        a_gen,
+                        Arc::clone(&archive),
+                        ap,
+                        Arc::clone(&self.video_target_box),
+                        self.gc.clone(),
+                        self.animated_tx.clone(),
+                    ));
+                }
+            } else {
+                self.stop_animated();
+            }
         }
 
         // 静止画ページの有界プール先読みデコード（バイト予算超過によるスラッシングを防止）
