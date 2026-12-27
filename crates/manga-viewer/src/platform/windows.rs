@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EnumWindows, GetClientRect, GetCursorPos, GetPropW,
     GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW,
-    RemovePropW, SendMessageTimeoutW, SetCursor, SetForegroundWindow, SetPropW, SetWindowLongPtrW,
+    GetWindowLongPtrW, RemovePropW, SendMessageTimeoutW, SetCursor, SetForegroundWindow, SetPropW, SetWindowLongPtrW,
     ShowWindow, GWLP_WNDPROC, SMTO_ABORTIFHUNG, SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, WM_CLOSE, WM_COPYDATA, WM_NCDESTROY, WNDPROC,
 };
@@ -173,9 +173,14 @@ unsafe extern "system" fn copydata_wndproc(
             for chunk in raw_bytes.as_chunks::<2>().0 {
                 wide.push(u16::from_ne_bytes(*chunk));
             }
-            let os = OsString::from_wide(&wide);
-            if let Some(tx) = IPC_TX.get() {
-                let _ = tx.try_send(PathBuf::from(os));
+            while wide.last() == Some(&0) {
+                wide.pop();
+            }
+            if !wide.is_empty() {
+                let os = OsString::from_wide(&wide);
+                if let Some(tx) = IPC_TX.get() {
+                    let _ = tx.try_send(PathBuf::from(os));
+                }
             }
             return LRESULT(1);
         }
@@ -213,16 +218,25 @@ pub fn install_second_instance_listener(tx: flume::Sender<PathBuf>) -> bool {
         );
     }
     if ORIG_WNDPROC.load(Ordering::SeqCst) == 0 {
-        // SAFETY: 自プロセス所有ウィンドウの WNDPROC をサブクラス化し元のプロシージャを保存する。
-        let prev = unsafe {
-            SetWindowLongPtrW(
-                hwnd,
-                GWLP_WNDPROC,
-                copydata_wndproc as *const () as isize,
-            )
-        };
-        if prev != 0 {
-            let _ = ORIG_WNDPROC.compare_exchange(0, prev, Ordering::SeqCst, Ordering::SeqCst);
+        // SAFETY: サブクラス化前に現在の WNDPROC を退避し、再入メッセージでの委譲先を保証する。
+        let current_proc = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+        if current_proc != 0 && current_proc != copydata_wndproc as *const () as isize {
+            let _ = ORIG_WNDPROC.compare_exchange(
+                0,
+                current_proc,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            let prev = unsafe {
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_WNDPROC,
+                    copydata_wndproc as *const () as isize,
+                )
+            };
+            if prev == 0 {
+                ORIG_WNDPROC.store(0, Ordering::SeqCst);
+            }
         }
     }
     true

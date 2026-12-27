@@ -272,7 +272,6 @@ impl SettingsModal {
                                         .gap(px(8.))
                                         .on_click(move |_, _, cx| {
                                             e.update(cx, |this, cx| {
-                                                this.draft.theme = mode;
                                                 this.apply_preview_theme(mode, cx);
                                             });
                                         })
@@ -360,7 +359,6 @@ impl SettingsModal {
                                         .gap(px(4.))
                                         .on_click(move |_, _, cx| {
                                             e.update(cx, |this, cx| {
-                                                this.draft.window_material = material;
                                                 this.apply_preview_material(material, cx);
                                             });
                                         })
@@ -534,7 +532,9 @@ impl SettingsModal {
                             .on_click(move |_, window, cx| {
                                 ent_custom_row.update(cx, |this, cx| {
                                     let raw = this.reader_bg_input.read(cx).text().to_string();
-                                    if parse_hex_color(&raw).is_some() {
+                                    if parse_hex_color(&raw).is_some()
+                                        && this.draft.reader_background != ReaderBackground::Custom
+                                    {
                                         this.draft.reader_background = ReaderBackground::Custom;
                                         this.apply_preview_reader_background(cx);
                                     }

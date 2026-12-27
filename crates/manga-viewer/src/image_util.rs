@@ -163,6 +163,7 @@ pub fn unpack_target_box(packed: u64) -> Option<(u32, u32)> {
 }
 
 /// 指定ピクセル型の生バッファを Mitchell フィルタで `(dst_w, dst_h)` に高品質縮小する。
+/// 入力バッファ長不一致やリサイズ失敗時はパニックせず実際に採用した寸法とバッファを返す。
 fn resize_raw_mitchell(
     src_raw: Vec<u8>,
     src_w: u32,
@@ -170,9 +171,26 @@ fn resize_raw_mitchell(
     dst_w: u32,
     dst_h: u32,
     pixel_type: PixelType,
-) -> Vec<u8> {
+    channels: usize,
+) -> (u32, u32, Vec<u8>) {
+    let expected_src = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|p| p.checked_mul(channels));
+    let dst_len_ok = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|p| p.checked_mul(channels))
+        .is_some();
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || !dst_len_ok
+        || expected_src != Some(src_raw.len())
+    {
+        return (src_w, src_h, src_raw);
+    }
     let Ok(src_img) = Image::from_vec_u8(src_w, src_h, src_raw, pixel_type) else {
-        panic!("Image buffer raw length mismatch");
+        return (0, 0, Vec::new());
     };
     let mut dst_img = Image::new(dst_w, dst_h, pixel_type);
     let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Mitchell));
@@ -183,13 +201,21 @@ fn resize_raw_mitchell(
     let resized_ok = MITCHELL_RESIZER
         .with(|cell| cell.borrow_mut().resize(&src_img, &mut dst_img, &options).is_ok());
     if resized_ok {
-        dst_img.into_vec()
+        (dst_w, dst_h, dst_img.into_vec())
     } else {
-        src_img.into_vec()
+        (src_w, src_h, src_img.into_vec())
     }
 }
 
+fn rgba_buffer_or_fallback(w: u32, h: u32, raw: Vec<u8>) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
+    if w == 0 || h == 0 {
+        return ImageBuffer::new(1, 1);
+    }
+    ImageBuffer::from_raw(w, h, raw).unwrap_or_else(|| ImageBuffer::new(1, 1))
+}
+
 /// RGBA8 `ImageBuffer` を Mitchell フィルタで `(dst_w, dst_h)` に高品質縮小する。
+/// 失敗時はパニックせず元サイズバッファ（不正時のみ 1x1 空画像）へフォールバックする。
 fn resize_rgba_mitchell(
     rgba: ImageBuffer<Rgba<u8>, Vec<u8>>,
     dst_w: u32,
@@ -197,11 +223,16 @@ fn resize_rgba_mitchell(
 ) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
     let src_w = rgba.width();
     let src_h = rgba.height();
-    let raw = resize_raw_mitchell(rgba.into_raw(), src_w, src_h, dst_w, dst_h, PixelType::U8x4);
-    if let Some(buf) = ImageBuffer::from_raw(dst_w, dst_h, raw) {
-        return buf;
-    }
-    panic!("Resized RGBA buffer length mismatch");
+    let (w, h, raw) = resize_raw_mitchell(
+        rgba.into_raw(),
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        PixelType::U8x4,
+        4,
+    );
+    rgba_buffer_or_fallback(w, h, raw)
 }
 
 /// ターゲットボックスに収まる場合のみ指定ピクセル型で Mitchell 縮小する共通ヘルパー。
@@ -218,15 +249,7 @@ fn fit_raw_mitchell(
     else {
         return (src_w, src_h, src_raw);
     };
-    let raw = resize_raw_mitchell(src_raw, src_w, src_h, dw, dh, pixel_type);
-    let expected = (dw as usize)
-        .saturating_mul(dh as usize)
-        .saturating_mul(channels);
-    if raw.len() == expected {
-        (dw, dh, raw)
-    } else {
-        (src_w, src_h, raw)
-    }
+    resize_raw_mitchell(src_raw, src_w, src_h, dw, dh, pixel_type, channels)
 }
 
 /// `DynamicImage` を GPUI DirectX 11 アトラス用の BGRA `RenderImage` へ変換する。
@@ -251,7 +274,7 @@ pub fn dynamic_image_to_render_image_fitted(
             for (dst, g) in dst_pixels.iter_mut().zip(raw) {
                 *dst = [g, g, g, 255];
             }
-            ImageBuffer::from_raw(w, h, out).expect("luma8->bgra buffer length mismatch")
+            rgba_buffer_or_fallback(w, h, out)
         }
         DynamicImage::ImageRgb8(rgb) => {
             let (src_w, src_h) = rgb.dimensions();
@@ -263,7 +286,7 @@ pub fn dynamic_image_to_render_image_fitted(
             for (dst, &[r, g, b]) in dst_pixels.iter_mut().zip(src_pixels) {
                 *dst = [b, g, r, 255];
             }
-            ImageBuffer::from_raw(w, h, out).expect("rgb8->bgra buffer length mismatch")
+            rgba_buffer_or_fallback(w, h, out)
         }
         other => {
             let mut rgba = other.into_rgba8();
@@ -369,7 +392,7 @@ fn dynamic_image_to_rgba8_fitted(
             for (dst, g) in dst_pixels.iter_mut().zip(raw) {
                 *dst = [g, g, g, 255];
             }
-            ImageBuffer::from_raw(w, h, out).expect("luma8->rgba buffer length mismatch")
+            rgba_buffer_or_fallback(w, h, out)
         }
         DynamicImage::ImageRgb8(rgb) => {
             let (src_w, src_h) = rgb.dimensions();
@@ -381,7 +404,7 @@ fn dynamic_image_to_rgba8_fitted(
             for (dst, &[r, g, b]) in dst_pixels.iter_mut().zip(src_pixels) {
                 *dst = [r, g, b, 255];
             }
-            ImageBuffer::from_raw(w, h, out).expect("rgb8->rgba buffer length mismatch")
+            rgba_buffer_or_fallback(w, h, out)
         }
         other => {
             let mut rgba = other.into_rgba8();
@@ -610,5 +633,18 @@ mod tests {
             assert_eq!(rgba_g.dimensions(), (20, 10));
             assert_eq!(rgba_g.get_pixel(0, 0).0, [77, 77, 77, 255]);
         }
+    }
+
+    #[test]
+    fn resize_raw_mitchell_returns_fallback_without_panicking_on_invalid_inputs() {
+        let short_buf = vec![0u8; 3];
+        let (w, h, out) =
+            resize_raw_mitchell(short_buf.clone(), 10, 10, 5, 5, PixelType::U8x4, 4);
+        assert_eq!((w, h, out), (10, 10, short_buf));
+
+        let valid_buf = vec![42u8; 4 * 4 * 4];
+        let (w2, h2, out2) =
+            resize_raw_mitchell(valid_buf.clone(), 4, 4, 0, 2, PixelType::U8x4, 4);
+        assert_eq!((w2, h2, out2), (4, 4, valid_buf));
     }
 }

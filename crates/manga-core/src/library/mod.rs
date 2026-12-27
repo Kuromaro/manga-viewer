@@ -12,7 +12,7 @@ use crate::naming::{natural_compare, BookNameParser, ParsedBookName};
 use crate::store::{
     clear_cache_stores, get_existing_redb_store, get_or_create_redb_store,
     get_pending_thumbnail_bytes, insert_pending_thumbnail_bytes, remove_keys_by_folder_hash,
-    remove_pending_thumbnail_bytes, remove_redb_file,
+    remove_pending_thumbnail_bytes, remove_redb_file, remove_redb_store_if_empty,
 };
 
 /// 本棚に登録される漫画作品アイテム
@@ -124,7 +124,10 @@ impl LibraryManager {
             let path = entry.path();
             // 通常ファイルは stat 0 回で高速判定し、シンボリックリンクの場合のみ実体確認へフォールバック (指摘 6)
             let is_file = file_type.is_file() || (file_type.is_symlink() && path.is_file());
-            if is_file && SupportedFormat::is_supported_path(&path) {
+            if is_file
+                && !crate::watcher::is_batch_rename_temp_path(&path)
+                && SupportedFormat::is_supported_path(&path)
+            {
                 if let Ok((mut item, thumb_key)) =
                     Self::process_single_entry(&entry, &path, parser)
                 {
@@ -165,6 +168,10 @@ impl LibraryManager {
         }
 
         if let Some(store) = store_opt {
+            // サムネイル未生成の現存書籍も孤立エントリ判定から除外する
+            let existing_file_keys: std::collections::HashSet<&str> =
+                book_keys.iter().map(String::as_str).collect();
+
             // 外部（エクスプローラー等）でリネームされたファイルのキャッシュ自動引き継ぎ:
             // 未マッチの書籍があり、かつDB内に孤立エントリが存在する場合、(file_size, modified_time) が一意一致すれば引き継ぐ
             let mut orphan_by_fingerprint: HashMap<(u64, u64), Vec<String>> = HashMap::new();
@@ -172,7 +179,10 @@ impl LibraryManager {
                 if let Ok(map) = store.entries().read() {
                     if map.len() > active_keys.len() {
                         for (k, meta) in map.iter() {
-                            if !active_keys.contains(k) && meta.file_size > 0 {
+                            if !active_keys.contains(k)
+                                && !existing_file_keys.contains(k.as_str())
+                                && meta.file_size > 0
+                            {
                                 orphan_by_fingerprint
                                     .entry((meta.file_size, meta.modified_time))
                                     .or_default()
@@ -185,7 +195,9 @@ impl LibraryManager {
 
             // サムネイル未生成の BOOK_SETTINGS_TABLE エントリも、フィンガープリントが記録されていればリネーム引き継ぎ対象に含める
             for (settings_key, settings) in store.book_settings_entries() {
-                if active_keys.contains(settings_key.as_str()) {
+                if active_keys.contains(settings_key.as_str())
+                    || existing_file_keys.contains(settings_key.as_str())
+                {
                     continue;
                 }
                 if let (Some(sz), Some(mt)) = (settings.file_size, settings.modified_time) {
@@ -282,11 +294,7 @@ impl LibraryManager {
                 let _ = store.remove_many(&orphan_keys);
             }
 
-            let should_remove_db = store.is_empty();
-            drop(store);
-            if should_remove_db {
-                remove_redb_file(&db_path);
-            }
+            remove_redb_store_if_empty(&db_path, store);
         }
 
         Ok(books)
@@ -485,11 +493,7 @@ impl LibraryManager {
             .unwrap_or_default();
 
         let removed = store.remove_many(&orphans)?;
-        let is_empty = store.is_empty();
-        drop(store);
-        if is_empty {
-            remove_redb_file(&db_path);
-        }
+        remove_redb_store_if_empty(&db_path, store);
         Ok(removed)
     }
 
@@ -641,8 +645,8 @@ impl LibraryManager {
     {
         let mut results = HashMap::new();
         let mut video_fallbacks = Vec::new();
-        type PendingDbEntry = (String, String, String, u64, u64, u32, u8, Vec<u8>, Option<u64>);
         let mut pending_by_db: HashMap<PathBuf, Vec<PendingDbEntry>> = HashMap::new();
+        let mut failed_pending_by_db: HashMap<PathBuf, Vec<PendingDbEntry>> = HashMap::new();
         let mut created_tokens = Vec::new();
         let mut created_meta_keys = Vec::new();
 
@@ -1012,46 +1016,11 @@ impl LibraryManager {
                                             pending_by_db.values().map(|v| v.len()).sum();
                                         if total_pending >= 64 {
                                             let chunk_map = std::mem::take(&mut pending_by_db);
-                                            let mut chunk_committed = Vec::new();
-                                            for (db_path, items) in chunk_map {
-                                                if items.is_empty() {
-                                                    continue;
-                                                }
-                                                if let Ok(store) = get_or_create_redb_store(&db_path) {
-                                                    let mut db_results = Vec::with_capacity(items.len());
-                                                    let mut put_items = Vec::with_capacity(items.len());
-                                                    for (path_str, token_str, k, sz, mt, pc, media_type, bytes, dhash_opt) in items {
-                                                        db_results.push((path_str, token_str, k.clone(), pc, media_type));
-                                                        put_items.push(crate::store::ThumbnailBatchEntry {
-                                                            key: k,
-                                                            file_size: sz,
-                                                            modified_time: mt,
-                                                            page_count: pc,
-                                                            media_type,
-                                                            data: bytes,
-                                                            dhash: dhash_opt,
-                                                        });
-                                                    }
-                                                    if store.put_many_with_dhashes(&put_items).is_ok() {
-                                                        for (path_str, token_str, k, pc, media_type) in db_results {
-                                                            chunk_committed.push(token_str.clone());
-                                                            let cover_dhash = store
-                                                                .get_meta(&k)
-                                                                .and_then(|m| m.cover_dhash)
-                                                                .map(MangaArchive::format_dhash_hex);
-                                                            results.insert(
-                                                                path_str,
-                                                                BatchThumbnailItem {
-                                                                    thumbnail_path: token_str,
-                                                                    page_count: if pc > 0 { Some(pc as usize) } else { None },
-                                                                    media_type,
-                                                                    cover_dhash,
-                                                                },
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                            let chunk_committed = commit_pending_thumbnail_chunk(
+                                                chunk_map,
+                                                &mut results,
+                                                &mut failed_pending_by_db,
+                                            );
                                             remove_pending_thumbnail_bytes(&chunk_committed);
                                         }
                                     } else if inspect_res.media_type
@@ -1101,53 +1070,69 @@ impl LibraryManager {
             return (HashMap::new(), Vec::new());
         }
 
+        for (db_path, items) in failed_pending_by_db {
+            pending_by_db.entry(db_path).or_default().extend(items);
+        }
+
         let mut committed_tokens = Vec::new();
+        let mut failed_tokens = Vec::new();
         // 実際に有効なサムネイルが1件以上生成された DB に対してのみ get_or_create_redb_store で書き込む
         for (db_path, items) in pending_by_db {
             if items.is_empty() {
                 continue;
             }
-            if let Ok(store) = get_or_create_redb_store(&db_path) {
-                // items をムーブして put_items を構築（サムネイルバイト列の無駄なクローンおよび dHash 二重計算を完全排除）
-                let mut db_results = Vec::with_capacity(items.len());
-                let mut put_items = Vec::with_capacity(items.len());
-                for (path_str, token_str, k, sz, mt, pc, media_type, bytes, dhash_opt) in items {
-                    db_results.push((path_str, token_str, k.clone(), pc, media_type));
-                    put_items.push(crate::store::ThumbnailBatchEntry {
-                        key: k,
-                        file_size: sz,
-                        modified_time: mt,
-                        page_count: pc,
-                        media_type,
-                        data: bytes,
-                        dhash: dhash_opt,
-                    });
-                }
+            let item_tokens: Vec<String> = items.iter().map(|it| it.1.clone()).collect();
+            let committed = match get_or_create_redb_store(&db_path) {
+                Ok(store) => {
+                    // items をムーブして put_items を構築（サムネイルバイト列の無駄なクローンおよび dHash 二重計算を完全排除）
+                    let mut db_results = Vec::with_capacity(items.len());
+                    let mut put_items = Vec::with_capacity(items.len());
+                    for (path_str, token_str, k, sz, mt, pc, media_type, bytes, dhash_opt) in items {
+                        db_results.push((path_str, token_str, pc, media_type, dhash_opt));
+                        put_items.push(crate::store::ThumbnailBatchEntry {
+                            key: k,
+                            file_size: sz,
+                            modified_time: mt,
+                            page_count: pc,
+                            media_type,
+                            data: bytes,
+                            dhash: dhash_opt,
+                        });
+                    }
 
-                if store.put_many_with_dhashes(&put_items).is_ok() {
-                    for (path_str, token_str, k, pc, media_type) in db_results {
-                        committed_tokens.push(token_str.clone());
-                        let cover_dhash = store
-                            .get_meta(&k)
-                            .and_then(|m| m.cover_dhash)
-                            .map(MangaArchive::format_dhash_hex);
-                        results.insert(
-                            path_str,
-                            BatchThumbnailItem {
-                                thumbnail_path: token_str,
-                                page_count: if pc > 0 { Some(pc as usize) } else { None },
-                                media_type,
-                                cover_dhash,
-                            },
-                        );
+                    if store.put_many_with_dhashes(&put_items).is_ok() {
+                        for (path_str, token_str, pc, media_type, dhash_opt) in db_results {
+                            committed_tokens.push(token_str.clone());
+                            let cover_dhash = dhash_opt
+                                .filter(|&h| h != crate::store::DHASH_SOLID_SENTINEL)
+                                .map(MangaArchive::format_dhash_hex);
+                            results.insert(
+                                path_str,
+                                BatchThumbnailItem {
+                                    thumbnail_path: token_str,
+                                    page_count: if pc > 0 { Some(pc as usize) } else { None },
+                                    media_type,
+                                    cover_dhash,
+                                },
+                            );
+                        }
+                        true
+                    } else {
+                        false
                     }
                 }
+                Err(_) => false,
+            };
+            if !committed {
+                failed_tokens.extend(item_tokens);
             }
         }
 
-        // redb へのコミットが完了したトークンのみをペンディングバッファから安全にクリア
-        // （コミット失敗時はオンメモリキャッシュを温存し、manga-thumb が 404 になるのを防止）
+        // redb へのコミット完了分および最終リトライでも保存不能だったトークンを解放して残留を防ぐ
         remove_pending_thumbnail_bytes(&committed_tokens);
+        if !failed_tokens.is_empty() {
+            remove_pending_thumbnail_bytes(&failed_tokens);
+        }
 
         (results, video_fallbacks)
     }
@@ -1328,13 +1313,32 @@ impl LibraryManager {
 
         // 同名ファイル（壊れたシンボリックリンクや別名シンボリックリンクを含む）が存在する場合の上書き防止 (MV-058)
         if target_path.symlink_metadata().is_ok() {
-            let is_same_name_case_insensitive = book_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
-                == target_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_lowercase());
-            if !is_same_name_case_insensitive {
+            let is_same_file = {
+                #[cfg(windows)]
+                {
+                    book_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_lowercase())
+                        == target_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_lowercase())
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    match (book_path.symlink_metadata(), target_path.symlink_metadata()) {
+                        (Ok(src_m), Ok(dst_m)) => {
+                            src_m.dev() == dst_m.dev() && src_m.ino() == dst_m.ino()
+                        }
+                        _ => false,
+                    }
+                }
+                #[cfg(not(any(windows, unix)))]
+                {
+                    false
+                }
+            };
+            if !is_same_file {
                 return Err(CoreError::Io(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     format!("リネーム先のファイル '{}' は既に存在します", new_file_name),
@@ -1379,6 +1383,12 @@ impl LibraryManager {
                     cover_dhash = m.cover_dhash.map(MangaArchive::format_dhash_hex);
                 }
             }
+        }
+        if thumbnail_path.is_none()
+            && SupportedFormat::from_path(&target_path).is_some_and(SupportedFormat::is_single_video)
+        {
+            media_type = MediaType::Video.to_u8();
+            page_count = Some(1);
         }
 
         Ok(MangaBookItem {
@@ -1427,11 +1437,7 @@ impl LibraryManager {
                     let db_path = Self::get_cache_file_by_hash(cd, &folder_hash);
                     if let Some(store) = get_existing_redb_store(&db_path) {
                         let _ = store.remove_many(&keys);
-                        let is_empty = store.is_empty();
-                        drop(store);
-                        if is_empty {
-                            remove_redb_file(&db_path);
-                        }
+                        remove_redb_store_if_empty(&db_path, store);
                     }
                 } else {
                     remove_keys_by_folder_hash(&folder_hash, &keys);
@@ -1447,11 +1453,7 @@ impl LibraryManager {
                 let db_path = Self::get_folder_cache_file(cd, parent);
                 if let Some(store) = get_existing_redb_store(&db_path) {
                     let _ = store.remove_many(&[key]);
-                    let is_empty = store.is_empty();
-                    drop(store);
-                    if is_empty {
-                        remove_redb_file(&db_path);
-                    }
+                    remove_redb_store_if_empty(&db_path, store);
                 }
             }
         }
@@ -1550,24 +1552,29 @@ impl LibraryManager {
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(false);
 
-            let copy_atomic = |from: &Path, to: &Path, remove_symlink_before_rename: bool| -> std::io::Result<()> {
+            let copy_atomic = |from: &Path, to: &Path, replace_symlink_backup: bool| -> std::io::Result<()> {
                 let seq = IMPORT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let tmp_name = format!(
-                    ".import_tmp_{}_{}_{}",
-                    std::process::id(),
-                    seq,
-                    to.file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default()
-                );
+                // MAX_PATH 超過を防ぐため、元ファイル名を含まない短い固定名を使う
+                let tmp_name = format!(".import_tmp_{}_{}", std::process::id(), seq);
                 let tmp_path = to.with_file_name(tmp_name);
                 if let Err(e) = fs::copy(from, &tmp_path) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(e);
                 }
-                if remove_symlink_before_rename {
-                    // コピー完了後にリンク自体を削除してから置換する（失敗時の元リンク消失を防止）
-                    let _ = fs::remove_file(to);
+                if replace_symlink_backup {
+                    // シンボリックリンクは一時退避名へリネームしてから置換し、失敗時は復元する
+                    let bak_name = format!(".import_bak_{}_{}", std::process::id(), seq);
+                    let bak_path = to.with_file_name(bak_name);
+                    fs::rename(to, &bak_path).inspect_err(|_| {
+                        let _ = fs::remove_file(&tmp_path);
+                    })?;
+                    if let Err(e) = fs::rename(&tmp_path, to) {
+                        let _ = fs::rename(&bak_path, to);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(e);
+                    }
+                    let _ = fs::remove_file(&bak_path);
+                    return Ok(());
                 }
                 if let Err(e) = fs::rename(&tmp_path, to) {
                     let _ = fs::remove_file(&tmp_path);
@@ -1576,27 +1583,10 @@ impl LibraryManager {
                 Ok(())
             };
 
-            if move_files {
-                if dest_is_symlink {
-                    // 上書き先がシンボリックリンクの場合はリンク先外部ファイルを破壊しないよう別ファイル経由または削除後に移動
-                    copy_atomic(src, &dest, true)?;
-                    fs::remove_file(src)?;
-                } else {
-                    match fs::rename(src, &dest) {
-                        Ok(()) => {}
-                        Err(_) => {
-                            // 別ドライブ間移動などの場合は一時ファイル経由でコピー後に元ファイルを削除 (MV-059)
-                            copy_atomic(src, &dest, false)?;
-                            fs::remove_file(src)?;
-                        }
-                    }
+            let invalidate_overwritten_cache = |keys: &mut Vec<String>| {
+                if !was_existing {
+                    return;
                 }
-            } else {
-                copy_atomic(src, &dest, dest_is_symlink)?;
-            }
-
-            // 上書き時は旧サムネイルキャッシュ（および同一サイズ・同一時刻だった場合の新キー）を即時削除し、古い表紙の残存や誤エイリアスを防ぐ
-            if was_existing {
                 if let Ok(new_meta) = fs::metadata(&dest) {
                     let new_size = new_meta.len();
                     let new_mtime = new_meta
@@ -1607,18 +1597,43 @@ impl LibraryManager {
                         .unwrap_or(0);
                     let new_key =
                         Self::compute_thumbnail_key(&file_name_str, new_size, new_mtime);
-                    if !keys_to_invalidate.contains(&new_key) {
-                        keys_to_invalidate.push(new_key);
+                    if !keys.contains(&new_key) {
+                        keys.push(new_key);
                     }
                 }
-                if !keys_to_invalidate.is_empty() {
+                if !keys.is_empty() {
                     let folder_hash = Self::get_folder_hash(target_dir);
                     crate::store::remove_keys_by_folder_hash_in_cache(
                         cache_dir,
                         &folder_hash,
-                        &keys_to_invalidate,
+                        keys,
                     );
                 }
+            };
+
+            if move_files {
+                if dest_is_symlink {
+                    // 上書き先がシンボリックリンクの場合はリンク先外部ファイルを破壊しないよう退避経由で置換
+                    copy_atomic(src, &dest, true)?;
+                    // 置換完了直後に旧キャッシュを無効化し、後続 remove_file 失敗時も古サムネイルを残さない
+                    invalidate_overwritten_cache(&mut keys_to_invalidate);
+                    fs::remove_file(src)?;
+                } else {
+                    match fs::rename(src, &dest) {
+                        Ok(()) => {
+                            invalidate_overwritten_cache(&mut keys_to_invalidate);
+                        }
+                        Err(_) => {
+                            // 別ドライブ間移動などの場合は一時ファイル経由でコピー後に元ファイルを削除 (MV-059)
+                            copy_atomic(src, &dest, false)?;
+                            invalidate_overwritten_cache(&mut keys_to_invalidate);
+                            fs::remove_file(src)?;
+                        }
+                    }
+                }
+            } else {
+                copy_atomic(src, &dest, dest_is_symlink)?;
+                invalidate_overwritten_cache(&mut keys_to_invalidate);
             }
 
             imported.push(dest);
@@ -1706,6 +1721,80 @@ impl LibraryManager {
 
         Ok(())
     }
+}
+
+type PendingDbEntry = (String, String, String, u64, u64, u32, u8, Vec<u8>, Option<u64>);
+
+fn commit_pending_thumbnail_chunk(
+    chunk_map: HashMap<PathBuf, Vec<PendingDbEntry>>,
+    results: &mut HashMap<String, BatchThumbnailItem>,
+    failed_pending_by_db: &mut HashMap<PathBuf, Vec<PendingDbEntry>>,
+) -> Vec<String> {
+    let mut chunk_committed = Vec::new();
+    for (db_path, items) in chunk_map {
+        if items.is_empty() {
+            continue;
+        }
+        let mut db_results = Vec::with_capacity(items.len());
+        let mut put_items = Vec::with_capacity(items.len());
+        for (path_str, token_str, k, sz, mt, pc, media_type, bytes, dhash_opt) in items {
+            db_results.push((path_str, token_str, pc, media_type, dhash_opt));
+            put_items.push(crate::store::ThumbnailBatchEntry {
+                key: k,
+                file_size: sz,
+                modified_time: mt,
+                page_count: pc,
+                media_type,
+                data: bytes,
+                dhash: dhash_opt,
+            });
+        }
+        let committed = match get_or_create_redb_store(&db_path) {
+            Ok(store) => {
+                if store.put_many_with_dhashes(&put_items).is_ok() {
+                    for (path_str, token_str, pc, media_type, dhash_opt) in &db_results {
+                        chunk_committed.push(token_str.clone());
+                        let cover_dhash = dhash_opt
+                            .filter(|&h| h != crate::store::DHASH_SOLID_SENTINEL)
+                            .map(MangaArchive::format_dhash_hex);
+                        results.insert(
+                            path_str.clone(),
+                            BatchThumbnailItem {
+                                thumbnail_path: token_str.clone(),
+                                page_count: if *pc > 0 { Some(*pc as usize) } else { None },
+                                media_type: *media_type,
+                                cover_dhash,
+                            },
+                        );
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if !committed {
+            // 失敗分は次回64件ごとの中間コミットへ再投入せず、末尾の最終コミットで1回だけ再試行する
+            let retry_bucket = failed_pending_by_db.entry(db_path).or_default();
+            for ((path_str, token_str, pc, media_type, dhash_opt), put_item) in
+                db_results.into_iter().zip(put_items)
+            {
+                retry_bucket.push((
+                    path_str,
+                    token_str,
+                    put_item.key,
+                    put_item.file_size,
+                    put_item.modified_time,
+                    pc,
+                    media_type,
+                    put_item.data,
+                    dhash_opt,
+                ));
+            }
+        }
+    }
+    chunk_committed
 }
 
 #[cfg(test)]

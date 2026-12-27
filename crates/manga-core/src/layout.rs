@@ -536,15 +536,19 @@ fn classify_vertical_page_fast(image_bytes: &[u8]) -> (FastPageClass, Option<Ima
         let header_ok = decoder.decode_headers().is_ok()
             && decoder
                 .dimensions()
-                .map(|(w, h)| crate::archive::MangaArchive::validate_image_dimensions(w as u32, h as u32).is_ok())
+                .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+                .map(|(w32, h32)| {
+                    crate::archive::MangaArchive::validate_image_dimensions(w32, h32).is_ok()
+                })
                 .unwrap_or(false);
         if header_ok {
             if let Ok(pixels) = decoder.decode() {
-                if let Some((w, h)) = decoder.dimensions() {
-                    let w32 = w as u32;
-                    let h32 = h as u32;
-                    let rgb_len = (w as u64).saturating_mul(h as u64).saturating_mul(3);
-                    let gray_len = (w as u64).saturating_mul(h as u64);
+                if let Some((w32, h32)) = decoder
+                    .dimensions()
+                    .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+                {
+                    let rgb_len = (w32 as u64).saturating_mul(h32 as u64).saturating_mul(3);
+                    let gray_len = (w32 as u64).saturating_mul(h32 as u64);
                     if (pixels.len() as u64) == rgb_len {
                         (pixels, w32, h32)
                     } else if (pixels.len() as u64) == gray_len {

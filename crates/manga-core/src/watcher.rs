@@ -9,15 +9,40 @@ use notify_debouncer_mini::{new_debouncer, DebouncedEvent, Debouncer};
 use crate::archive::SupportedFormat;
 use crate::error::{CoreError, CoreResult};
 
+/// 一括リネーム処理が作成する一時ファイル接頭辞（監視・スキャンから除外する）
+pub const BATCH_RENAME_TMP_PREFIX: &str = ".__mv_batch_";
+
+/// 一括リネーム一時ファイルかどうかを判定する
+pub fn is_batch_rename_temp_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(BATCH_RENAME_TMP_PREFIX))
+}
+
 /// 本棚フォルダ内の変更イベント
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShelfChangeEvent {
-    /// 対応ファイルが追加または更新された
-    Upserted(PathBuf),
+    /// 対応ファイルが追加または更新された（取得済み `(file_size, modified_time)` を同梱可能）
+    Upserted {
+        /// 変更されたファイルパス
+        path: PathBuf,
+        /// 取得済みの `(file_size, modified_time)`（未取得時は `None`）
+        metadata: Option<(u64, u64)>,
+    },
     /// 対応ファイルが削除された
     Removed(PathBuf),
     /// 大量変更やエラー等によりフォルダ全体の再スキャンが必要
     RescanRequired,
+}
+
+fn extract_size_mtime(meta: &std::fs::Metadata) -> (u64, u64) {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (meta.len(), mtime)
 }
 
 /// 本棚フォルダの常時変更監視（デバウンス集約機能付き）
@@ -51,15 +76,27 @@ impl ShelfWatcher {
                     let mut shelf_events = Vec::new();
                     for event in events {
                         let path = event.path;
-                        // サポート対象の書籍・動画ファイル（SupportedFormat 全形式）を監視対象とする
-                        if SupportedFormat::is_supported_path(&path) {
+                        // サポート対象の書籍・動画ファイル（一括リネーム一時ファイルは除外）を監視対象とする
+                        if !is_batch_rename_temp_path(&path)
+                            && SupportedFormat::is_supported_path(&path)
+                        {
                             match path.symlink_metadata() {
                                 Ok(meta) if meta.file_type().is_file() => {
-                                    shelf_events.push(ShelfChangeEvent::Upserted(path));
+                                    let metadata = Some(extract_size_mtime(&meta));
+                                    shelf_events.push(ShelfChangeEvent::Upserted {
+                                        path,
+                                        metadata,
+                                    });
                                 }
                                 Ok(meta) if meta.file_type().is_symlink() => {
-                                    if path.is_file() {
-                                        shelf_events.push(ShelfChangeEvent::Upserted(path));
+                                    if let Ok(target_meta) = std::fs::metadata(&path) {
+                                        if target_meta.is_file() {
+                                            let metadata = Some(extract_size_mtime(&target_meta));
+                                            shelf_events.push(ShelfChangeEvent::Upserted {
+                                                path,
+                                                metadata,
+                                            });
+                                        }
                                     }
                                 }
                                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -182,15 +219,15 @@ mod tests {
         let events = wait_until_events(&watcher, Duration::from_secs(3), |evs| {
             targets
                 .iter()
-                .all(|t| evs.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == t)))
+                .all(|t| evs.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted { path: p, .. } if p == t)))
         });
         for t in &targets {
             assert!(
-                events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == t)),
+                events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted { path: p, .. } if p == t)),
                 "Upserted event missing for {t:?}; got {events:?}"
             );
         }
-        assert!(!events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &txt_path)));
+        assert!(!events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted { path: p, .. } if p == &txt_path)));
 
         // 3. サポート対象ファイルを削除
         for path in &targets {
@@ -233,28 +270,28 @@ mod tests {
         let new_zip = watch_dir.join("after.zip");
         File::create(&old_zip).unwrap();
         let create_events = wait_until_events(&watcher, Duration::from_secs(3), |evs| {
-            evs.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &old_zip))
+            evs.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted { path: p, .. } if p == &old_zip))
         });
         assert!(
-            create_events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &old_zip)),
+            create_events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted { path: p, .. } if p == &old_zip)),
             "Expected Upserted for before.zip; got {create_events:?}"
         );
         assert!(
-            !create_events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &txt_path)),
+            !create_events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted { path: p, .. } if p == &txt_path)),
             "Unsupported note.txt should be ignored; got {create_events:?}"
         );
 
         std::fs::rename(&old_zip, &new_zip).unwrap();
         let events = wait_until_events(&watcher, Duration::from_secs(3), |evs| {
             evs.iter().any(|e| matches!(e, ShelfChangeEvent::Removed(p) if p == &old_zip))
-                && evs.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &new_zip))
+                && evs.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted { path: p, .. } if p == &new_zip))
         });
         assert!(
             events.iter().any(|e| matches!(e, ShelfChangeEvent::Removed(p) if p == &old_zip)),
             "Expected Removed for before.zip; got {events:?}"
         );
         assert!(
-            events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted(p) if p == &new_zip)),
+            events.iter().any(|e| matches!(e, ShelfChangeEvent::Upserted { path: p, .. } if p == &new_zip)),
             "Expected Upserted for after.zip; got {events:?}"
         );
     }

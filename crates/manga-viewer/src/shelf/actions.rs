@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -202,6 +202,7 @@ impl ShelfView {
                 }
                 self.pregen_cancel_flag = None;
                 self.pregen_modal = None;
+                self.refresh_thumbnail_progress_cache();
                 if !cancelled {
                     self.run_duplicate_detection(cx);
                 } else {
@@ -228,7 +229,6 @@ impl ShelfView {
 
             let _ = this.update(cx, |view, cx| {
                 if folder_gen_ref.load(Ordering::SeqCst) != f_gen {
-                    view.is_checking_duplicates = false;
                     return;
                 }
                 let unchanged = view.all_books.len() == books_snapshot.len()
@@ -246,7 +246,7 @@ impl ShelfView {
                 }
                 view.is_checking_duplicates = false;
                 view.duplicate_mode = true;
-                view.duplicate_result = Some(result);
+                view.duplicate_result = Some(Arc::new(result));
                 view.rebuild_filtered_indices(cx);
                 cx.notify();
             });
@@ -601,6 +601,15 @@ impl ShelfView {
                         self.failed_thumbs.remove(&old_path);
                         self.queued_thumbs.remove(&old_path);
                         self.queued_uncached.remove(&old_path);
+                        if self.active_priority_uncached.remove(&old_path) {
+                            self.active_priority_uncached.insert(new_path.clone());
+                        }
+                        if self.selected_paths.remove(&old_path) {
+                            self.selected_paths.insert(new_path.clone());
+                        }
+                        if self.selection_anchor.as_deref() == Some(old_path.as_path()) {
+                            self.selection_anchor = Some(new_path.clone());
+                        }
                         if let Some(slot) = self.all_books.iter_mut().find(|b| b.path == old_path) {
                             *slot = updated_item;
                         }
@@ -730,7 +739,11 @@ impl ShelfView {
                 self.failed_thumbs.remove(p);
                 self.queued_thumbs.remove(p);
                 self.queued_uncached.remove(p);
+                self.active_priority_uncached.remove(p);
                 self.selected_paths.remove(p);
+                if self.selection_anchor.as_deref() == Some(p.as_path()) {
+                    self.selection_anchor = None;
+                }
             }
             self.report_thumb_cache_perf();
             self.all_books.retain(|b| !deleted_paths.contains(&b.path));
@@ -824,7 +837,12 @@ impl ShelfView {
         ] {
             let sub = cx.subscribe_in(inp, window, |view, _, ev: &TextInputEvent, w, cx| {
                 match ev {
-                    TextInputEvent::Changed => cx.notify(),
+                    TextInputEvent::Changed => {
+                        if let Some(bm) = &mut view.batch_rename_modal {
+                            bm.recompute_preview(&view.all_books, cx);
+                        }
+                        cx.notify();
+                    }
                     TextInputEvent::Escaped => view.close_batch_rename_modal(w, cx),
                     TextInputEvent::Submitted => {
                         view.handle_batch_rename_action(BatchRenameAction::Confirm, w, cx);
@@ -845,8 +863,7 @@ impl ShelfView {
         let focus_h = find_input.read(cx).focus_handle(cx);
         window.focus(&focus_h, cx);
 
-        self.batch_rename_subs = subs;
-        self.batch_rename_modal = Some(BatchRenameModalState {
+        let mut modal_state = BatchRenameModalState {
             selected_books,
             mode: BatchRenameMode::Replace,
             find_input,
@@ -856,7 +873,11 @@ impl ShelfView {
             common_tokens,
             selected_common_token_idx,
             common_replace_input,
-        });
+            cached_preview: None,
+        };
+        modal_state.recompute_preview(&self.all_books, cx);
+        self.batch_rename_subs = subs;
+        self.batch_rename_modal = Some(modal_state);
         self.context_menu = None;
         self.search_dropdown_open = false;
         self.recent_dropdown_open = false;
@@ -888,6 +909,7 @@ impl ShelfView {
             BatchRenameAction::SwitchMode(mode) => {
                 let focus_target = if let Some(bm) = &mut self.batch_rename_modal {
                     bm.mode = mode;
+                    bm.recompute_preview(&self.all_books, cx);
                     match mode {
                         BatchRenameMode::Replace => Some(bm.find_input.read(cx).focus_handle(cx)),
                         BatchRenameMode::Affix => Some(bm.prefix_input.read(cx).focus_handle(cx)),
@@ -908,6 +930,7 @@ impl ShelfView {
                 if let Some(bm) = &mut self.batch_rename_modal {
                     if idx < bm.common_tokens.len() {
                         bm.selected_common_token_idx = Some(idx);
+                        bm.recompute_preview(&self.all_books, cx);
                     }
                 }
                 cx.notify();
@@ -941,44 +964,86 @@ impl ShelfView {
 
                 let renamed_count = outcome.renamed.len();
                 let failed_count = outcome.failed.len();
+                let has_stranded = !outcome.stranded.is_empty();
+                let stranded_summary = if has_stranded {
+                    let names: Vec<String> = outcome
+                        .stranded
+                        .iter()
+                        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                        .collect();
+                    Some(names.join(", "))
+                } else {
+                    None
+                };
 
                 if renamed_count > 0 {
-                    let mut new_selected_paths = HashSet::new();
+                    let prev_selected = self.selected_book().map(|b| b.path.clone());
+                    let mut rename_map: HashMap<PathBuf, MangaBookItem> =
+                        HashMap::with_capacity(renamed_count);
+                    let mut path_remap: HashMap<PathBuf, PathBuf> =
+                        HashMap::with_capacity(renamed_count);
+                    let mut key_renames: Vec<(PathBuf, PathBuf)> =
+                        Vec::with_capacity(renamed_count);
+
                     for (old_path, updated_item) in outcome.renamed {
                         let new_path = updated_item.path.clone();
-                        self.thumbnails.rename_key(&old_path, new_path.clone());
                         self.failed_thumbs.remove(&old_path);
                         self.queued_thumbs.remove(&old_path);
                         self.queued_uncached.remove(&old_path);
-                        self.selected_paths.remove(&old_path);
-                        new_selected_paths.insert(new_path.clone());
-                        if let Some(slot) = self.all_books.iter_mut().find(|b| b.path == old_path) {
-                            *slot = updated_item;
+                        self.active_priority_uncached.remove(&old_path);
+                        key_renames.push((old_path.clone(), new_path.clone()));
+                        path_remap.insert(old_path.clone(), new_path);
+                        rename_map.insert(old_path, updated_item);
+                    }
+
+                    // スワップ・チェーン時に上書き GC 破棄やスロット重複が起きないよう一括で反映する
+                    self.thumbnails.rename_keys_batch(&key_renames);
+                    for book in &mut self.all_books {
+                        if let Some(updated_item) = rename_map.remove(&book.path) {
+                            *book = updated_item;
                         }
                     }
+
+                    // 複数選択・アンカー・フォーカス追従はソート／フィルタ再構築前に新パスへ写像する
+                    if !self.selected_paths.is_empty() {
+                        self.selected_paths = self
+                            .selected_paths
+                            .drain()
+                            .map(|p| path_remap.get(&p).cloned().unwrap_or(p))
+                            .collect();
+                    }
+                    if let Some(anchor) = self.selection_anchor.take() {
+                        self.selection_anchor =
+                            Some(path_remap.get(&anchor).cloned().unwrap_or(anchor));
+                    }
+                    let preferred_path =
+                        prev_selected.map(|p| path_remap.get(&p).cloned().unwrap_or(p));
+
                     self.report_thumb_cache_perf();
                     let sort_order = self.current_sort_order();
                     LibraryManager::sort_books(&mut self.all_books, sort_order);
                     self.refresh_duplicates_if_active();
-                    self.rebuild_filtered_indices(cx);
-                    // 複数選択状態も新パスへ追従させる
-                    for p in &new_selected_paths {
-                        self.selected_paths.insert(p.clone());
-                    }
-                    if self.selected_paths.len() <= 1 {
-                        self.selected_paths.clear();
-                    }
-                    if self.pregen_modal.is_none() {
+                    self.rebuild_filtered_indices_with_preferred(preferred_path.as_deref(), cx);
+                    if self.pregen_modal.is_none() && !has_stranded {
                         self.resume_thumbnail_batch_if_needed();
                     }
+                }
+
+                // 2 段階リネーム失敗で元名へ戻せなかった一時ファイルが残存した場合は実ディレクトリと再同期する
+                if has_stranded {
+                    self.reload_current_folder(cx);
                 }
 
                 self.batch_rename_modal = None;
                 self.batch_rename_subs.clear();
                 self.focus(window, cx);
+                let mut toast_msg = i18n::fmt_batch_renamed_toast(renamed_count, failed_count);
+                if let Some(names) = stranded_summary {
+                    toast_msg.push_str(&format!(" ({names})"));
+                }
                 self.notify_toast(
-                    i18n::fmt_batch_renamed_toast(renamed_count, failed_count),
-                    failed_count > 0 && renamed_count == 0,
+                    toast_msg,
+                    has_stranded || (failed_count > 0 && renamed_count == 0),
                     window,
                     cx,
                 );
@@ -998,7 +1063,10 @@ impl ShelfView {
         cx: &mut Context<Self>,
     ) {
         if self.is_importing_drop
+            || self.is_running_batch_op
             || self.rename_modal.is_some()
+            || self.batch_rename_modal.is_some()
+            || self.delete_modal.is_some()
             || self.drop_modal.is_some()
             || self.pregen_modal.is_some()
             || self.confirm_modal.is_some()

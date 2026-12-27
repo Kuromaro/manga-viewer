@@ -532,16 +532,14 @@ pub fn parse_search_tokens(raw_query: &str) -> Option<ParsedSearchTokens> {
 /// パース済み検索トークンで書籍 1 件が検索条件に一致するか判定する
 pub fn matches_search_tokens(book: &MangaBookItem, tokens: &ParsedSearchTokens) -> bool {
     let file_lower = book.file_name.to_lowercase();
-    let (base, _) = split_book_extension(&book.file_name);
-    let display_lower = base.to_lowercase();
 
     for neg in &tokens.exclude {
-        if file_lower.contains(neg) || display_lower.contains(neg) {
+        if file_lower.contains(neg) {
             return false;
         }
     }
     for inc in &tokens.include {
-        if !file_lower.contains(inc) && !display_lower.contains(inc) {
+        if !file_lower.contains(inc) {
             return false;
         }
     }

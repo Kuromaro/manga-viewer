@@ -206,7 +206,7 @@ mod win_impl {
     const MAX_RENDER_SIDE: u32 = 1920;
     const MAX_VIDEO_DIMENSION: u32 = 16_384;
     const MAX_VIDEO_PIXELS: u64 = 100_000_000;
-    const VIDEO_RING_SLOT_COUNT: usize = 4;
+    const VIDEO_RING_SLOT_COUNT: usize = 6;
 
     /// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` による 1ms 精度待機ヘルパー
     struct HighResSleeper {
@@ -511,12 +511,26 @@ mod win_impl {
                         generation,
                         &gpu,
                         resolved,
+                        false,
                         cancelled,
                         paused,
                         tx,
                     ) {
                         Ok(()) => return Ok(()),
-                        Err(D3d11PlaybackError::FallbackToSoftware(_)) => {
+                        Err(D3d11PlaybackError::FallbackToSoftware(Some(fallback_src))) => {
+                            if cancelled.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            return run_playback_loop(
+                                generation,
+                                fallback_src,
+                                cancelled,
+                                paused,
+                                target_box,
+                                tx,
+                            );
+                        }
+                        Err(D3d11PlaybackError::FallbackToSoftware(None)) => {
                             if cancelled.load(Ordering::Relaxed) {
                                 return Ok(());
                             }
@@ -528,6 +542,7 @@ mod win_impl {
                         generation,
                         &gpu,
                         source,
+                        true,
                         cancelled,
                         paused,
                         tx,
@@ -708,6 +723,7 @@ mod win_impl {
         generation: u64,
         gpu: &GpuMediaContext,
         source: WmfVideoSource,
+        keep_fallback: bool,
         cancelled: &AtomicBool,
         paused: &AtomicBool,
         tx: &flume::Sender<VideoFrameEvent>,
@@ -988,10 +1004,24 @@ mod win_impl {
                 media_type_dirty = false;
             }
 
-            // UI 表示中やチャネル滞留中のスロットを上書きしないよう、未使用スロットのみ選択する
-            let Some(rel_idx) = (0..ring.len())
-                .find(|&off| ring[(ring_idx + off) % ring.len()].is_available_for_write())
-            else {
+            // UI 表示中やチャネル滞留中のスロットを上書きしないよう、未使用スロットのみ選択する。
+            // 全スロット使用中の場合は短時間だけ待機バックプレッシャーを入れて無駄な破棄・空回りを防ぐ。
+            let mut found_rel_idx = (0..ring.len())
+                .find(|&off| ring[(ring_idx + off) % ring.len()].is_available_for_write());
+            if found_rel_idx.is_none() {
+                for _ in 0..8 {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                    found_rel_idx = (0..ring.len())
+                        .find(|&off| ring[(ring_idx + off) % ring.len()].is_available_for_write());
+                    if found_rel_idx.is_some() {
+                        break;
+                    }
+                }
+            }
+            let Some(rel_idx) = found_rel_idx else {
                 consecutive_drops += 1;
                 decoded_in_cycle = true;
                 continue;
@@ -1016,7 +1046,9 @@ mod win_impl {
 
             decoded_in_cycle = true;
             sent_any_frame = true;
-            fallback_source = None;
+            if !keep_fallback {
+                fallback_source = None;
+            }
 
             let display_w = ((uv_rect[2] - uv_rect[0]) * active_slot.width as f32)
                 .round()

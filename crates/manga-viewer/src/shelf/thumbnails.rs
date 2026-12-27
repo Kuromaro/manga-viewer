@@ -78,15 +78,19 @@ pub(super) fn prioritize_selected_path(targets: &mut [PathBuf], selected: Option
 }
 
 impl ShelfView {
-    pub fn thumbnail_progress(&self) -> Option<ThumbnailProgressSnapshot> {
+    pub(super) fn refresh_thumbnail_progress_cache(&mut self) {
         let is_active =
             !self.is_scanning && self.pregen_modal.is_none() && !self.queued_uncached.is_empty();
-        compute_thumbnail_progress(
+        self.cached_thumb_progress = compute_thumbnail_progress(
             &self.all_books,
             &self.filtered_indices,
             &self.failed_thumbs,
             is_active,
-        )
+        );
+    }
+
+    pub fn thumbnail_progress(&self) -> Option<ThumbnailProgressSnapshot> {
+        self.cached_thumb_progress
     }
 
     pub(super) fn is_book_near_visible(&self, book_path: &Path) -> bool {
@@ -257,6 +261,7 @@ impl ShelfView {
                             tx: thumb_tx,
                         });
                     }
+                    view.refresh_thumbnail_progress_cache();
                 });
             })
             .detach();
@@ -323,7 +328,7 @@ impl ShelfView {
                     res.group_count
                 ),
             );
-            self.duplicate_result = Some(res);
+            self.duplicate_result = Some(Arc::new(res));
         }
     }
 
@@ -391,6 +396,7 @@ impl ShelfView {
                 uncached_targets,
                 tx: thumb_tx,
             });
+            self.refresh_thumbnail_progress_cache();
         }
     }
 }

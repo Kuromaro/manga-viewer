@@ -314,19 +314,33 @@ impl SettingsModal {
         modal
     }
 
+    pub fn is_clearing_cache(&self) -> bool {
+        self.is_clearing_cache
+    }
+
     fn apply_preview_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        let next = ThemeTokens::resolve_with_material(mode, self.draft.window_material);
-        self.set_theme_tokens(next, cx);
+        let prev = self.draft.theme;
+        self.draft.theme = mode;
         if self.commit_draft(cx) {
+            let next = ThemeTokens::resolve_with_material(mode, self.draft.window_material);
+            self.set_theme_tokens(next, cx);
             cx.emit(SettingsModalEvent::AppearanceChanged);
+        } else {
+            self.draft.theme = prev;
+            cx.notify();
         }
     }
 
     fn apply_preview_material(&mut self, material: WindowMaterial, cx: &mut Context<Self>) {
-        let next = ThemeTokens::resolve_with_material(self.draft.theme, material);
-        self.set_theme_tokens(next, cx);
+        let prev = self.draft.window_material;
+        self.draft.window_material = material;
         if self.commit_draft(cx) {
+            let next = ThemeTokens::resolve_with_material(self.draft.theme, material);
+            self.set_theme_tokens(next, cx);
             cx.emit(SettingsModalEvent::AppearanceChanged);
+        } else {
+            self.draft.window_material = prev;
+            cx.notify();
         }
     }
 
@@ -338,19 +352,22 @@ impl SettingsModal {
     }
 
     fn apply_preview_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        let prev = self.draft.language;
         self.draft.language = language;
-        i18n::apply_language(language);
-        let s = i18n::t();
-        self.ng_input.update(cx, |ti, cx| {
-            ti.set_placeholder(s.settings_ng_placeholder);
-            cx.notify();
-        });
-        self.license_search_input.update(cx, |ti, cx| {
-            ti.set_placeholder(s.settings_license_search_placeholder);
-            cx.notify();
-        });
         if self.commit_draft(cx) {
+            i18n::apply_language(language);
+            let s = i18n::t();
+            self.ng_input.update(cx, |ti, cx| {
+                ti.set_placeholder(s.settings_ng_placeholder);
+                cx.notify();
+            });
+            self.license_search_input.update(cx, |ti, cx| {
+                ti.set_placeholder(s.settings_license_search_placeholder);
+                cx.notify();
+            });
             cx.emit(SettingsModalEvent::AppearanceChanged);
+        } else {
+            self.draft.language = prev;
         }
         cx.notify();
     }
@@ -467,6 +484,8 @@ impl SettingsModal {
                 .background_executor()
                 .spawn(async move {
                     let _io_guard = crate::shelf::thumbnail_worker::lock_thumbnail_io();
+                    crate::reader::loader::flush_book_store_updates();
+                    let _cache_guard = crate::shelf::thumbnail_worker::write_cache_op_guard();
                     let _ = manga_core::store::clear_cache_stores(&dir);
                     LibraryManager::clear_cache(&dir)
                 })
@@ -496,6 +515,9 @@ impl SettingsModal {
     }
 
     fn pick_custom_cache_dir(&mut self, cx: &mut Context<Self>) {
+        if self.is_clearing_cache {
+            return;
+        }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -585,7 +607,12 @@ impl SettingsModal {
                         }
                         mgr.effective_cache_dir()
                     };
+                    crate::reader::loader::flush_book_store_updates();
+                    let _cache_guard = crate::shelf::thumbnail_worker::write_cache_op_guard();
                     let _ = manga_core::store::clear_cache_stores(&active_cache_dir);
+                    if !is_same_cache_dir(&new_effective_dir, &active_cache_dir) {
+                        let _ = LibraryManager::clear_cache(&active_cache_dir);
+                    }
                     Ok(new_effective_dir)
                 })
                 .await;
@@ -659,9 +686,6 @@ impl SettingsModal {
     fn cancel_ng_edit(&mut self, cx: &mut Context<Self>) {
         self.editing_ng_index = None;
         self.ng_input.update(cx, |ti, cx| ti.reset_text("", cx));
-        if self.commit_draft(cx) {
-            cx.emit(SettingsModalEvent::NgKeywordsChanged);
-        }
         cx.notify();
     }
 
@@ -1282,5 +1306,36 @@ impl Render for SettingsModal {
                     },
                 ))
             })
+    }
+}
+
+fn is_same_cache_dir(dir_a: &std::path::Path, dir_b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(dir_a), std::fs::canonicalize(dir_b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => dir_a == dir_b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_same_cache_dir;
+
+    #[test]
+    fn same_cache_dir_normalizes_relative_and_case_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_a = dir.path().join("CacheDir");
+        let cache_b = dir.path().join("OtherDir");
+        std::fs::create_dir_all(&cache_a).unwrap();
+        std::fs::create_dir_all(&cache_b).unwrap();
+
+        let with_dot = cache_a.join(".").join("..").join("CacheDir");
+        assert!(is_same_cache_dir(&cache_a, &with_dot));
+        assert!(!is_same_cache_dir(&cache_a, &cache_b));
+
+        #[cfg(windows)]
+        {
+            let lower = dir.path().join("cachedir");
+            assert!(is_same_cache_dir(&cache_a, &lower));
+        }
     }
 }

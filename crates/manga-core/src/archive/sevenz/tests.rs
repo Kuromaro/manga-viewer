@@ -440,3 +440,65 @@ fn test_solid_sevenz_ugoira_single_pass_caches_all_frames_on_open() {
     let all_frames = archive.extract_ugoira_frames_bytes().unwrap();
     assert_eq!(all_frames, vec![frame0, frame1, frame2]);
 }
+
+#[test]
+fn test_solid_sevenz_reextraction_keeps_cached_bytes_total_exact() {
+    let dir = tempdir().unwrap();
+    let archive_path = dir.path().join("solid_reextract_bytes.7z");
+    let img0 = make_test_png(120, 120, [10, 80, 160]);
+    let img1 = make_test_png(120, 120, [80, 160, 10]);
+    let img2 = make_test_png(120, 120, [160, 10, 80]);
+
+    write_solid_7z(
+        &archive_path,
+        &[("01.png", &img0), ("02.png", &img1), ("03.png", &img2)],
+    );
+
+    let mut archive = MangaArchive::open(&archive_path).unwrap();
+    // 2 ページ分は入るが 3 ページすべては入らない上限を設定し、退避→再展開（既存ページ上書き）を誘発する
+    let limit = img1.len() + img2.len() + 16;
+    if let ArchiveBackend::SevenZ(ref mut state) = archive.backend {
+        state.set_max_solid_cache_bytes(limit);
+    } else {
+        panic!("Expected ArchiveBackend::SevenZ");
+    }
+
+    // 末尾ページを要求して先頭ページを退避させた後、Completed 完了まで待機してから再展開する
+    assert_eq!(archive.extract_page_bytes(2).unwrap(), img2);
+    if let ArchiveBackend::SevenZ(ref state) = archive.backend {
+        let slot = &state.solid_block_slots[0];
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let status = slot.state.lock().unwrap().status.clone();
+            if matches!(status, SolidBlockStatus::Completed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let guard = slot.state.lock().unwrap();
+        let actual_sum: usize = guard.pages.values().map(|b| b.len()).sum();
+        assert_eq!(state.cached_bytes_total.load(Ordering::Acquire), actual_sum);
+        assert!(!guard.pages.contains_key(&0), "01.png は退避済みであるべき");
+    }
+
+    // 退避済みページを再要求し、残存ページを上書きしながら再展開させる
+    assert_eq!(archive.extract_page_bytes(0).unwrap(), img0);
+    if let ArchiveBackend::SevenZ(ref state) = archive.backend {
+        let slot = &state.solid_block_slots[0];
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let status = slot.state.lock().unwrap().status.clone();
+            if matches!(status, SolidBlockStatus::Completed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let guard = slot.state.lock().unwrap();
+        let actual_sum: usize = guard.pages.values().map(|b| b.len()).sum();
+        assert_eq!(
+            state.cached_bytes_total.load(Ordering::Acquire),
+            actual_sum,
+            "再展開時の上書き挿入で cached_bytes_total が実容量と乖離してはならない"
+        );
+    }
+}

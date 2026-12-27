@@ -318,10 +318,11 @@ impl TextInput {
     }
 
     fn prev_char_boundary(&self, offset: usize) -> usize {
-        if offset == 0 {
+        let clamped = self.clamp_to_char_boundary(offset);
+        if clamped == 0 {
             return 0;
         }
-        self.content[..offset.min(self.content.len())]
+        self.content[..clamped]
             .char_indices()
             .next_back()
             .map(|(idx, _)| idx)
@@ -329,19 +330,20 @@ impl TextInput {
     }
 
     fn next_char_boundary(&self, offset: usize) -> usize {
-        if offset >= self.content.len() {
+        let clamped = self.clamp_to_char_boundary(offset);
+        if clamped >= self.content.len() {
             return self.content.len();
         }
-        let mut iter = self.content[offset..].char_indices();
+        let mut iter = self.content[clamped..].char_indices();
         iter.next();
         iter.next()
-            .map(|(rel, _)| offset + rel)
+            .map(|(rel, _)| clamped + rel)
             .unwrap_or(self.content.len())
     }
 
     fn selected_text(&self) -> &str {
-        let start = self.selected_range.start.min(self.content.len());
-        let end = self.selected_range.end.min(self.content.len());
+        let start = self.clamp_to_char_boundary(self.selected_range.start);
+        let end = self.clamp_to_char_boundary(self.selected_range.end);
         if start <= end {
             &self.content[start..end]
         } else {
@@ -372,6 +374,7 @@ impl TextInput {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = false;
         if self.marked_range.is_some() {
+            cx.stop_propagation();
             return;
         }
 
@@ -721,8 +724,8 @@ impl EntityInputHandler for TextInput {
             .as_ref()
             .map(|r| {
                 let base_utf16 = self.offset_to_utf16(range.start);
-                let start = self.offset_from_utf16(base_utf16 + r.start);
-                let end = self.offset_from_utf16(base_utf16 + r.end);
+                let start = self.offset_from_utf16(base_utf16.saturating_add(r.start));
+                let end = self.offset_from_utf16(base_utf16.saturating_add(r.end));
                 start..end
             })
             .unwrap_or_else(|| {

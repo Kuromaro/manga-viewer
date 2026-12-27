@@ -1,5 +1,5 @@
 pub mod hud;
-mod loader;
+pub(crate) mod loader;
 mod stage;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -276,6 +276,19 @@ impl PrefetchQueue {
     }
 }
 
+/// パニック時を含め `PrefetchQueue::in_flight` を確実に解除する RAII ガード
+struct PrefetchJobGuard<'a> {
+    queue: &'a PrefetchQueue,
+    gen_id: u64,
+    page_idx: usize,
+}
+
+impl Drop for PrefetchJobGuard<'_> {
+    fn drop(&mut self) {
+        self.queue.finish_job(self.gen_id, self.page_idx);
+    }
+}
+
 enum PageLoadOutcome {
     Loaded(VisualFrame, Option<ImageDimension>, Option<(u32, u32)>),
     Failed(String),
@@ -527,8 +540,8 @@ impl OpenBookQueue {
             .name("open-book".to_string())
             .spawn(move || {
                 while let Some((job, queue_wait_ms)) = Self::pop_from(&worker_state) {
+                    let _in_flight_guard = OpenBookJobGuard(&worker_state);
                     executor(job, queue_wait_ms);
-                    Self::finish_in(&worker_state);
                 }
             })
             .expect("open-book ワーカースレッドの起動に失敗しました");
@@ -560,6 +573,18 @@ impl OpenBookQueue {
         let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.in_flight_path = None;
     }
+}
+
+/// パニック時を含め `OpenBookQueue::in_flight_path` を確実に解除する RAII ガード
+struct OpenBookJobGuard<'a>(&'a (std::sync::Mutex<OpenBookQueueState>, std::sync::Condvar));
+
+impl Drop for OpenBookJobGuard<'_> {
+    fn drop(&mut self) {
+        OpenBookQueue::finish_in(self.0);
+    }
+}
+
+impl OpenBookQueue {
 
     /// 待機スロットを最新ジョブで上書きする。上書きされた旧ジョブは破棄する。
     fn enqueue(&self, job: OpenBookJob) {
@@ -748,6 +773,18 @@ pub struct ReaderView {
 
 impl EventEmitter<ReaderEvent> for ReaderView {}
 
+fn should_throttle_held_nav(
+    is_page_move: bool,
+    is_current_spread_ready: bool,
+    is_opening_book: bool,
+) -> bool {
+    if is_page_move {
+        !is_current_spread_ready
+    } else {
+        is_opening_book
+    }
+}
+
 impl ReaderView {
     pub fn new(
         config_manager: Arc<Mutex<ConfigManager>>,
@@ -795,10 +832,14 @@ impl ReaderView {
             let tx = page_tx.clone();
             std::thread::spawn(move || {
                 while let Some(job) = queue.pop() {
+                    let _in_flight_guard = PrefetchJobGuard {
+                        queue: &queue,
+                        gen_id: job.gen_id,
+                        page_idx: job.page_idx,
+                    };
                     if gen_ref.load(Ordering::SeqCst) != job.gen_id
                         || !queue.is_job_relevant(job.gen_id, job.page_idx)
                     {
-                        queue.finish_job(job.gen_id, job.page_idx);
                         if gen_ref.load(Ordering::SeqCst) == job.gen_id {
                             let _ = tx.send((job.gen_id, job.page_idx, PageLoadOutcome::Skipped));
                         }
@@ -831,7 +872,6 @@ impl ReaderView {
                         || !queue.is_job_relevant(job.gen_id, job.page_idx)
                     {
                         drop(decoded);
-                        queue.finish_job(job.gen_id, job.page_idx);
                         if gen_ref.load(Ordering::SeqCst) == job.gen_id {
                             let _ = tx.send((job.gen_id, job.page_idx, PageLoadOutcome::Skipped));
                         }
@@ -846,7 +886,6 @@ impl ReaderView {
                                 || !queue.is_gen_current(job.gen_id)
                             {
                                 drop(render_img);
-                                queue.finish_job(job.gen_id, job.page_idx);
                                 continue;
                             }
                             PageLoadOutcome::Loaded(render_img, Some(dim), job.target_box)
@@ -891,14 +930,13 @@ impl ReaderView {
                                 || !queue.is_gen_current(job.gen_id)
                             {
                                 drop(render_img);
-                                queue.finish_job(job.gen_id, job.page_idx);
                                 continue;
                             }
                             PageLoadOutcome::Loaded(render_img, Some(dim), job.target_box)
                         }
                         Err(e) => PageLoadOutcome::Failed(e.to_string()),
                     };
-                    queue.finish_job(job.gen_id, job.page_idx);
+                    drop(_in_flight_guard);
                     if gen_ref.load(Ordering::SeqCst) == job.gen_id {
                         let _ = tx.send((job.gen_id, job.page_idx, outcome));
                     }
@@ -923,6 +961,7 @@ impl ReaderView {
                         let mut cache_inserted = false;
                         let mut needs_notify = false;
                         let mut needs_resync = false;
+                        let mut dim_update_snapshot: Option<(Vec<PageSpread>, usize)> = None;
 
                         for (gen_id, page_idx, res) in batch {
                             if cur_gen != gen_id {
@@ -946,20 +985,13 @@ impl ReaderView {
                                         view.record_fallback_dimension(dim);
                                         if let Some(slot) = view.dimensions.get_mut(page_idx) {
                                             if slot.is_none() {
-                                                let prev_spreads = view.spreads.clone();
-                                                let prev_idx = view.current_spread_idx;
-                                                *slot = Some(dim);
-                                                view.recompute_spreads();
-                                                if view.spreads != prev_spreads
-                                                    || view.current_spread_idx != prev_idx
-                                                {
-                                                    needs_notify = true;
-                                                    if view.spreads.get(view.current_spread_idx)
-                                                        != prev_spreads.get(prev_idx)
-                                                    {
-                                                        needs_resync = true;
-                                                    }
+                                                if dim_update_snapshot.is_none() {
+                                                    dim_update_snapshot = Some((
+                                                        view.spreads.clone(),
+                                                        view.current_spread_idx,
+                                                    ));
                                                 }
+                                                *slot = Some(dim);
                                             }
                                         }
                                     }
@@ -1004,6 +1036,18 @@ impl ReaderView {
                                         needs_resync = true;
                                         needs_notify = true;
                                     }
+                                }
+                            }
+                        }
+
+                        if let Some((prev_spreads, prev_idx)) = dim_update_snapshot {
+                            view.recompute_spreads();
+                            if view.spreads != prev_spreads || view.current_spread_idx != prev_idx {
+                                needs_notify = true;
+                                if view.spreads.get(view.current_spread_idx)
+                                    != prev_spreads.get(prev_idx)
+                                {
+                                    needs_resync = true;
                                 }
                             }
                         }
@@ -1155,6 +1199,10 @@ impl ReaderView {
                                 if view.video_player.is_none() || generation != view.video_gen {
                                     image.retire(&view.gc);
                                     return;
+                                }
+                                // 最小化で render() がスキップされても一時停止状態を反映する
+                                if let Some(player) = &view.video_player {
+                                    player.set_paused((view.hooks.is_own_window_minimized)());
                                 }
                                 if let Some((w, h)) = image.dimensions() {
                                     let dim = ImageDimension::new(w, h);
@@ -1422,6 +1470,10 @@ impl ReaderView {
         self.book_path.as_ref()
     }
 
+    pub fn has_loaded_content(&self) -> bool {
+        self.archive.is_some() || self.ugoira_state.is_some() || self.video_frame.is_some()
+    }
+
     #[doc(hidden)]
     pub fn total_pages(&self) -> usize {
         self.total_pages
@@ -1468,11 +1520,11 @@ impl ReaderView {
 
     fn format_book_title(path: &Path) -> SharedString {
         path.file_name()
-            .and_then(|n| n.to_str())
+            .map(|n| n.to_string_lossy())
             .map(|fname| {
-                let parsed = BookNameParser::parse_fast(fname);
+                let parsed = BookNameParser::parse_fast(&fname);
                 if parsed.title.is_empty() {
-                    fname.to_string()
+                    fname.into_owned()
                 } else {
                     parsed.title
                 }
@@ -1621,9 +1673,7 @@ impl ReaderView {
             if let Some(archive) = self.archive.clone() {
                 if let Some(meta) = archive.ugoira_metadata().cloned() {
                     let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-                    if let Some(mut old) = self.ugoira_state.take() {
-                        old.stop(&self.gc);
-                    }
+                    self.stop_ugoira();
                     let ugoira_box = self.current_stage_target_box();
                     self.ugoira_state = Some(UgoiraPlayerState::new_loading(
                         gen_id,
@@ -2230,7 +2280,11 @@ impl ReaderView {
             {
                 return;
             }
-            if is_page_move && !self.is_current_spread_ready() {
+            if should_throttle_held_nav(
+                is_page_move,
+                self.is_current_spread_ready(),
+                self.is_opening_book,
+            ) {
                 return;
             }
             self.last_key_nav_at = now;
@@ -3470,5 +3524,20 @@ mod tests {
             ),
             (true, true, false)
         );
+    }
+
+    #[test]
+    fn held_nav_throttle_waits_for_open_book_and_spread_ready() {
+        // ページ送り: 現在見開きが未準備なら抑止、準備済みならオープン中でも許可（既存挙動維持）
+        assert!(super::should_throttle_held_nav(true, false, false));
+        assert!(super::should_throttle_held_nav(true, false, true));
+        assert!(!super::should_throttle_held_nav(true, true, false));
+        assert!(!super::should_throttle_held_nav(true, true, true));
+
+        // 本送り（NextBook / PrevBook）: オープン進行中は抑止し、完了後は見開き準備状態に関わらず許可
+        assert!(super::should_throttle_held_nav(false, true, true));
+        assert!(super::should_throttle_held_nav(false, false, true));
+        assert!(!super::should_throttle_held_nav(false, true, false));
+        assert!(!super::should_throttle_held_nav(false, false, false));
     }
 }

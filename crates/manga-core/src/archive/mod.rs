@@ -492,6 +492,8 @@ pub(crate) fn build_image_decode_limits() -> image::Limits {
 }
 
 /// アーカイブフォーマット別の内部バックエンド
+type LopdfFallback = Option<(Box<lopdf::Document>, Vec<pdf::PdfPageImageInfo>)>;
+
 enum ArchiveBackend {
     Zip {
         mmap: SharedArchiveData,
@@ -506,6 +508,8 @@ enum ArchiveBackend {
     PdfLazy {
         mmap: SharedArchiveData,
         index: Box<pdf_lazy::LazyPdfIndex>,
+        /// 後続ページで遅延パーサ未対応機能（LZW/RunLength 等）へ遭遇した際の遅延 lopdf フォールバック
+        lopdf_fallback: Mutex<Option<LopdfFallback>>,
     },
     SevenZ(sevenz::SevenZArchiveState),
     SingleVideo {
@@ -621,6 +625,49 @@ fn decode_bytes_with_timing(
 }
 
 impl MangaArchive {
+    fn is_pdf_security_error(err: &CoreError) -> bool {
+        matches!(
+            err,
+            CoreError::ZipBombDetected { .. }
+                | CoreError::ImageDimensionTooLarge { .. }
+                | CoreError::ImagePixelsTooLarge { .. }
+        )
+    }
+
+    fn with_lopdf_fallback<R>(
+        path: &Path,
+        mmap: &SharedArchiveData,
+        slot: &Mutex<Option<LopdfFallback>>,
+        expected_page_count: usize,
+        page_index: usize,
+        f: impl FnOnce(&lopdf::Document, &pdf::PdfPageImageInfo) -> CoreResult<R>,
+    ) -> CoreResult<R> {
+        let mut guard = slot
+            .lock()
+            .map_err(|_| CoreError::Io(std::io::Error::other("Failed to lock lopdf fallback")))?;
+        if guard.is_none() {
+            let loaded = match pdf::open_pdf_archive(path.to_path_buf(), mmap) {
+                Ok((doc, pages, _entries)) => Some((Box::new(doc), pages)),
+                Err(e) if Self::is_pdf_security_error(&e) => {
+                    *guard = Some(None);
+                    return Err(e);
+                }
+                Err(_) => None,
+            };
+            *guard = Some(loaded);
+        }
+        let Some((doc, pages)) = guard.as_ref().and_then(|o| o.as_ref()) else {
+            return Err(CoreError::NoValidImages(path.to_path_buf()));
+        };
+        // ページ数不一致（途中に画像なしページが含まれる等）ではインデックスずれによる誤ページ返却を防止
+        if pages.len() != expected_page_count {
+            return Err(CoreError::NoValidImages(path.to_path_buf()));
+        }
+        let page_info = pages
+            .get(page_index)
+            .ok_or_else(|| CoreError::NoValidImages(path.to_path_buf()))?;
+        f(doc, page_info)
+    }
     /// アーカイブファイルを開き、有効な画像エントリを収集する
     pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
         let path = path.as_ref().to_path_buf();
@@ -674,6 +721,7 @@ impl MangaArchive {
                     backend: ArchiveBackend::PdfLazy {
                         mmap: shared_data,
                         index: Box::new(index),
+                        lopdf_fallback: Mutex::new(None),
                     },
                     entries,
                     ugoira_metadata: None,
@@ -756,20 +804,36 @@ impl MangaArchive {
                     None
                 }
             }),
-            ArchiveBackend::PdfLazy { mmap, index } => {
-                index.resolve_page(mmap, page_index).and_then(|p| {
-                    let (w, h) = if p.rotation == 90 || p.rotation == 270 {
-                        (p.height, p.width)
+            ArchiveBackend::PdfLazy {
+                mmap,
+                index,
+                lopdf_fallback,
+            } => index
+                .resolve_page(mmap, page_index)
+                .map(|p| (p.width, p.height, p.rotation))
+                .or_else(|| {
+                    Self::with_lopdf_fallback(
+                        &self.path,
+                        mmap,
+                        lopdf_fallback,
+                        self.entries.len(),
+                        page_index,
+                        |_doc, p| Ok((p.width, p.height, p.rotation)),
+                    )
+                    .ok()
+                })
+                .and_then(|(pw, ph, rot)| {
+                    let (w, h) = if rot == 90 || rot == 270 {
+                        (ph, pw)
                     } else {
-                        (p.width, p.height)
+                        (pw, ph)
                     };
                     if Self::validate_image_dimensions(w, h).is_ok() {
                         Some(ImageDimension::new(w, h))
                     } else {
                         None
                     }
-                })
-            }
+                }),
             _ => get_image_dimension_from_bytes(&bytes_arc)
                 .filter(|d| Self::validate_image_dimensions(d.width, d.height).is_ok()),
         };
@@ -952,7 +1016,9 @@ impl MangaArchive {
                     let mut zip_guard = archive.lock().map_err(|_| {
                         CoreError::Io(std::io::Error::other("Failed to lock cached ZipArchive"))
                     })?;
-                    let mut zip_file = zip_guard.by_name(&entry.name)?;
+                    let mut zip_file = zip_guard
+                        .by_name(&entry.name)
+                        .map_err(|e| zip::map_zip_error(e, &self.path))?;
                     return read_entry_limited(
                         &mut zip_file,
                         &entry.name,
@@ -984,11 +1050,26 @@ impl MangaArchive {
                     .ok_or_else(|| CoreError::NoValidImages(self.path.clone()))?;
                 pdf::extract_pdf_image_bytes(doc, page_info, &entry.name)
             }
-            ArchiveBackend::PdfLazy { mmap, index } => {
-                let page_info = index
-                    .resolve_page(mmap, page_index)
-                    .ok_or_else(|| CoreError::NoValidImages(self.path.clone()))?;
-                pdf_lazy::extract_lazy_pdf_image_bytes(mmap, &page_info, &entry.name)
+            ArchiveBackend::PdfLazy {
+                mmap,
+                index,
+                lopdf_fallback,
+            } => {
+                if let Some(page_info) = index.resolve_page(mmap, page_index) {
+                    match pdf_lazy::extract_lazy_pdf_image_bytes(mmap, &page_info, &entry.name) {
+                        Ok(bytes) => return Ok(bytes),
+                        Err(e) if Self::is_pdf_security_error(&e) => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+                Self::with_lopdf_fallback(
+                    &self.path,
+                    mmap,
+                    lopdf_fallback,
+                    self.entries.len(),
+                    page_index,
+                    |doc, page_info| pdf::extract_pdf_image_bytes(doc, page_info, &entry.name),
+                )
             }
             ArchiveBackend::SevenZ(state) => state.extract_page_bytes(page_index, &entry.name),
             ArchiveBackend::SingleVideo { path, file_size } => {
@@ -1050,7 +1131,9 @@ impl MangaArchive {
                         let mut zip_guard = archive.lock().map_err(|_| {
                             CoreError::Io(std::io::Error::other("Failed to lock cached ZipArchive"))
                         })?;
-                        let zip_file = zip_guard.by_name(&entry.name)?;
+                        let zip_file = zip_guard
+                            .by_name(&entry.name)
+                            .map_err(|e| zip::map_zip_error(e, &self.path))?;
                         let meta = resolve_zip_entry_meta(&zip_file, mmap.len());
                         let resolved = CachedZipEntryLocation {
                             loc: meta.loc,
@@ -1097,7 +1180,9 @@ impl MangaArchive {
                     let mut zip_guard = archive.lock().map_err(|_| {
                         CoreError::Io(std::io::Error::other("Failed to lock cached ZipArchive"))
                     })?;
-                    let mut zip_file = zip_guard.by_name(&entry.name)?;
+                    let mut zip_file = zip_guard
+                        .by_name(&entry.name)
+                        .map_err(|e| zip::map_zip_error(e, &self.path))?;
                     let size = zip_file.size();
                     read_entry_limited(
                         &mut zip_file,
@@ -1163,7 +1248,11 @@ impl MangaArchive {
                 }
                 Ok(results)
             }
-            ArchiveBackend::PdfLazy { mmap, index } => {
+            ArchiveBackend::PdfLazy {
+                mmap,
+                index,
+                lopdf_fallback,
+            } => {
                 let mut results = Vec::with_capacity(page_indices.len());
                 for &page_index in page_indices {
                     if let Some(cancel) = cancel_token {
@@ -1171,11 +1260,25 @@ impl MangaArchive {
                             break;
                         }
                     }
-                    if let Some(p) = index.resolve_page(mmap, page_index) {
-                        let (w, h) = if p.rotation == 90 || p.rotation == 270 {
-                            (p.height, p.width)
+                    let dim_opt = index
+                        .resolve_page(mmap, page_index)
+                        .map(|p| (p.width, p.height, p.rotation))
+                        .or_else(|| {
+                            Self::with_lopdf_fallback(
+                                &self.path,
+                                mmap,
+                                lopdf_fallback,
+                                self.entries.len(),
+                                page_index,
+                                |_doc, p| Ok((p.width, p.height, p.rotation)),
+                            )
+                            .ok()
+                        });
+                    if let Some((pw, ph, rot)) = dim_opt {
+                        let (w, h) = if rot == 90 || rot == 270 {
+                            (ph, pw)
                         } else {
-                            (p.width, p.height)
+                            (pw, ph)
                         };
                         if Self::validate_image_dimensions(w, h).is_ok() {
                             results.push((page_index, ImageDimension::new(w, h)));
@@ -1548,16 +1651,18 @@ impl MangaArchive {
         mut timing: Option<&mut PageDecodeTiming>,
     ) -> CoreResult<DynamicImage> {
         let extract_start = timing.as_ref().map(|_| std::time::Instant::now());
-        if let Ok(guard) = self.prefetched_page.lock() {
-            if let Some((cached_idx, ref bytes_arc)) = *guard {
-                if cached_idx == page_index {
-                    return decode_bytes_with_timing(
-                        bytes_arc.as_slice(),
-                        timing.as_deref_mut(),
-                        extract_start,
-                    );
-                }
-            }
+        let prefetched_arc = self.prefetched_page.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(cached_idx, _)| *cached_idx == page_index)
+                .map(|(_, bytes_arc)| Arc::clone(bytes_arc))
+        });
+        if let Some(bytes_arc) = prefetched_arc {
+            return decode_bytes_with_timing(
+                bytes_arc.as_slice(),
+                timing.as_deref_mut(),
+                extract_start,
+            );
         }
 
         match &self.backend {
@@ -1692,15 +1797,39 @@ impl MangaArchive {
                 }
                 return Ok(img);
             }
-            ArchiveBackend::PdfLazy { mmap, index } => {
+            ArchiveBackend::PdfLazy {
+                mmap,
+                index,
+                lopdf_fallback,
+            } => {
                 let entry = self
                     .entries
                     .get(page_index)
                     .ok_or_else(|| CoreError::NoValidImages(self.path.clone()))?;
-                let page_info = index
-                    .resolve_page(mmap, page_index)
-                    .ok_or_else(|| CoreError::NoValidImages(self.path.clone()))?;
-                let img = pdf_lazy::decode_lazy_pdf_page(mmap, &page_info, &entry.name)?;
+                let img = match index.resolve_page(mmap, page_index) {
+                    Some(page_info) => {
+                        match pdf_lazy::decode_lazy_pdf_page(mmap, &page_info, &entry.name) {
+                            Ok(img) => img,
+                            Err(e) if Self::is_pdf_security_error(&e) => return Err(e),
+                            Err(_) => Self::with_lopdf_fallback(
+                                &self.path,
+                                mmap,
+                                lopdf_fallback,
+                                self.entries.len(),
+                                page_index,
+                                |doc, p| pdf::decode_pdf_page_image(doc, p, &entry.name),
+                            )?,
+                        }
+                    }
+                    None => Self::with_lopdf_fallback(
+                        &self.path,
+                        mmap,
+                        lopdf_fallback,
+                        self.entries.len(),
+                        page_index,
+                        |doc, p| pdf::decode_pdf_page_image(doc, p, &entry.name),
+                    )?,
+                };
                 if let (Some(t), Some(t0)) = (timing, extract_start) {
                     t.extract_ms = 0.0;
                     t.decode_ms = t0.elapsed().as_secs_f64() * 1000.0;

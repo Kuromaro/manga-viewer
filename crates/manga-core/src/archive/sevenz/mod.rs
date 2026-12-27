@@ -816,12 +816,22 @@ fn run_solid_block_worker(args: SolidBlockWorkerArgs) {
             // オンメモリキャッシュ合計上限を超過する場合は、全ソリッドブロックから非待機ページを退避してスペースを確保する
             let byte_len = bytes.len();
             let max_allowed = max_solid_cache_bytes.load(Ordering::Relaxed);
-            if cached_bytes_total.load(Ordering::Relaxed).saturating_add(byte_len) > max_allowed {
+            let existing_len = slot
+                .state
+                .lock()
+                .ok()
+                .and_then(|g| g.pages.get(&page_index).map(|p| p.len()))
+                .unwrap_or(0);
+            let delta_need = byte_len.saturating_sub(existing_len);
+            if delta_need > 0
+                && cached_bytes_total.load(Ordering::Relaxed).saturating_add(delta_need)
+                    > max_allowed
+            {
                 for (other_idx, other_slot) in all_slots.iter().enumerate() {
                     if other_idx == block_index {
                         continue;
                     }
-                    if cached_bytes_total.load(Ordering::Relaxed).saturating_add(byte_len)
+                    if cached_bytes_total.load(Ordering::Relaxed).saturating_add(delta_need)
                         <= max_allowed
                     {
                         break;
@@ -829,7 +839,7 @@ fn run_solid_block_worker(args: SolidBlockWorkerArgs) {
                     if let Ok(mut other_guard) = other_slot.state.lock() {
                         while cached_bytes_total
                             .load(Ordering::Relaxed)
-                            .saturating_add(byte_len)
+                            .saturating_add(delta_need)
                             > max_allowed
                         {
                             let evict_key = other_guard
@@ -850,8 +860,11 @@ fn run_solid_block_worker(args: SolidBlockWorkerArgs) {
                 }
             }
             if let Ok(mut guard) = slot.state.lock() {
-                while cached_bytes_total.load(Ordering::Relaxed).saturating_add(byte_len)
-                    > max_allowed
+                let current_len = guard.pages.get(&page_index).map(|p| p.len()).unwrap_or(0);
+                let needed = byte_len.saturating_sub(current_len);
+                while needed > 0
+                    && cached_bytes_total.load(Ordering::Relaxed).saturating_add(needed)
+                        > max_allowed
                 {
                     let evict_key = guard
                         .pages
@@ -869,8 +882,16 @@ fn run_solid_block_worker(args: SolidBlockWorkerArgs) {
                     }
                     break;
                 }
-                cached_bytes_total.fetch_add(byte_len, Ordering::SeqCst);
-                guard.pages.insert(page_index, Arc::new(bytes));
+                let old_len = guard
+                    .pages
+                    .insert(page_index, Arc::new(bytes))
+                    .map(|old| old.len())
+                    .unwrap_or(0);
+                if byte_len >= old_len {
+                    cached_bytes_total.fetch_add(byte_len - old_len, Ordering::SeqCst);
+                } else {
+                    cached_bytes_total.fetch_sub(old_len - byte_len, Ordering::SeqCst);
+                }
                 slot.condvar.notify_all();
             }
 

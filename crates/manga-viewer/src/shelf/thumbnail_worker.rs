@@ -15,9 +15,22 @@ use crate::media::wmf_player::{extract_first_frame_jpeg, WmfVideoSource};
 /// サムネイル生成のディスク I/O 競合を防ぐ直列化ロック
 static THUMBNAIL_IO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+/// キャッシュ削除・保存先変更と非同期 `.redb` 読書き保持者の競合を防ぐゲート（複数読込並列／削除排他）
+static CACHE_OP_GATE: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
 /// サムネイル生成・キャッシュ削除等のディスク I/O を直列化するロックを取得する
 pub fn lock_thumbnail_io() -> parking_lot::MutexGuard<'static, ()> {
     THUMBNAIL_IO_LOCK.lock()
+}
+
+/// 非同期 `.redb` アクセス（読込・設定保存等）中に保持する共有ガードを取得する
+pub fn read_cache_op_guard() -> parking_lot::RwLockReadGuard<'static, ()> {
+    CACHE_OP_GATE.read()
+}
+
+/// キャッシュ削除・移動時に非同期 `.redb` 保持者の完了を待機する排他ガードを取得する
+pub fn write_cache_op_guard() -> parking_lot::RwLockWriteGuard<'static, ()> {
+    CACHE_OP_GATE.write()
 }
 
 /// UI へ返すサムネイル準備完了通知（`failed == true` は生成/読込失敗）
@@ -48,8 +61,65 @@ pub enum PreGenProgressEvent {
     },
 }
 
-/// 可視範囲のキャッシュ済みサムネイルを redb から即座にオンデマンド読込・デコードする。
-/// 全冊一括読込による LRU 追い出しを防ぎ、1万冊超でも表示中のサムネイルを即座に描画する。
+struct CachedThumbLoadJob {
+    folder_gen: u64,
+    folder_gen_ref: Arc<AtomicU64>,
+    cache_dir: PathBuf,
+    book_path: PathBuf,
+    token: String,
+    tx: flume::Sender<ThumbnailReadyEvent>,
+}
+
+const CACHED_THUMB_WORKER_COUNT: usize = 3;
+
+fn cached_thumb_worker_tx() -> &'static flume::Sender<CachedThumbLoadJob> {
+    static POOL_TX: std::sync::OnceLock<flume::Sender<CachedThumbLoadJob>> =
+        std::sync::OnceLock::new();
+    POOL_TX.get_or_init(|| {
+        let (job_tx, job_rx) = flume::unbounded::<CachedThumbLoadJob>();
+        for idx in 0..CACHED_THUMB_WORKER_COUNT {
+            let rx = job_rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("cached-thumb-{idx}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        if job.folder_gen_ref.load(Ordering::SeqCst) != job.folder_gen {
+                            continue;
+                        }
+                        #[cfg(feature = "perf-log")]
+                        let _perf_cr_t0 = std::time::Instant::now();
+                        let bytes_opt = {
+                            let _cache_guard = read_cache_op_guard();
+                            LibraryManager::read_thumbnail_by_token(&job.cache_dir, &job.token).ok()
+                        };
+                        if job.folder_gen_ref.load(Ordering::SeqCst) != job.folder_gen {
+                            continue;
+                        }
+                        let decoded =
+                            bytes_opt.and_then(|bytes| decode_bytes_to_render_image(&bytes).ok());
+                        #[cfg(feature = "perf-log")]
+                        crate::platform::perf_log::record_agg(
+                            "thumb_cache_read",
+                            _perf_cr_t0.elapsed(),
+                        );
+                        let failed = decoded.is_none();
+                        let _ = job.tx.send(ThumbnailReadyEvent {
+                            folder_gen: job.folder_gen,
+                            batch_gen: None,
+                            book_path: job.book_path,
+                            item: None,
+                            render_image: decoded,
+                            failed,
+                        });
+                    }
+                });
+        }
+        job_tx
+    })
+}
+
+/// 可視範囲のキャッシュ済みサムネイルを常駐ワーカープールで redb から即座にオンデマンド読込・デコードする。
+/// 全冊一括読込による LRU 追い出しとスクロール時のスレッド乱立を防ぐ。
 pub fn spawn_cached_thumbnails_loader(
     folder_gen: u64,
     folder_gen_ref: Arc<AtomicU64>,
@@ -60,29 +130,20 @@ pub fn spawn_cached_thumbnails_loader(
     if cached_targets.is_empty() {
         return;
     }
-    std::thread::spawn(move || {
-        for (book_path, token) in cached_targets {
-            if folder_gen_ref.load(Ordering::SeqCst) != folder_gen {
-                return;
-            }
-            #[cfg(feature = "perf-log")]
-            let _perf_cr_t0 = std::time::Instant::now();
-            let decoded = LibraryManager::read_thumbnail_by_token(&cache_dir, &token)
-                .ok()
-                .and_then(|bytes| decode_bytes_to_render_image(&bytes).ok());
-            #[cfg(feature = "perf-log")]
-            crate::platform::perf_log::record_agg("thumb_cache_read", _perf_cr_t0.elapsed());
-            let failed = decoded.is_none();
-            let _ = tx.send(ThumbnailReadyEvent {
-                folder_gen,
-                batch_gen: None,
-                book_path,
-                item: None,
-                render_image: decoded,
-                failed,
-            });
+    let pool_tx = cached_thumb_worker_tx();
+    for (book_path, token) in cached_targets {
+        if folder_gen_ref.load(Ordering::SeqCst) != folder_gen {
+            return;
         }
-    });
+        let _ = pool_tx.send(CachedThumbLoadJob {
+            folder_gen,
+            folder_gen_ref: Arc::clone(&folder_gen_ref),
+            cache_dir: cache_dir.clone(),
+            book_path,
+            token,
+            tx: tx.clone(),
+        });
+    }
 }
 
 /// 未キャッシュサムネイル生成ジョブのパラメータ。
@@ -149,18 +210,13 @@ pub fn spawn_uncached_thumbnail_generator(job: UncachedThumbnailJob) {
                 }
                 let bp = PathBuf::from(path_str);
                 succeeded.insert(bp.clone());
-                let render_image = LibraryManager::read_thumbnail_by_token(
-                    &cache_dir,
-                    &batch_item.thumbnail_path,
-                )
-                .ok()
-                .and_then(|bytes| decode_bytes_to_render_image(&bytes).ok());
+                // 画面外全冊分の無駄な JPEG 読込・デコード・GC 投入を避け、UI 側で可視範囲のみオンデマンド読込する
                 let _ = tx.send(ThumbnailReadyEvent {
                     folder_gen,
                     batch_gen: Some(batch_gen),
                     book_path: bp,
                     item: Some(batch_item.clone()),
-                    render_image,
+                    render_image: None,
                     failed: false,
                 });
             },
@@ -185,7 +241,7 @@ pub fn spawn_uncached_thumbnail_generator(job: UncachedThumbnailJob) {
             }
             let path = PathBuf::from(&video_path_str);
             video_fallback_set.insert(path.clone());
-            if let Some((item, render_image)) = generate_wmf_fallback_thumb(&path, &cache_dir, true)
+            if let Some((item, render_image)) = generate_wmf_fallback_thumb(&path, &cache_dir, false)
             {
                 succeeded.insert(path.clone());
                 let _ = tx.send(ThumbnailReadyEvent {

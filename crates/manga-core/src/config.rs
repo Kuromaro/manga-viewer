@@ -641,6 +641,9 @@ pub struct ConfigManager {
     config: AppConfig,
     cached_effective_cache_dir: PathBuf,
     last_resolved_custom_cache_dir: Option<PathBuf>,
+    /// 起動時の settings.toml 読み取りが一時的な I/O エラー（ロック等）で失敗したため、
+    /// 既存設定ファイルの上書き消失を防ぐ保護フラグ
+    load_failed_io: bool,
     write_lock: std::sync::Arc<std::sync::Mutex<()>>,
     save_seq: std::sync::atomic::AtomicU64,
     latest_written_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -649,8 +652,32 @@ pub struct ConfigManager {
 impl ConfigManager {
     /// パス解決器を指定してマネージャーを初期化し、設定をロードする
     pub fn new(paths: StoragePaths) -> Self {
-        let config = match Self::load_config_internal(&paths.settings_file) {
+        let mut load_failed_io = false;
+        let mut last_err = Self::load_config_internal(&paths.settings_file);
+        if matches!(&last_err, Err(CoreError::Io(e)) if e.kind() != std::io::ErrorKind::NotFound) {
+            for delay_ms in [50u64, 100u64] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                last_err = Self::load_config_internal(&paths.settings_file);
+                if last_err.is_ok()
+                    || !matches!(&last_err, Err(CoreError::Io(e)) if e.kind() != std::io::ErrorKind::NotFound)
+                {
+                    break;
+                }
+            }
+        }
+        let config = match last_err {
             Ok(cfg) => cfg,
+            Err(CoreError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                AppConfig::default()
+            }
+            Err(CoreError::Io(ref e)) => {
+                eprintln!(
+                    "Failed to read settings.toml ({:?}) due to I/O error: {}. Preserving existing file and disabling overwrite.",
+                    paths.settings_file, e
+                );
+                load_failed_io = true;
+                AppConfig::default()
+            }
             Err(e) => {
                 eprintln!(
                     "Failed to load settings.toml ({:?}): {}. Backing up corrupted file.",
@@ -676,6 +703,7 @@ impl ConfigManager {
             config,
             cached_effective_cache_dir,
             last_resolved_custom_cache_dir,
+            load_failed_io,
             write_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             save_seq: std::sync::atomic::AtomicU64::new(0),
             latest_written_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -747,6 +775,12 @@ impl ConfigManager {
     /// 設定保存用の TOML ペイロードを準備する（`custom_cache_dir` が変更された場合のみディレクトリ検証・移行を実行）
     /// 戻り値の [`PendingConfigWrite::write_atomic`] はロック解放後に呼び出すことで、並行するサムネイル配信を阻害しない。
     pub fn prepare_save_payload(&mut self) -> CoreResult<PendingConfigWrite> {
+        if self.load_failed_io {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "起動時の settings.toml 読み取りに失敗したため、既存設定保護のため上書き保存を中止しました",
+            )));
+        }
         if self.config.custom_cache_dir != self.last_resolved_custom_cache_dir {
             self.update_effective_cache_dir();
         }
@@ -1172,5 +1206,18 @@ path = 'E:\LegacyViewMode'
         let reloaded = ConfigManager::new(StoragePaths::from_custom_base(dir.path(), true));
         assert_eq!(reloaded.config().reader_background, ReaderBackground::Custom);
         assert_eq!(reloaded.config().reader_background_custom, "#2A2E35");
+    }
+
+    #[test]
+    fn test_config_io_error_preserves_target_and_blocks_overwrite() {
+        let dir = tempdir().unwrap();
+        let paths = StoragePaths::from_custom_base(dir.path(), true);
+        // settings.toml をディレクトリにして NotFound 以外の I/O エラーを確実に発生させる
+        fs::create_dir_all(&paths.settings_file).unwrap();
+
+        let settings_file = paths.settings_file.clone();
+        let mut mgr = ConfigManager::new(paths);
+        assert!(settings_file.is_dir(), "既存パスがバックアップ退避されないこと");
+        assert!(mgr.save().is_err(), "I/O エラーフォールバック後は上書き保存を拒否すること");
     }
 }

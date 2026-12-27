@@ -4,6 +4,49 @@
 
 ## [Unreleased]
 
+## [v2.16.1] - 2026-12-27
+
+### 🐛 バグ修正・安定性強化 (`manga-core` `v7.0.0`)
+- **一括リネーム・スワップ／チェーン時のデータ整合性修正**:
+  - 一括リネーム結果を `HashMap` で一括反映し、`ManagedImageCache::rename_keys_batch` でスワップ／チェーン時のサムネイル上書き GC 破棄・書籍リスト重複を防止しました。
+  - `FolderRedbStore::alias_many` をトランザクション内 2 段階化し、インメモリ `entries` 更新も含めてスワップ・チェーン時にサムネイル・メタデータ・dHash・書籍設定が欠損しないよう修正しました。
+  - 第 1 段階の一時ファイルに非サポート拡張子（`.mvtmp`）を使用して監視・DB 汚染を防ぎ、ロールバック失敗で残留した一時ファイル（`BatchRenameOutcome.stranded`）を通知して実ディレクトリへ再同期するよう改善しました。
+  - 一括リネーム後の選択状態・アンカー・フォーカス追従をソート・フィルタ再構築前に写像し、フィルタ外選択を除外するようにしました。
+- **`.redb` ストア管理・キャッシュ操作の並行性修正**:
+  - `remove_redb_store_if_empty` を追加して `path_open_lock` → `write_lock` 保持下で空判定・レジストリ解除・削除を原子化し、他スレッド保持時は `REDB_WEAK_STORES` を維持して `DatabaseAlreadyOpen` を防止しました。
+  - `CACHE_OP_GATE`（読込共有／削除排他）と `flush_book_store_updates()` により、キャッシュ削除・保存先変更・起動時掃除と非同期 `.redb` 保持者（`BOOK_STORE_TX` / サムネイルワーカー等）を直列化しました。
+  - キャッシュ保存先変更時に `std::fs::canonicalize` 正規化比較のうえで旧キャッシュディレクトリを削除するようにしました。
+- **リーダー・メディア・画像処理の修正**:
+  - 「次の本／前の本」キー長押し時に `is_opening_book` 完了を待つようにし、メモリスパイク等で表示が詰まった際のスキップ表示を防止しました。併せて別本オープン失敗時に前本表示へ留まる際の `current_book_path` を前本へ復元するようにしました。
+  - `resize_raw_mitchell` 失敗時・`0×0`・バッファ長不一致時の `panic!` / `.expect()` を解消し、安全にフォールバックするようにしました。
+  - `recover_stale_gpu_frames_if_needed` で `stop_ugoira()` を呼び、`ugoira_anim_gen` 未更新によるアニメーションループ並走競合を防止しました。
+  - `PdfLazy` の後続ページ未対応フィルタ・失敗時に `lopdf` フォールバック（セキュリティエラーはそのまま伝播）を追加し、8-bit `/Indexed` 末尾パディング対応や `SMask` 異常時フォールバックを行いました。
+  - `wmf_player.rs` のデバイスロスト時ソフトウェアフォールバックと動画二重展開を修正し、`ManagedImageCache::insert` での同一 `Arc` 上書き誤 GC 破棄を修正しました。
+  - `PrefetchQueue` / `OpenBookQueue` の `in_flight` 解除に RAII ガードを導入し、`OpenFailed` 時の `app.rs` と `reader` の復帰契約を統一しました。
+- **本棚・設定・UI・監視の修正**:
+  - `handle_external_paths` に一括処理中・削除確認・一括リネームモーダル表示中のガードを追加しました。
+  - `run_duplicate_detection` 世代不一致時の `is_checking_duplicates` 誤クリア、内部 FS 操作直後 1.2 秒間のウォッチャーイベント全破棄（単一キュー＋再 `stat` 遅延反映へ変更）、2 重起動 IPC 時の事前検証・キャッシュ削除中ガードを修正しました。
+  - `TextInput` の IME 変換中キー伝播抑止・境界防御、外観設定プレビューの保存失敗時ロールバック、システムテーマ監視ループのエンティティ破棄時終了、Windows `copydata_wndproc` の NUL 終端除去・退避順修正を行いました。
+  - `ConfigManager::new` の `Io` エラー時上書き消失防止、`orphan_by_fingerprint` 現存書籍除外、`rename_book_item` 単体動画メタ保持・上書き保護、`import_books` 一時名短縮・シンボリックリンク退避置換、サムネイル中間コミット失敗分の最終再試行（`failed_pending_by_db`）、`reader` 側ファイル名変換の `to_string_lossy()` 統一を行いました。
+
+### 🔒 セキュリティ修正
+- **PDF マルチフィルタ / 非 Flate ストリーム展開の上限徹底**: `lopdf::Stream::decompressed_content()` の無制限呼び出しを廃止し、多段フィルタ（最大 8 段）および `FlateDecode` / `ASCIIHexDecode` / `ASCII85Decode` / `RunLengthDecode` すべてに上限付き展開を適用、未対応フィルタを拒否しました。
+- **`is_unc_path` の判定精度修正**: ローカル拡張長パス（`\\?\C:\...`）・デバイスパス（`\\.\...`）・`///...`・シェア欠落 `//?/UNC/nas` を誤判定しないよう修正し、小文字 `\\?\unc\server\share` を正しく UNC 判定するようにしました。
+
+### ⚡ パフォーマンス改善
+- **ソリッド 7z 再展開時のキャッシュ総量二重加算修正**: `cached_bytes_total` を差分更新に修正し、不要な再展開ループと退避を解消しました。
+- **未キャッシュサムネイル生成・反映の最適化**: 画面外全冊の事前 JPEG 読込・デコード・即時破棄をやめて可視範囲のみオンデマンド読込に変更し、`CancelledSameFolder` 時の DB コミット済みメタデータ反映、サムネイル進捗キャッシュの増分更新・完了時更新、常駐ワーカープール化、`path -> index` 参照高速化を行いました。
+- **その他の負荷軽減**: EPUB 高速サムネイル抽出の O(1) Early Exit 修正、`matches_search_tokens` の冗長な `display_lower` 生成削除、`page_rx` バッチ内 `recompute_spreads()` 集約、`decode_page_inner` ロック外デコード、`ShelfChangeEvent::Upserted` へのメタデータ同梱による重複 `stat` I/O 排除、削除確認・一括リネームモーダルの表示上限 200 件化（一括リネームはエラー行優先表示）およびプレビュー結果キャッシュを行いました。
+
+### ⚠️ 破壊的変更 (`manga-core` `v7.0.0`)
+- **`manga-core` 公開 API**: `ShelfChangeEvent::Upserted(PathBuf)` を `ShelfChangeEvent::Upserted { path: PathBuf, metadata: Option<(u64, u64)> }` へ変更しました。また `store::remove_redb_store_if_empty`・`watcher::BATCH_RENAME_TMP_PREFIX`・`watcher::is_batch_rename_temp_path` を追加しました。
+
+### 🧪 テスト
+- `manga-core` 173 件（`test_solid_sevenz_reextraction_keeps_cached_bytes_total_exact`・`detects_unc_paths` 拡張・`alias_many_handles_swap_and_chain_without_data_loss`・`test_commit_pending_thumbnail_chunk_isolates_failures_for_single_retry` 等）、`manga-viewer` 93 件（`rename_keys_batch_handles_swap_and_chain_without_gc_loss`・`swap_rename_preserves_distinct_redb_entries`・`held_nav_throttle_waits_for_open_book_and_spread_ready`・`deferred_watcher_queue_coalesces_and_prefers_rescan`・`re_stat_deferred_paths_reflects_current_disk_state`・`same_cache_dir_normalizes_relative_and_case_variants`・`batch_preview_display_rows_prioritizes_errors_above_limit` 等）、E2E 17 件、doc-test 4 件の通過を確認しました。
+
+### 🔧 依存関係
+- 依存クレートの追加・更新はありません（`RUST_THIRD_PARTY_LICENSES` 同期不要）。
+
 ## [v2.16.0] - 2026-12-27
 
 ### ⚡ パフォーマンス・メモリ改善 (`manga-core` `v6.2.0`)

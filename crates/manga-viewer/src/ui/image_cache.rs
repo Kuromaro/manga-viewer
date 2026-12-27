@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -106,8 +106,11 @@ impl<K: Eq + Hash + Clone> ManagedImageCache<K> {
 
     pub fn insert(&mut self, key: K, img: Arc<RenderImage>) {
         let gen = self.bump_gen();
+        let new_ptr = Arc::as_ptr(&img);
         if let Some((old, _)) = self.map.insert(key.clone(), (img, gen)) {
-            self.gc.push(old);
+            if !std::ptr::eq(Arc::as_ptr(&old), new_ptr) {
+                self.gc.push(old);
+            }
             self.order.push_back((key, gen));
             self.compact_order_if_needed();
             return;
@@ -185,6 +188,41 @@ impl<K: Eq + Hash + Clone> ManagedImageCache<K> {
         self.compact_order_if_needed();
     }
 
+    /// 複数キーをスワップ・チェーン対応で一括付け替えする。
+    /// 対象となる元キーの画像を先にすべて退避してから新キーへ挿入することで、
+    /// スワップ時の中間上書きによる GC 破棄・取り違えを防ぐ。
+    pub fn rename_keys_batch(&mut self, renames: &[(K, K)]) {
+        if renames.is_empty() {
+            return;
+        }
+        let mut moved = Vec::with_capacity(renames.len());
+        let mut removed_targets = Vec::new();
+        for (old_key, new_key) in renames {
+            if old_key == new_key {
+                continue;
+            }
+            if let Some((img, _)) = self.map.remove(old_key) {
+                moved.push((new_key.clone(), img));
+            } else {
+                removed_targets.push(new_key.clone());
+            }
+        }
+        let moved_keys: HashSet<&K> = moved.iter().map(|(k, _)| k).collect();
+        for target in removed_targets {
+            if !moved_keys.contains(&target) {
+                self.remove(&target);
+            }
+        }
+        for (new_key, img) in moved {
+            let gen = self.bump_gen();
+            if let Some((existing_new, _)) = self.map.insert(new_key.clone(), (img, gen)) {
+                self.gc.push(existing_new);
+            }
+            self.order.push_back((new_key, gen));
+        }
+        self.compact_order_if_needed();
+    }
+
     fn bump_gen(&mut self) -> u64 {
         self.next_gen = self.next_gen.wrapping_add(1);
         self.next_gen
@@ -238,5 +276,60 @@ mod tests {
 
         cache.clear();
         assert_eq!(gc.pending_len(), 3);
+    }
+
+    #[test]
+    fn rename_keys_batch_handles_swap_and_chain_without_gc_loss() {
+        let gc = TextureGcQueue::new();
+        let mut cache = ManagedImageCache::new(4, gc.clone());
+        let img_a = bgra_buffer_to_render_image(1, 1, vec![10, 0, 0, 255]).unwrap();
+        let img_b = bgra_buffer_to_render_image(1, 1, vec![20, 0, 0, 255]).unwrap();
+        let img_c = bgra_buffer_to_render_image(1, 1, vec![30, 0, 0, 255]).unwrap();
+
+        cache.insert("a", img_a.clone());
+        cache.insert("b", img_b.clone());
+        cache.insert("c", img_c.clone());
+
+        // スワップ (a <-> b) で上書き GC 破棄・取り違えが発生しないこと
+        cache.rename_keys_batch(&[("a", "b"), ("b", "a")]);
+        assert_eq!(gc.pending_len(), 0);
+        assert!(Arc::ptr_eq(cache.peek(&"b").unwrap(), &img_a));
+        assert!(Arc::ptr_eq(cache.peek(&"a").unwrap(), &img_b));
+        assert!(Arc::ptr_eq(cache.peek(&"c").unwrap(), &img_c));
+
+        // 3 要素サイクル (a -> b -> c -> a)
+        cache.rename_keys_batch(&[("a", "b"), ("b", "c"), ("c", "a")]);
+        assert_eq!(gc.pending_len(), 0);
+        assert!(Arc::ptr_eq(cache.peek(&"b").unwrap(), &img_b));
+        assert!(Arc::ptr_eq(cache.peek(&"c").unwrap(), &img_a));
+        assert!(Arc::ptr_eq(cache.peek(&"a").unwrap(), &img_c));
+
+        // 未キャッシュ元キーを含むチェーン (unseen -> b, b -> d) では元の b の画像が d へ移ること
+        cache.rename_keys_batch(&[("unseen", "b"), ("b", "d")]);
+        assert_eq!(gc.pending_len(), 0);
+        assert!(cache.peek(&"b").is_none());
+        assert!(Arc::ptr_eq(cache.peek(&"d").unwrap(), &img_b));
+
+        // 未キャッシュ元キーが既存キーを上書きする場合のみ GC 退避されること
+        cache.rename_keys_batch(&[("missing", "c")]);
+        assert_eq!(gc.pending_len(), 1);
+        assert!(cache.peek(&"c").is_none());
+    }
+
+    #[test]
+    fn insert_same_arc_does_not_gc_live_texture() {
+        let gc = TextureGcQueue::new();
+        let mut cache = ManagedImageCache::new(4, gc.clone());
+        let img = bgra_buffer_to_render_image(1, 1, vec![42, 0, 0, 255]).unwrap();
+
+        cache.insert("k", img.clone());
+        cache.insert("k", img.clone());
+        assert_eq!(gc.pending_len(), 0);
+        assert!(Arc::ptr_eq(cache.peek(&"k").unwrap(), &img));
+
+        let other = bgra_buffer_to_render_image(1, 1, vec![99, 0, 0, 255]).unwrap();
+        cache.insert("k", other.clone());
+        assert_eq!(gc.pending_len(), 1);
+        assert!(Arc::ptr_eq(cache.peek(&"k").unwrap(), &other));
     }
 }

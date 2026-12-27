@@ -19,7 +19,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use manga_core::{
     matches_search_tokens, normalize_folder_path, parse_search_tokens, AppConfig, BookNameParser,
-    ConfigManager, DuplicateBadgeInfo, DuplicateDetectionResult, LibraryManager, MangaBookItem,
+    ConfigManager, DuplicateDetectionResult, LibraryManager, MangaBookItem,
     SortOrder, ViewMode,
 };
 use parking_lot::Mutex;
@@ -81,6 +81,7 @@ pub struct ShelfView {
 
     folder: Option<PathBuf>,
     all_books: Vec<MangaBookItem>,
+    book_index_by_path: HashMap<PathBuf, usize>,
     filtered_indices: Vec<usize>,
     selected_index: Option<usize>,
     selected_paths: HashSet<PathBuf>,
@@ -89,7 +90,7 @@ pub struct ShelfView {
     has_rendered_grid: bool,
 
     duplicate_mode: bool,
-    duplicate_result: Option<DuplicateDetectionResult>,
+    duplicate_result: Option<Arc<DuplicateDetectionResult>>,
     is_checking_duplicates: bool,
 
     thumbnails: ManagedImageCache<PathBuf>,
@@ -98,6 +99,7 @@ pub struct ShelfView {
     active_priority_uncached: HashSet<PathBuf>,
     pending_visible_uncached: HashSet<PathBuf>,
     failed_thumbs: HashSet<PathBuf>,
+    cached_thumb_progress: Option<ThumbnailProgressSnapshot>,
     visible_pos_range: std::ops::Range<usize>,
     is_scanning: bool,
     status_text: String,
@@ -112,6 +114,9 @@ pub struct ShelfView {
     enable_watcher: bool,
     last_internal_fs_action_at: Option<Instant>,
     pending_watcher_rescan: bool,
+    deferred_watcher_rescan: bool,
+    deferred_watcher_paths: HashSet<PathBuf>,
+    deferred_watcher_scheduled: bool,
     pending_toast: Option<(String, bool)>,
 
     search_input: Entity<TextInput>,
@@ -189,52 +194,97 @@ impl ShelfView {
         let batch_gen = Arc::new(AtomicU64::new(0));
         let visible_uncached_gen = Arc::new(AtomicU64::new(0));
 
-        // サムネイル非同期受信ループ
+        // サムネイル非同期受信ループ（バッチ受信で通知頻度を削減し、同一フォルダ内旧バッチの DB 済み成果を温存）
         cx.spawn(async move |this, cx| {
-            while let Ok(ev) = thumb_rx.recv_async().await {
+            while let Ok(first) = thumb_rx.recv_async().await {
+                let mut batch = Vec::with_capacity(32);
+                batch.push(first);
+                while batch.len() < 32 {
+                    match thumb_rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
+                    }
+                }
                 let ok = this
                     .update(cx, |view, cx| {
-                        let batch_stale = ev
-                            .batch_gen
-                            .is_some_and(|bg| view.batch_gen.load(Ordering::SeqCst) != bg);
-                        if !batch_stale {
-                            view.queued_uncached.remove(&ev.book_path);
-                            view.active_priority_uncached.remove(&ev.book_path);
-                        }
-                        if ev.batch_gen.is_none() {
-                            view.queued_thumbs.remove(&ev.book_path);
-                        }
-                        if view.folder_gen.load(Ordering::SeqCst) != ev.folder_gen
-                            || batch_stale
-                            || !view.all_books.iter().any(|b| b.path == ev.book_path)
-                        {
-                            if let Some(img) = ev.render_image {
-                                view.gc.push(img);
-                            }
-                            return;
-                        }
-                        if ev.failed {
-                            view.failed_thumbs.insert(ev.book_path);
-                            cx.notify();
-                            return;
-                        }
+                        let cur_folder_gen = view.folder_gen.load(Ordering::SeqCst);
+                        let cur_batch_gen = view.batch_gen.load(Ordering::SeqCst);
                         let mut should_notify = false;
-                        if let Some(batch_item) = &ev.item {
-                            view.apply_batch_item_to_book(&ev.book_path, batch_item);
-                            should_notify = true;
-                        }
-                        if let Some(render_image) = ev.render_image {
-                            // バックグラウンド一括生成(item.is_some())で画面外にある本は
-                            // メタデータのみ更新し、表示中のサムネイルLRUキャッシュを追い出さない
-                            let keep_in_cache = ev.item.is_none()
-                                || view.is_book_near_visible(&ev.book_path);
-                            if keep_in_cache {
-                                view.thumbnails.insert(ev.book_path, render_image);
-                                view.report_thumb_cache_perf();
-                                should_notify = true;
-                            } else {
-                                view.gc.push(render_image);
+                        let mut cache_inserted = false;
+                        let mut progress_dirty = false;
+                        let mut cached_to_load: Vec<(PathBuf, String)> = Vec::new();
+
+                        for ev in batch {
+                            let batch_stale =
+                                ev.batch_gen.is_some_and(|bg| cur_batch_gen != bg);
+                            if !batch_stale {
+                                view.queued_uncached.remove(&ev.book_path);
+                                view.active_priority_uncached.remove(&ev.book_path);
                             }
+                            if ev.batch_gen.is_none() {
+                                view.queued_thumbs.remove(&ev.book_path);
+                            }
+                            if cur_folder_gen != ev.folder_gen
+                                || view.find_book_index(&ev.book_path).is_none()
+                            {
+                                if let Some(img) = ev.render_image {
+                                    view.gc.push(img);
+                                }
+                                continue;
+                            }
+                            if ev.failed {
+                                // 同一フォルダ内旧バッチのキャンセル起因失敗で新バッチ状態を汚さない
+                                if !batch_stale {
+                                    view.failed_thumbs.insert(ev.book_path);
+                                    progress_dirty = true;
+                                    should_notify = true;
+                                }
+                                continue;
+                            }
+                            if let Some(batch_item) = &ev.item {
+                                // 同一フォルダであれば旧 batch_gen でも redb コミット済みメタデータを反映し二重生成を防ぐ
+                                view.apply_batch_item_to_book(&ev.book_path, batch_item);
+                                progress_dirty = true;
+                                should_notify = true;
+                                if ev.render_image.is_none()
+                                    && !batch_item.thumbnail_path.is_empty()
+                                    && view.is_book_near_visible(&ev.book_path)
+                                    && !view.thumbnails.contains_key(&ev.book_path)
+                                    && view.queued_thumbs.insert(ev.book_path.clone())
+                                {
+                                    cached_to_load.push((
+                                        ev.book_path.clone(),
+                                        batch_item.thumbnail_path.clone(),
+                                    ));
+                                }
+                            }
+                            if let Some(render_image) = ev.render_image {
+                                let keep_in_cache = ev.item.is_none()
+                                    || view.is_book_near_visible(&ev.book_path);
+                                if keep_in_cache {
+                                    view.thumbnails.insert(ev.book_path, render_image);
+                                    cache_inserted = true;
+                                    should_notify = true;
+                                } else {
+                                    view.gc.push(render_image);
+                                }
+                            }
+                        }
+
+                        if !cached_to_load.is_empty() {
+                            crate::shelf::thumbnail_worker::spawn_cached_thumbnails_loader(
+                                cur_folder_gen,
+                                Arc::clone(&view.folder_gen),
+                                view.effective_cache_dir(),
+                                cached_to_load,
+                                view.thumb_tx.clone(),
+                            );
+                        }
+                        if cache_inserted {
+                            view.report_thumb_cache_perf();
+                        }
+                        if progress_dirty {
+                            view.refresh_thumbnail_progress_cache();
                         }
                         if should_notify {
                             cx.notify();
@@ -310,6 +360,7 @@ impl ShelfView {
             theme,
             folder: None,
             all_books: Vec::new(),
+            book_index_by_path: HashMap::new(),
             filtered_indices: Vec::new(),
             selected_index: None,
             selected_paths: HashSet::new(),
@@ -325,6 +376,7 @@ impl ShelfView {
             active_priority_uncached: HashSet::new(),
             pending_visible_uncached: HashSet::new(),
             failed_thumbs: HashSet::new(),
+            cached_thumb_progress: None,
             visible_pos_range: 0..0,
             is_scanning: false,
             status_text: i18n::t().shelf_status_initial.to_string(),
@@ -338,6 +390,9 @@ impl ShelfView {
             enable_watcher,
             last_internal_fs_action_at: None,
             pending_watcher_rescan: false,
+            deferred_watcher_rescan: false,
+            deferred_watcher_paths: HashSet::new(),
+            deferred_watcher_scheduled: false,
             pending_toast: None,
             search_input,
             search_dropdown_open: false,
@@ -607,12 +662,30 @@ impl ShelfView {
         crate::platform::perf_log::set_thumb_cache(self.thumbnails.len());
     }
 
+    fn rebuild_book_index_map(&mut self) {
+        self.book_index_by_path.clear();
+        self.book_index_by_path.reserve(self.all_books.len());
+        for (i, book) in self.all_books.iter().enumerate() {
+            self.book_index_by_path.insert(book.path.clone(), i);
+        }
+    }
+
+    fn find_book_index(&self, path: &Path) -> Option<usize> {
+        if let Some(&idx) = self.book_index_by_path.get(path) {
+            if self.all_books.get(idx).is_some_and(|b| b.path == path) {
+                return Some(idx);
+            }
+        }
+        self.all_books.iter().position(|b| b.path == path)
+    }
+
     fn apply_batch_item_to_book(
         &mut self,
         book_path: &Path,
         batch_item: &manga_core::BatchThumbnailItem,
     ) {
-        if let Some(book) = self.all_books.iter_mut().find(|b| b.path == book_path) {
+        if let Some(idx) = self.find_book_index(book_path) {
+            let book = &mut self.all_books[idx];
             if !batch_item.thumbnail_path.is_empty() {
                 book.thumbnail_path = Some(PathBuf::from(&batch_item.thumbnail_path));
             }
@@ -916,6 +989,7 @@ impl ShelfView {
         self.pregen_modal = None;
         self.folder = Some(folder.clone());
         self.all_books.clear();
+        self.book_index_by_path.clear();
         self.filtered_indices.clear();
         self.selected_index = None;
         self.selected_paths.clear();
@@ -932,6 +1006,10 @@ impl ShelfView {
         self.queued_uncached.clear();
         self.active_priority_uncached.clear();
         self.failed_thumbs.clear();
+        self.cached_thumb_progress = None;
+        self.deferred_watcher_rescan = false;
+        self.deferred_watcher_paths.clear();
+        self.deferred_watcher_scheduled = false;
         self.visible_pos_range = 0..0;
         self.recent_dropdown_open = false;
         self.sort_dropdown_open = false;
@@ -1157,6 +1235,8 @@ impl ShelfView {
                 self.selected_paths.clear();
             }
         }
+        self.rebuild_book_index_map();
+        self.refresh_thumbnail_progress_cache();
     }
 
     pub(super) fn select_single_book_at(&mut self, pos: usize) {
@@ -1819,12 +1899,8 @@ impl Render for ShelfView {
         let is_bookmarked = cfg.is_search_bookmarked(&search_query);
         let dropdown_items = self.search_dropdown_items(&cfg);
 
-        let dup_badges: Option<HashMap<PathBuf, DuplicateBadgeInfo>> = self
-            .duplicate_result
-            .as_ref()
-            .map(|r| r.badge_by_path.clone());
-        let dup_group_count = self
-            .duplicate_result
+        let dup_result = self.duplicate_result.clone();
+        let dup_group_count = dup_result
             .as_ref()
             .map(|r| r.group_count)
             .unwrap_or(0);
@@ -1984,8 +2060,9 @@ impl Render for ShelfView {
                                             )
                                         });
 
-                                    let dup_badge =
-                                        dup_badges.as_ref().and_then(|m| m.get(&book.path));
+                                    let dup_badge = dup_result
+                                        .as_ref()
+                                        .and_then(|r| r.badge_by_path.get(&book.path));
 
                                     row_cards.push(render_book_card(
                                         BookCardProps {

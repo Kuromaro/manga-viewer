@@ -719,6 +719,13 @@ fn test_scan_single_webm() {
         LibraryManager::generate_thumbnails_batch(std::slice::from_ref(&webm_path), &cache_dir);
     assert!(ready.is_empty(), "不正 WebM が ready に混入してはならない");
     assert_eq!(fallbacks, vec![webm_path.to_string_lossy().to_string()]);
+
+    // 3. サムネイル未生成の単体動画をリネームしても動画メタデータが維持されること
+    let renamed =
+        LibraryManager::rename_book_item(&webm_path, "RenamedVideo.webm", Some(&cache_dir), &parser)
+            .unwrap();
+    assert_eq!(renamed.media_type, 1); // MediaType::Video
+    assert_eq!(renamed.page_count, Some(1));
 }
 
 #[test]
@@ -754,4 +761,60 @@ fn test_progressive_batch_cancel_and_missing_folder_scan() {
     let missing = work_dir.path().join("missing_folder");
     let parser = BookNameParser::default();
     assert!(LibraryManager::scan_folder(&missing, &cache_dir, &parser).is_err());
+}
+
+#[test]
+fn test_commit_pending_thumbnail_chunk_isolates_failures_for_single_retry() {
+    let dir = tempdir().unwrap();
+    let ok_db = dir.path().join("ok.redb");
+    let bad_db = dir.path().join("bad.redb");
+    // bad.redb をディレクトリにすることで get_or_create_redb_store を確実に失敗させる
+    fs::create_dir_all(&bad_db).unwrap();
+
+    let mut chunk_map: HashMap<PathBuf, Vec<PendingDbEntry>> = HashMap::new();
+    chunk_map.insert(
+        ok_db.clone(),
+        vec![(
+            "ok.zip".to_string(),
+            "tok_ok".to_string(),
+            "key_ok".to_string(),
+            123,
+            456,
+            10,
+            0,
+            vec![1, 2, 3],
+            Some(0x1234),
+        )],
+    );
+    chunk_map.insert(
+        bad_db.clone(),
+        vec![(
+            "bad.zip".to_string(),
+            "tok_bad".to_string(),
+            "key_bad".to_string(),
+            789,
+            101,
+            20,
+            0,
+            vec![4, 5, 6],
+            None,
+        )],
+    );
+
+    let mut results = HashMap::new();
+    let mut failed_pending_by_db = HashMap::new();
+    let committed =
+        commit_pending_thumbnail_chunk(chunk_map, &mut results, &mut failed_pending_by_db);
+
+    assert_eq!(committed, vec!["tok_ok".to_string()]);
+    assert!(results.contains_key("ok.zip"));
+    assert!(!results.contains_key("bad.zip"));
+    assert!(!failed_pending_by_db.contains_key(&ok_db));
+    let failed_items = failed_pending_by_db
+        .get(&bad_db)
+        .expect("失敗DBのエントリは failed_pending_by_db へ退避されること");
+    assert_eq!(failed_items.len(), 1);
+    assert_eq!(failed_items[0].0, "bad.zip");
+    assert_eq!(failed_items[0].1, "tok_bad");
+    assert_eq!(failed_items[0].7, vec![4, 5, 6]);
 }

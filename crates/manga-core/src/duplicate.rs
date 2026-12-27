@@ -434,6 +434,7 @@ pub fn extract_normalized_duplicate_key(file_name: &str) -> NormalizedDuplicateK
         core_title.push_str(&strip_leading_zeros(&core_digits));
     }
 
+    volume_tokens.sort();
     NormalizedDuplicateKey {
         core_title,
         authors,
@@ -883,5 +884,20 @@ mod tests {
         assert_eq!(within.group_count, 1);
         let outside = detect_duplicate_books(&books, 1);
         assert_eq!(outside.group_count, 0);
+    }
+
+    #[test]
+    fn test_volume_token_order_independence() {
+        let key_a = extract_normalized_duplicate_key("作品名 第2巻 前編.zip");
+        let key_b = extract_normalized_duplicate_key("作品名 前編 2.zip");
+        assert!(!has_volume_token_mismatch(
+            &key_a.volume_tokens,
+            &key_b.volume_tokens
+        ));
+        let key_c = extract_normalized_duplicate_key("作品名 第2巻 後編.zip");
+        assert!(has_volume_token_mismatch(
+            &key_a.volume_tokens,
+            &key_c.volume_tokens
+        ));
     }
 }

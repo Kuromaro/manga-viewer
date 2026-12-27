@@ -1264,20 +1264,20 @@ impl<'a, 's> LazyPdfReader<'a, 's> {
                 let is_jpeg = matches!(meta.filter, LazyStreamFilter::Dct | LazyStreamFilter::FlateThenDct)
                     || self.data[data_range.0..data_range.1].starts_with(&[0xFF, 0xD8, 0xFF]);
 
-                let smask = if let Some(sm_ref) = dict_get(&sdict, b"SMask").and_then(PdfVal::as_ref) {
-                    let (sm_dict, sm_range) = self.get_stream_header_and_range(sm_ref.0)?;
-                    let sm_w = self.resolve_dict_u32(&sm_dict, b"Width")?;
-                    let sm_h = self.resolve_dict_u32(&sm_dict, b"Height")?;
-                    let sm_meta = self.build_stream_meta(&sm_dict)?;
-                    Some(Box::new(LazySmaskInfo {
-                        width: sm_w,
-                        height: sm_h,
-                        data_range: sm_range,
-                        meta: sm_meta,
-                    }))
-                } else {
-                    None
-                };
+                let smask = dict_get(&sdict, b"SMask")
+                    .and_then(PdfVal::as_ref)
+                    .and_then(|sm_ref| {
+                        let (sm_dict, sm_range) = self.get_stream_header_and_range(sm_ref.0)?;
+                        let sm_w = self.resolve_dict_u32(&sm_dict, b"Width")?;
+                        let sm_h = self.resolve_dict_u32(&sm_dict, b"Height")?;
+                        let sm_meta = self.build_stream_meta(&sm_dict)?;
+                        Some(Box::new(LazySmaskInfo {
+                            width: sm_w,
+                            height: sm_h,
+                            data_range: sm_range,
+                            meta: sm_meta,
+                        }))
+                    });
 
                 out.push(LazyPdfPageInfo {
                     width,

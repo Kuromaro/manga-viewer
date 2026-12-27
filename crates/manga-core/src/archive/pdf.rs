@@ -568,83 +568,14 @@ pub(super) fn decode_tiff_predictor2(data: &mut [u8], colors: usize, bpc: usize,
     true
 }
 
-/// PDFストリームを展開する（`FlateDecode` は `DecodeParms` 付きを含め `take(limit + 1)` でストリーミング展開し OOM を防止）
+/// PDFストリームを展開する（全フィルタ段で上限付きストリーミング展開を行い、`lopdf` の無制限展開を回避して OOM を防止）
 fn decompress_pdf_stream_with_limit(
     stream: &lopdf::Stream,
     filters: &[String],
     entry_name: &str,
     max_limit: u64,
 ) -> CoreResult<Vec<u8>> {
-    if filters.is_empty() {
-        if stream.content.len() as u64 > max_limit {
-            return Err(CoreError::ZipBombDetected {
-                entry_name: entry_name.to_string(),
-                max_size: max_limit,
-            });
-        }
-        return Ok(stream.content.clone());
-    }
-
-    // 単一 FlateDecode（DecodeParms 有無問わず）は lopdf の無制限展開を避け、take(max_limit + 1) でストリーミング展開する
-    if filters.len() == 1
-        && (filters[0].eq_ignore_ascii_case("FlateDecode") || filters[0].eq_ignore_ascii_case("Fl"))
-    {
-        use std::io::Read;
-        let mut decoder = flate2::read::ZlibDecoder::new(Cursor::new(&stream.content));
-        let mut buffer = Vec::with_capacity(stream.content.len().min(4 * 1024 * 1024));
-        (&mut decoder)
-            .take(max_limit.saturating_add(1))
-            .read_to_end(&mut buffer)?;
-        if buffer.len() as u64 > max_limit {
-            return Err(CoreError::ZipBombDetected {
-                entry_name: entry_name.to_string(),
-                max_size: max_limit,
-            });
-        }
-
-        if let Ok(parms_obj) = stream.dict.get(b"DecodeParms") {
-            let parms_dict = match parms_obj {
-                lopdf::Object::Dictionary(d) => Some(d),
-                lopdf::Object::Array(arr) => arr.first().and_then(|o| o.as_dict().ok()),
-                _ => None,
-            };
-            if let Some(parms) = parms_dict {
-                let predictor = parms
-                    .get(b"Predictor")
-                    .and_then(|o| o.as_i64())
-                    .unwrap_or(1);
-                let colors = parms
-                    .get(b"Colors")
-                    .and_then(|o| o.as_i64())
-                    .unwrap_or(1)
-                    .max(1) as usize;
-                let bpc = parms
-                    .get(b"BitsPerComponent")
-                    .and_then(|o| o.as_i64())
-                    .unwrap_or(8)
-                    .max(1) as usize;
-                let columns = parms
-                    .get(b"Columns")
-                    .and_then(|o| o.as_i64())
-                    .unwrap_or(1)
-                    .max(1) as usize;
-
-                if (10..=15).contains(&predictor) {
-                    return decode_png_predictor(&buffer, colors, bpc, columns, max_limit)
-                        .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)));
-                } else if predictor == 2 {
-                    if !decode_tiff_predictor2(&mut buffer, colors, bpc, columns) {
-                        return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
-                    }
-                    return Ok(buffer);
-                } else if predictor != 1 {
-                    return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
-                }
-            }
-        }
-
-        return Ok(buffer);
-    }
+    const MAX_PDF_FILTER_CHAIN: usize = 8;
 
     if stream.content.len() as u64 > max_limit {
         return Err(CoreError::ZipBombDetected {
@@ -652,22 +583,287 @@ fn decompress_pdf_stream_with_limit(
             max_size: max_limit,
         });
     }
+    if filters.is_empty() {
+        return Ok(stream.content.clone());
+    }
+    if filters.len() > MAX_PDF_FILTER_CHAIN {
+        return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
+    }
 
-    let decompressed = if stream.dict.has(b"Subtype") {
-        let mut temp_stream = stream.clone();
-        temp_stream.dict.remove(b"Subtype");
-        temp_stream.decompressed_content()?
-    } else {
-        stream.decompressed_content()?
+    let parms_for_stage = |idx: usize| -> Option<&lopdf::Dictionary> {
+        let parms_obj = stream.dict.get(b"DecodeParms").ok()?;
+        match parms_obj {
+            lopdf::Object::Dictionary(d) => (idx == 0).then_some(d),
+            lopdf::Object::Array(arr) => arr.get(idx).and_then(|o| o.as_dict().ok()),
+            _ => None,
+        }
     };
 
-    if decompressed.len() as u64 > max_limit {
+    let mut buffer = stream.content.clone();
+    for (idx, filter) in filters.iter().enumerate() {
+        if filter.eq_ignore_ascii_case("FlateDecode") || filter.eq_ignore_ascii_case("Fl") {
+            buffer = decode_flate_with_limit(&buffer, parms_for_stage(idx), entry_name, max_limit)?;
+        } else if filter.eq_ignore_ascii_case("ASCIIHexDecode")
+            || filter.eq_ignore_ascii_case("AHx")
+        {
+            buffer = decode_ascii_hex_with_limit(&buffer, entry_name, max_limit)?;
+        } else if filter.eq_ignore_ascii_case("ASCII85Decode")
+            || filter.eq_ignore_ascii_case("A85")
+        {
+            buffer = decode_ascii85_with_limit(&buffer, entry_name, max_limit)?;
+        } else if filter.eq_ignore_ascii_case("RunLengthDecode")
+            || filter.eq_ignore_ascii_case("RL")
+        {
+            buffer = decode_run_length_with_limit(&buffer, entry_name, max_limit)?;
+        } else if (filter.eq_ignore_ascii_case("DCTDecode")
+            || filter.eq_ignore_ascii_case("DCT")
+            || filter.eq_ignore_ascii_case("JPXDecode"))
+            && idx + 1 == filters.len()
+        {
+            // 末尾の DCTDecode / JPXDecode は呼び出し元の埋め込み画像デコーダへそのまま渡す
+            break;
+        } else {
+            // 上限付きデコーダ未対応のフィルタ（LZWDecode 等）は無制限の `decompressed_content()` に委ねず拒否する
+            return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
+        }
+
+        if buffer.len() as u64 > max_limit {
+            return Err(CoreError::ZipBombDetected {
+                entry_name: entry_name.to_string(),
+                max_size: max_limit,
+            });
+        }
+    }
+
+    Ok(buffer)
+}
+
+fn decode_flate_with_limit(
+    input: &[u8],
+    parms: Option<&lopdf::Dictionary>,
+    entry_name: &str,
+    max_limit: u64,
+) -> CoreResult<Vec<u8>> {
+    use std::io::Read;
+    let mut decoder = flate2::read::ZlibDecoder::new(Cursor::new(input));
+    let mut buffer = Vec::with_capacity(input.len().min(4 * 1024 * 1024));
+    (&mut decoder)
+        .take(max_limit.saturating_add(1))
+        .read_to_end(&mut buffer)?;
+    if buffer.len() as u64 > max_limit {
         return Err(CoreError::ZipBombDetected {
             entry_name: entry_name.to_string(),
             max_size: max_limit,
         });
     }
-    Ok(decompressed)
+
+    if let Some(parms) = parms {
+        let predictor = parms
+            .get(b"Predictor")
+            .and_then(|o| o.as_i64())
+            .unwrap_or(1);
+        let colors = parms
+            .get(b"Colors")
+            .and_then(|o| o.as_i64())
+            .unwrap_or(1)
+            .max(1) as usize;
+        let bpc = parms
+            .get(b"BitsPerComponent")
+            .and_then(|o| o.as_i64())
+            .unwrap_or(8)
+            .max(1) as usize;
+        let columns = parms
+            .get(b"Columns")
+            .and_then(|o| o.as_i64())
+            .unwrap_or(1)
+            .max(1) as usize;
+
+        if (10..=15).contains(&predictor) {
+            return decode_png_predictor(&buffer, colors, bpc, columns, max_limit)
+                .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)));
+        } else if predictor == 2 {
+            if !decode_tiff_predictor2(&mut buffer, colors, bpc, columns) {
+                return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
+            }
+        } else if predictor != 1 {
+            return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
+        }
+    }
+
+    Ok(buffer)
+}
+
+fn decode_ascii_hex_with_limit(
+    input: &[u8],
+    entry_name: &str,
+    max_limit: u64,
+) -> CoreResult<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() / 2).min(4 * 1024 * 1024));
+    let mut pending_hi: Option<u8> = None;
+    for &b in input {
+        if b == b'>' {
+            break;
+        }
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0x00) {
+            continue;
+        }
+        let nibble = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return Err(CoreError::NoValidImages(PathBuf::from(entry_name))),
+        };
+        if let Some(hi) = pending_hi.take() {
+            if out.len() as u64 >= max_limit {
+                return Err(CoreError::ZipBombDetected {
+                    entry_name: entry_name.to_string(),
+                    max_size: max_limit,
+                });
+            }
+            out.push((hi << 4) | nibble);
+        } else {
+            pending_hi = Some(nibble);
+        }
+    }
+    if let Some(hi) = pending_hi {
+        if out.len() as u64 >= max_limit {
+            return Err(CoreError::ZipBombDetected {
+                entry_name: entry_name.to_string(),
+                max_size: max_limit,
+            });
+        }
+        out.push(hi << 4);
+    }
+    Ok(out)
+}
+
+fn decode_ascii85_with_limit(
+    input: &[u8],
+    entry_name: &str,
+    max_limit: u64,
+) -> CoreResult<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len().min(4 * 1024 * 1024));
+    let mut group = [0u8; 5];
+    let mut count = 0usize;
+    let mut i = 0usize;
+
+    while i < input.len() {
+        let b = input[i];
+        i += 1;
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0x00) {
+            continue;
+        }
+        if b == b'~' {
+            if input.get(i) == Some(&b'>') {
+                break;
+            }
+            return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
+        }
+        if b == b'z' {
+            if count != 0 {
+                return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
+            }
+            if (out.len() as u64).saturating_add(4) > max_limit {
+                return Err(CoreError::ZipBombDetected {
+                    entry_name: entry_name.to_string(),
+                    max_size: max_limit,
+                });
+            }
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        if !(b'!'..=b'u').contains(&b) {
+            return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
+        }
+        group[count] = b - b'!';
+        count += 1;
+        if count == 5 {
+            let mut val = 0u32;
+            for &d in &group {
+                val = val
+                    .checked_mul(85)
+                    .and_then(|v| v.checked_add(d as u32))
+                    .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
+            }
+            if (out.len() as u64).saturating_add(4) > max_limit {
+                return Err(CoreError::ZipBombDetected {
+                    entry_name: entry_name.to_string(),
+                    max_size: max_limit,
+                });
+            }
+            out.extend_from_slice(&val.to_be_bytes());
+            count = 0;
+        }
+    }
+
+    if count == 1 {
+        return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
+    }
+    if count > 1 {
+        for slot in &mut group[count..] {
+            *slot = 84;
+        }
+        let mut val = 0u32;
+        for &d in &group {
+            val = val
+                .checked_mul(85)
+                .and_then(|v| v.checked_add(d as u32))
+                .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
+        }
+        let bytes = val.to_be_bytes();
+        let emit = count - 1;
+        if (out.len() as u64).saturating_add(emit as u64) > max_limit {
+            return Err(CoreError::ZipBombDetected {
+                entry_name: entry_name.to_string(),
+                max_size: max_limit,
+            });
+        }
+        out.extend_from_slice(&bytes[..emit]);
+    }
+    Ok(out)
+}
+
+fn decode_run_length_with_limit(
+    input: &[u8],
+    entry_name: &str,
+    max_limit: u64,
+) -> CoreResult<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len().min(4 * 1024 * 1024));
+    let mut i = 0usize;
+    while i < input.len() {
+        let len_byte = input[i];
+        i += 1;
+        if len_byte == 128 {
+            break;
+        } else if len_byte < 128 {
+            let count = len_byte as usize + 1;
+            if i + count > input.len() {
+                return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
+            }
+            if (out.len() as u64).saturating_add(count as u64) > max_limit {
+                return Err(CoreError::ZipBombDetected {
+                    entry_name: entry_name.to_string(),
+                    max_size: max_limit,
+                });
+            }
+            out.extend_from_slice(&input[i..i + count]);
+            i += count;
+        } else {
+            let count = 257usize - len_byte as usize;
+            let Some(&val) = input.get(i) else {
+                return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
+            };
+            i += 1;
+            if (out.len() as u64).saturating_add(count as u64) > max_limit {
+                return Err(CoreError::ZipBombDetected {
+                    entry_name: entry_name.to_string(),
+                    max_size: max_limit,
+                });
+            }
+            out.resize(out.len() + count, val);
+        }
+    }
+    Ok(out)
 }
 
 /// PDFストリームを展開する（サイズ上限チェック付き・`/Subtype /Image` 回避対応）
@@ -833,8 +1029,8 @@ pub(super) fn resolve_indexed_indices<'a>(
     bits_per_component: u32,
     pixel_count: usize,
 ) -> Option<&'a [u8]> {
-    if bits_per_component == 8 && decompressed.len() == pixel_count {
-        Some(decompressed)
+    if bits_per_component == 8 && decompressed.len() >= pixel_count {
+        Some(&decompressed[..pixel_count])
     } else {
         *unpacked_buf = unpack_sub_byte_samples(decompressed, w as usize, h as usize, bits_per_component);
         unpacked_buf.as_deref()
@@ -1253,7 +1449,9 @@ pub fn extract_pdf_first_image_and_count_for_thumbnail(
         match super::pdf_lazy::extract_lazy_pdf_image_for_thumbnail(&mmap, &first, "page_0001") {
             Ok(extracted) => return Ok((extracted, page_count)),
             Err(
-                e @ (CoreError::ZipBombDetected { .. } | CoreError::ImageDimensionTooLarge { .. }),
+                e @ (CoreError::ZipBombDetected { .. }
+                | CoreError::ImageDimensionTooLarge { .. }
+                | CoreError::ImagePixelsTooLarge { .. }),
             ) => return Err(e),
             Err(_) => {}
         }
@@ -1286,7 +1484,9 @@ pub fn extract_pdf_first_image_and_count(path: &Path) -> CoreResult<(Vec<u8>, u3
         match super::pdf_lazy::extract_lazy_pdf_image_bytes(&mmap, &first, "page_0001") {
             Ok(bytes) => return Ok((bytes, page_count)),
             Err(
-                e @ (CoreError::ZipBombDetected { .. } | CoreError::ImageDimensionTooLarge { .. }),
+                e @ (CoreError::ZipBombDetected { .. }
+                | CoreError::ImageDimensionTooLarge { .. }
+                | CoreError::ImagePixelsTooLarge { .. }),
             ) => return Err(e),
             Err(_) => {}
         }
@@ -1321,6 +1521,81 @@ mod tests {
         let err =
             decompress_pdf_stream_with_limit(&stream, &filters, "bomb_obj", 1024).unwrap_err();
         assert!(matches!(err, CoreError::ZipBombDetected { max_size: 1024, .. }));
+    }
+
+    #[test]
+    fn test_decompress_pdf_stream_multifilter_and_unsupported_bounds() {
+        // 多段 [/FlateDecode /FlateDecode] の各段で上限チェックが効くこと
+        let mut inner = ZlibEncoder::new(Vec::new(), Compression::default());
+        inner.write_all(&vec![b'B'; 4096]).unwrap();
+        let inner_bytes = inner.finish().unwrap();
+        let mut outer = ZlibEncoder::new(Vec::new(), Compression::default());
+        outer.write_all(&inner_bytes).unwrap();
+        let outer_bytes = outer.finish().unwrap();
+        let double_stream = lopdf::Stream::new(lopdf::dictionary! {}, outer_bytes);
+        let double_filters = vec!["FlateDecode".to_string(), "FlateDecode".to_string()];
+
+        assert_eq!(
+            decompress_pdf_stream_with_limit(&double_stream, &double_filters, "double", 4096)
+                .unwrap()
+                .len(),
+            4096
+        );
+        let err = decompress_pdf_stream_with_limit(&double_stream, &double_filters, "double", 1024)
+            .unwrap_err();
+        assert!(matches!(err, CoreError::ZipBombDetected { max_size: 1024, .. }));
+
+        // RunLengthDecode での上限超過を検出できること
+        let mut rl_bytes = Vec::new();
+        for _ in 0..20 {
+            rl_bytes.push((257u16 - 100) as u8); // 100 bytes repeat
+            rl_bytes.push(b'X');
+        }
+        rl_bytes.push(128);
+        let rl_stream = lopdf::Stream::new(lopdf::dictionary! {}, rl_bytes);
+        let rl_err = decompress_pdf_stream_with_limit(
+            &rl_stream,
+            &["RunLengthDecode".to_string()],
+            "rl",
+            1024,
+        )
+        .unwrap_err();
+        assert!(matches!(rl_err, CoreError::ZipBombDetected { max_size: 1024, .. }));
+
+        // ASCIIHexDecode / ASCII85Decode の基本デコード確認
+        let hex_stream = lopdf::Stream::new(lopdf::dictionary! {}, b"48 65 6C 6C 6F>".to_vec());
+        assert_eq!(
+            decompress_pdf_stream_with_limit(
+                &hex_stream,
+                &["ASCIIHexDecode".to_string()],
+                "hex",
+                64
+            )
+            .unwrap(),
+            b"Hello"
+        );
+        let a85_stream = lopdf::Stream::new(lopdf::dictionary! {}, b"87cURD]j7BEbo80~>".to_vec());
+        assert_eq!(
+            decompress_pdf_stream_with_limit(
+                &a85_stream,
+                &["ASCII85Decode".to_string()],
+                "a85",
+                64
+            )
+            .unwrap(),
+            b"Hello world!"
+        );
+
+        // 上限付きデコーダ未対応フィルタ（LZWDecode 等）は安全に拒否されること
+        let lzw_stream = lopdf::Stream::new(lopdf::dictionary! {}, vec![0x80, 0x0B, 0x60, 0x50]);
+        let lzw_err = decompress_pdf_stream_with_limit(
+            &lzw_stream,
+            &["LZWDecode".to_string()],
+            "lzw",
+            1024,
+        )
+        .unwrap_err();
+        assert!(matches!(lzw_err, CoreError::NoValidImages(_)));
     }
 
     #[test]
@@ -1521,5 +1796,13 @@ mod tests {
         assert!(res_bytes.is_err());
         let res_thumb = extract_pdf_first_image_and_count_for_thumbnail(&path);
         assert!(res_thumb.is_err());
+    }
+
+    #[test]
+    fn test_resolve_indexed_indices_8bit_allows_trailing_padding() {
+        let data = vec![1u8, 2, 3, 4, 0, 0];
+        let mut unpacked = None;
+        let indices = resolve_indexed_indices(&data, &mut unpacked, 2, 2, 8, 4).unwrap();
+        assert_eq!(indices, &[1, 2, 3, 4]);
     }
 }

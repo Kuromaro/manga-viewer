@@ -755,6 +755,7 @@ pub struct BatchRenameModalState {
     pub common_tokens: Vec<String>,
     pub selected_common_token_idx: Option<usize>,
     pub common_replace_input: Entity<TextInput>,
+    pub cached_preview: Option<crate::shelf::batch_rename::BatchRenamePreview>,
 }
 
 impl BatchRenameModalState {
@@ -769,6 +770,16 @@ impl BatchRenameModalState {
                 .and_then(|idx| self.common_tokens.get(idx).cloned()),
             common_token_replacement: self.common_replace_input.read(cx).text().to_string(),
         }
+    }
+
+    pub fn recompute_preview(&mut self, all_books: &[MangaBookItem], cx: &App) {
+        let params = self.params(cx);
+        self.cached_preview = Some(build_batch_rename_preview(
+            &self.selected_books,
+            all_books,
+            self.mode,
+            &params,
+        ));
     }
 }
 
@@ -923,28 +934,49 @@ pub fn render_delete_confirm_modal(
         i18n::fmt_delete_confirm_batch_desc(count)
     };
 
-    let target_rows = state.books.iter().enumerate().map(|(idx, book)| {
-        div()
-            .id(("delete-target-row", idx))
-            .w_full()
-            .px(px(10.))
-            .py(px(7.))
-            .rounded(px(6.))
-            .bg(theme.surface)
-            .border_1()
-            .border_color(theme.border_subtle)
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .line_height(px(17.))
-                    .text_color(theme.text)
-                    .child(book.file_name.clone()),
-            )
-    });
+    const MAX_DELETE_DISPLAY_ROWS: usize = 200;
+    let remaining_delete_rows = count.saturating_sub(MAX_DELETE_DISPLAY_ROWS);
+    let mut target_rows: Vec<AnyElement> = state
+        .books
+        .iter()
+        .take(MAX_DELETE_DISPLAY_ROWS)
+        .enumerate()
+        .map(|(idx, book)| {
+            div()
+                .id(("delete-target-row", idx))
+                .w_full()
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(6.))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .line_height(px(17.))
+                        .text_color(theme.text)
+                        .child(book.file_name.clone()),
+                )
+                .into_any_element()
+        })
+        .collect();
+    if remaining_delete_rows > 0 {
+        target_rows.push(
+            div()
+                .w_full()
+                .px(px(10.))
+                .py(px(6.))
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(format!("... (+{})", remaining_delete_rows))
+                .into_any_element(),
+        );
+    }
 
     let body = div()
         .flex()
@@ -1062,6 +1094,23 @@ pub fn render_delete_confirm_modal(
     )
 }
 
+fn select_batch_preview_display_rows(
+    rows: &[crate::shelf::batch_rename::BatchRenamePreviewRow],
+    max_rows: usize,
+) -> (Vec<&crate::shelf::batch_rename::BatchRenamePreviewRow>, usize) {
+    let remaining = rows.len().saturating_sub(max_rows);
+    let display_rows = if remaining > 0 {
+        rows.iter()
+            .filter(|r| r.error.is_some())
+            .chain(rows.iter().filter(|r| r.error.is_none()))
+            .take(max_rows)
+            .collect()
+    } else {
+        rows.iter().collect()
+    };
+    (display_rows, remaining)
+}
+
 pub fn render_batch_rename_modal(
     state: &BatchRenameModalState,
     all_books: &[MangaBookItem],
@@ -1070,8 +1119,16 @@ pub fn render_batch_rename_modal(
     cx: &App,
     on_action: impl Fn(BatchRenameAction, &mut Window, &mut App) + Clone + 'static,
 ) -> AnyElement {
-    let params = state.params(cx);
-    let preview = build_batch_rename_preview(&state.selected_books, all_books, state.mode, &params);
+    let fallback_preview;
+    let preview = match state.cached_preview.as_ref() {
+        Some(p) => p,
+        None => {
+            let params = state.params(cx);
+            fallback_preview =
+                build_batch_rename_preview(&state.selected_books, all_books, state.mode, &params);
+            &fallback_preview
+        }
+    };
     let can_submit = preview.can_submit();
     let s = i18n::t();
 
@@ -1363,58 +1420,86 @@ pub fn render_batch_rename_modal(
                             .flex()
                             .flex_col()
                             .gap(px(4.))
-                            .children(preview.rows.into_iter().enumerate().map(|(i, row)| {
-                                div()
-                                    .id(("batch-preview-row", i))
-                                    .px(px(8.))
-                                    .py(px(5.))
-                                    .rounded(px(5.))
-                                    .bg(if row.error.is_some() {
-                                        theme.danger_subtle
-                                    } else {
-                                        Hsla::from(theme.surface)
-                                    })
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
+                            .children({
+                                const MAX_PREVIEW_DISPLAY_ROWS: usize = 200;
+                                // 上限超え時でも確定ボタン無効化の原因となるエラー行を先頭優先で表示する
+                                let (display_rows, remaining) = select_batch_preview_display_rows(
+                                    &preview.rows,
+                                    MAX_PREVIEW_DISPLAY_ROWS,
+                                );
+                                let mut row_els: Vec<AnyElement> = display_rows
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, row)| {
                                         div()
+                                            .id(("batch-preview-row", i))
+                                            .px(px(8.))
+                                            .py(px(5.))
+                                            .rounded(px(5.))
+                                            .bg(if row.error.is_some() {
+                                                theme.danger_subtle
+                                            } else {
+                                                Hsla::from(theme.surface)
+                                            })
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .truncate()
+                                                    .text_color(theme.text_muted)
+                                                    .child(row.old_file_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .truncate()
+                                                    .font_weight(if row.changed {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if row.error.is_some() {
+                                                        theme.danger
+                                                    } else if row.changed {
+                                                        theme.text
+                                                    } else {
+                                                        theme.text_muted
+                                                    })
+                                                    .child(if row.changed {
+                                                        format!("→ {}", row.new_file_name)
+                                                    } else {
+                                                        format!(
+                                                            "→ {}",
+                                                            s.shelf_batch_rename_no_changes
+                                                        )
+                                                    }),
+                                            )
+                                            .when_some(row.error.clone(), |el, err| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.danger)
+                                                        .child(err),
+                                                )
+                                            })
+                                            .into_any_element()
+                                    })
+                                    .collect();
+                                if remaining > 0 {
+                                    row_els.push(
+                                        div()
+                                            .px(px(8.))
+                                            .py(px(5.))
                                             .text_xs()
-                                            .truncate()
                                             .text_color(theme.text_muted)
-                                            .child(row.old_file_name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .truncate()
-                                            .font_weight(if row.changed {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if row.error.is_some() {
-                                                theme.danger
-                                            } else if row.changed {
-                                                theme.text
-                                            } else {
-                                                theme.text_muted
-                                            })
-                                            .child(if row.changed {
-                                                format!("→ {}", row.new_file_name)
-                                            } else {
-                                                format!("→ {}", s.shelf_batch_rename_no_changes)
-                                            }),
-                                    )
-                                    .when_some(row.error, |el, err| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.danger)
-                                                .child(err),
-                                        )
-                                    })
-                            })),
+                                            .child(format!("... (+{})", remaining))
+                                            .into_any_element(),
+                                    );
+                                }
+                                row_els
+                            }),
                     ),
                 "batch-rename-preview-scrollbar",
                 &scrollbar,
@@ -3113,5 +3198,33 @@ mod tests {
             handle_rename_button_key(&mut focus, "escape", false, false, true, true).2,
             Some(RenameAction::Cancel)
         ));
+    }
+
+    #[test]
+    fn batch_preview_display_rows_prioritizes_errors_above_limit() {
+        use crate::shelf::batch_rename::BatchRenamePreviewRow;
+        let rows: Vec<BatchRenamePreviewRow> = (0..250)
+            .map(|i| BatchRenamePreviewRow {
+                path: PathBuf::from(format!("book_{i}.zip")),
+                old_file_name: format!("book_{i}.zip"),
+                new_file_name: format!("renamed_{i}.zip"),
+                extension: ".zip".to_string(),
+                changed: true,
+                error: (i == 210 || i == 249).then(|| format!("err_{i}")),
+            })
+            .collect();
+
+        let (display, remaining) = super::select_batch_preview_display_rows(&rows, 200);
+        assert_eq!(display.len(), 200);
+        assert_eq!(remaining, 50);
+        assert_eq!(display[0].old_file_name, "book_210.zip");
+        assert_eq!(display[1].old_file_name, "book_249.zip");
+        assert_eq!(display[2].old_file_name, "book_0.zip");
+
+        let (small_display, small_remaining) =
+            super::select_batch_preview_display_rows(&rows[..10], 200);
+        assert_eq!(small_display.len(), 10);
+        assert_eq!(small_remaining, 0);
+        assert_eq!(small_display[0].old_file_name, "book_0.zip");
     }
 }

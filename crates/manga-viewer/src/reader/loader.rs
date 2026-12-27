@@ -172,6 +172,7 @@ impl ReaderView {
                     })?;
                     if !cancel_bg.load(Ordering::Relaxed) {
                         if let Some(ref p) = book_path {
+                            let _cache_guard = crate::shelf::thumbnail_worker::read_cache_op_guard();
                             if let Ok((store, key)) = resolve_book_store_and_key(&cache_dir, p) {
                                 let _ = store.set_book_front_matter(&key, res.spec);
                             }
@@ -363,9 +364,6 @@ impl ReaderView {
             return;
         };
         let cache_dir = self.config_manager.lock().effective_cache_dir();
-        static BOOK_STORE_TX: std::sync::OnceLock<
-            flume::Sender<Box<dyn FnOnce() + Send + 'static>>,
-        > = std::sync::OnceLock::new();
         let tx = BOOK_STORE_TX.get_or_init(|| {
             let (tx, rx) = flume::unbounded::<Box<dyn FnOnce() + Send + 'static>>();
             std::thread::spawn(move || {
@@ -376,6 +374,7 @@ impl ReaderView {
             tx
         });
         let _ = tx.send(Box::new(move || {
+            let _cache_guard = crate::shelf::thumbnail_worker::read_cache_op_guard();
             if let Ok((store, key)) = resolve_book_store_and_key(&cache_dir, &path) {
                 f(&store, &key);
                 if let Ok(meta) = std::fs::metadata(&path) {
@@ -441,6 +440,7 @@ impl ReaderView {
                 .map_err(|e| e.to_string())
                 .and_then(|jpeg| {
                     let mt = if is_ugoira { 2 } else { 0 };
+                    let _cache_guard = crate::shelf::thumbnail_worker::read_cache_op_guard();
                     let tok = LibraryManager::save_thumbnail_bytes_with_options(
                         &path,
                         &cache_dir,
@@ -492,10 +492,30 @@ impl ReaderView {
     }
 }
 
+static BOOK_STORE_TX: std::sync::OnceLock<flume::Sender<Box<dyn FnOnce() + Send + 'static>>> =
+    std::sync::OnceLock::new();
+
+/// 常駐 `BOOK_STORE_TX` スレッドに投入済みの `.redb` 更新タスクがすべて完了するまで待機する。
+/// キャッシュ削除・保存先変更前に呼び出し、非同期保持による共有違反・`DatabaseAlreadyOpen` を防ぐ。
+pub(crate) fn flush_book_store_updates() {
+    let Some(tx) = BOOK_STORE_TX.get() else {
+        return;
+    };
+    let (done_tx, done_rx) = flume::bounded::<()>(1);
+    if tx
+        .send(Box::new(move || {
+            let _ = done_tx.send(());
+        }))
+        .is_ok()
+    {
+        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+    }
+}
+
 fn compute_book_db_and_key(cache_dir: &Path, path: &Path) -> Result<(PathBuf, String), String> {
     let file_name = path
         .file_name()
-        .and_then(|s| s.to_str())
+        .map(|s| s.to_string_lossy())
         .ok_or_else(|| "Invalid path".to_string())?;
     let parent = path.parent().ok_or_else(|| "No parent dir".to_string())?;
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
@@ -506,7 +526,7 @@ fn compute_book_db_and_key(cache_dir: &Path, path: &Path) -> Result<(PathBuf, St
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let thumb_key = LibraryManager::compute_thumbnail_key(file_name, file_size, modified_time);
+    let thumb_key = LibraryManager::compute_thumbnail_key(&file_name, file_size, modified_time);
     let folder_hash = LibraryManager::get_folder_hash(parent);
     let db_path = LibraryManager::get_cache_file_by_hash(cache_dir, &folder_hash);
     Ok((db_path, thumb_key))
@@ -527,6 +547,7 @@ pub(super) fn load_book_settings_from_store(
     path: &Path,
 ) -> Option<manga_core::store::BookSettings> {
     let (db_path, thumb_key) = compute_book_db_and_key(cache_dir, path).ok()?;
+    let _cache_guard = crate::shelf::thumbnail_worker::read_cache_op_guard();
     let store = manga_core::store::get_existing_redb_store(&db_path)?;
     store.get_book_settings(&thumb_key)
 }

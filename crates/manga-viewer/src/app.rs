@@ -142,6 +142,12 @@ impl MangaApp {
                     cx.notify();
                 }
                 ReaderEvent::OpenFailed(msg) => {
+                    if app.reader.read(cx).has_loaded_content() {
+                        app.current_book_path = app.reader.read(cx).book_path().cloned();
+                        app.show_toast(msg.clone(), true, cx);
+                        cx.notify();
+                        return;
+                    }
                     if window.is_fullscreen() {
                         window.toggle_fullscreen();
                     }
@@ -301,8 +307,12 @@ impl MangaApp {
                         if let Some(db_paths) = db_paths_opt {
                             cx.background_executor()
                                 .spawn(async move {
-                                    for db_path in db_paths {
-                                        manga_core::store::remove_redb_file(&db_path);
+                                    {
+                                        let _cache_guard =
+                                            crate::shelf::thumbnail_worker::write_cache_op_guard();
+                                        for db_path in db_paths {
+                                            manga_core::store::remove_redb_file(&db_path);
+                                        }
                                     }
                                     let _ = config_manager.lock().save();
                                 })
@@ -322,11 +332,11 @@ impl MangaApp {
                     cx.background_executor()
                         .timer(Duration::from_secs(2))
                         .await;
-                    let is_system_mode = this
-                        .read_with(cx, |app, _| {
-                            app.config_manager.lock().config().theme == ThemeMode::System
-                        })
-                        .unwrap_or(false);
+                    let Ok(is_system_mode) = this.read_with(cx, |app, _| {
+                        app.config_manager.lock().config().theme == ThemeMode::System
+                    }) else {
+                        break;
+                    };
                     if !is_system_mode {
                         continue;
                     }
@@ -591,11 +601,28 @@ impl MangaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let is_dir = path.is_dir();
+        let is_book = path.is_file() && SupportedFormat::from_path(&path).is_some();
+        if !is_dir && !is_book {
+            return;
+        }
+        if self
+            .settings_modal
+            .as_ref()
+            .is_some_and(|m| m.read(cx).is_clearing_cache())
+        {
+            self.show_toast(
+                i18n::t().storage_clearing.to_string(),
+                true,
+                cx,
+            );
+            return;
+        }
         if self.settings_modal.is_some() {
             self.settings_modal = None;
             self.settings_sub = None;
         }
-        if path.is_dir() {
+        if is_dir {
             if window.is_fullscreen() {
                 window.toggle_fullscreen();
             }
@@ -608,7 +635,7 @@ impl MangaApp {
             let h = self.shelf.read(cx).focus_handle(cx);
             window.focus(&h, cx);
             cx.notify();
-        } else if path.is_file() && SupportedFormat::from_path(&path).is_some() {
+        } else if is_book {
             if let Some(parent) = path.parent() {
                 let parent_dir = parent.to_path_buf();
                 self.shelf.update(cx, |s, cx| s.load_folder(parent_dir, cx));

@@ -109,7 +109,7 @@ impl SettingsModal {
                                         i18n::t().storage_change_dir,
                                         Some(IconName::Folder),
                                         ButtonVariant::Secondary,
-                                        false,
+                                        self.is_clearing_cache,
                                         theme,
                                         move |_, _, cx| {
                                             ent_pick
@@ -122,7 +122,7 @@ impl SettingsModal {
                                             i18n::t().storage_reset_default,
                                             None,
                                             ButtonVariant::Secondary,
-                                            false,
+                                            self.is_clearing_cache,
                                             theme,
                                             move |_, _, cx| {
                                                 ent_reset.update(cx, |this, cx| {

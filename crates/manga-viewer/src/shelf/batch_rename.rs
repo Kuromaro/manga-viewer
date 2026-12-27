@@ -341,15 +341,212 @@ pub fn build_batch_rename_preview(
 pub struct BatchRenameOutcome {
     pub renamed: Vec<(PathBuf, MangaBookItem)>,
     pub failed: Vec<(String, String)>,
+    /// 第 1・第 2 段階のロールバックにも失敗して一時名のまま残留したファイルパス
+    pub stranded: Vec<PathBuf>,
 }
 
 /// スワップ・チェーン変更に対応した 2 段階一括リネームを実行する。
 /// プレビューでエラーが無く `changed == true` の項目のみを対象とする。
+/// 第 1 段階の一時ファイルには非サポート拡張子 `.mvtmp` を用いて単純 `fs::rename` のみ行い、
+/// 第 2 段階完了後に旧キーから最終キーへ 1 回だけ `.redb` を付け替えることで DB 書込と監視汚染を防ぐ。
 pub fn apply_batch_rename(
     preview: &BatchRenamePreview,
     cache_dir: &Path,
     parser: &BookNameParser,
 ) -> BatchRenameOutcome {
+    apply_batch_rename_two_phase_impl(
+        preview,
+        |old_path, new_name| {
+            LibraryManager::rename_book_item(old_path, new_name, Some(cache_dir), parser)
+                .map_err(|e| e.to_string())
+        },
+        |from, new_name| {
+            let Some(parent) = from.parent() else {
+                return Err("parent directory not found".to_string());
+            };
+            let target = parent.join(new_name);
+            if target.symlink_metadata().is_ok() {
+                let is_same_file = cfg!(windows)
+                    && from
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_lowercase())
+                        == target
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_lowercase());
+                if !is_same_file {
+                    return Err(format!("destination already exists: {new_name}"));
+                }
+            }
+            std::fs::rename(from, &target)
+                .map(|()| target)
+                .map_err(|e| e.to_string())
+        },
+        |items| {
+            // フォルダ DB ごとに alias_many を 1 回だけ実行し、スワップ・チェーン時も
+            // サムネイル・メタデータ・dHash・書籍設定を欠損なく単一トランザクションで付け替える。
+            struct PreparedRename<'a> {
+                row: &'a BatchRenamePreviewRow,
+                file_size: u64,
+                modified_time: u64,
+                final_path: PathBuf,
+                db_info: Option<(PathBuf, String, String)>,
+            }
+            let mut db_groups: std::collections::HashMap<
+                PathBuf,
+                (String, Vec<(String, String)>),
+            > = std::collections::HashMap::new();
+            let mut prepared: Vec<PreparedRename<'_>> = Vec::with_capacity(items.len());
+
+            for (row, file_size, modified_time, final_path) in items {
+                let old_key = LibraryManager::compute_thumbnail_key(
+                    &row.old_file_name,
+                    file_size,
+                    modified_time,
+                );
+                let new_key = LibraryManager::compute_thumbnail_key(
+                    &row.new_file_name,
+                    file_size,
+                    modified_time,
+                );
+                let db_info = final_path.parent().map(|parent| {
+                    let folder_hash = LibraryManager::get_folder_hash(parent);
+                    let db_path = LibraryManager::get_cache_file_by_hash(cache_dir, &folder_hash);
+                    db_groups
+                        .entry(db_path.clone())
+                        .or_insert_with(|| (folder_hash.clone(), Vec::new()))
+                        .1
+                        .push((old_key.clone(), new_key.clone()));
+                    (db_path, folder_hash, new_key)
+                });
+                prepared.push(PreparedRename {
+                    row,
+                    file_size,
+                    modified_time,
+                    final_path,
+                    db_info,
+                });
+            }
+
+            let mut open_stores: std::collections::HashMap<
+                PathBuf,
+                std::sync::Arc<manga_core::store::FolderRedbStore>,
+            > = std::collections::HashMap::new();
+            for (db_path, (_folder_hash, pairs)) in db_groups {
+                if let Some(store) = manga_core::store::get_existing_redb_store(&db_path) {
+                    let _ = store.alias_many(&pairs);
+                    open_stores.insert(db_path, store);
+                }
+            }
+
+            prepared
+                .into_iter()
+                .map(|p| {
+                    let mut thumbnail_path = None;
+                    let mut page_count = None;
+                    let mut media_type = 0u8;
+                    let mut cover_dhash = None;
+                    if let Some((db_path, folder_hash, new_key)) = p.db_info {
+                        if let Some(store) = open_stores.get(&db_path) {
+                            if let Some(m) = store.get_meta(&new_key) {
+                                thumbnail_path = Some(LibraryManager::make_thumbnail_token(
+                                    &folder_hash,
+                                    &new_key,
+                                ));
+                                page_count = if m.page_count > 0 {
+                                    Some(m.page_count as usize)
+                                } else {
+                                    None
+                                };
+                                media_type = m.media_type;
+                                cover_dhash = m
+                                    .cover_dhash
+                                    .map(manga_core::MangaArchive::format_dhash_hex);
+                            }
+                        }
+                    }
+                    if thumbnail_path.is_none()
+                        && manga_core::SupportedFormat::from_path(&p.final_path)
+                            .is_some_and(manga_core::SupportedFormat::is_single_video)
+                    {
+                        media_type = manga_core::MediaType::Video.to_u8();
+                        page_count = Some(1);
+                    }
+                    (
+                        p.row.path.clone(),
+                        MangaBookItem {
+                            path: p.final_path,
+                            file_name: p.row.new_file_name.clone(),
+                            metadata: parser.parse(&p.row.new_file_name),
+                            file_size: p.file_size,
+                            modified_time: p.modified_time,
+                            page_count,
+                            media_type,
+                            thumbnail_path,
+                            cover_dhash,
+                        },
+                    )
+                })
+                .collect()
+        },
+    )
+}
+
+#[cfg(test)]
+fn apply_batch_rename_with<F>(
+    preview: &BatchRenamePreview,
+    rename_fn: F,
+) -> BatchRenameOutcome
+where
+    F: FnMut(&Path, &str) -> Result<MangaBookItem, String>,
+{
+    let rename_cell = std::cell::RefCell::new(rename_fn);
+    apply_batch_rename_two_phase_impl(
+        preview,
+        |from, new_name| (rename_cell.borrow_mut())(from, new_name),
+        |from, new_name| {
+            let parent = from.parent().unwrap_or_else(|| Path::new(""));
+            let tmp_item = (rename_cell.borrow_mut())(from, new_name)?;
+            Ok(if tmp_item.path.as_os_str().is_empty() {
+                parent.join(new_name)
+            } else {
+                tmp_item.path
+            })
+        },
+        |items| {
+            items
+                .into_iter()
+                .map(|(row, file_size, modified_time, final_path)| {
+                    (
+                        row.path.clone(),
+                        MangaBookItem {
+                            path: final_path,
+                            file_name: row.new_file_name.clone(),
+                            metadata: BookNameParser::parse_fast(&row.new_file_name),
+                            file_size,
+                            modified_time,
+                            page_count: None,
+                            media_type: 0,
+                            thumbnail_path: None,
+                            cover_dhash: None,
+                        },
+                    )
+                })
+                .collect()
+        },
+    )
+}
+
+fn apply_batch_rename_two_phase_impl<FDirect, FRaw, FFinalize>(
+    preview: &BatchRenamePreview,
+    mut direct_rename_fn: FDirect,
+    mut raw_rename_fn: FRaw,
+    mut finalize_fn: FFinalize,
+) -> BatchRenameOutcome
+where
+    FDirect: FnMut(&Path, &str) -> Result<MangaBookItem, String>,
+    FRaw: FnMut(&Path, &str) -> Result<PathBuf, String>,
+    FFinalize: FnMut(Vec<(&BatchRenamePreviewRow, u64, u64, PathBuf)>) -> Vec<(PathBuf, MangaBookItem)>,
+{
     let targets: Vec<&BatchRenamePreviewRow> = preview
         .rows
         .iter()
@@ -360,11 +557,13 @@ pub fn apply_batch_rename(
         return BatchRenameOutcome {
             renamed: Vec::new(),
             failed: Vec::new(),
+            stranded: Vec::new(),
         };
     }
 
     let mut renamed = Vec::new();
     let mut failed = Vec::new();
+    let mut stranded = Vec::new();
 
     // 全ターゲットの名前集合（小文字）。目標名が別ターゲットの元名と重なる場合のみ 2 段階経由する。
     let old_names_lower: HashSet<String> = targets
@@ -380,67 +579,120 @@ pub fn apply_batch_rename(
 
     if !needs_two_phase {
         for row in targets {
-            match LibraryManager::rename_book_item(&row.path, &row.new_file_name, Some(cache_dir), parser) {
+            match direct_rename_fn(&row.path, &row.new_file_name) {
                 Ok(item) => renamed.push((row.path.clone(), item)),
-                Err(e) => failed.push((row.old_file_name.clone(), e.to_string())),
+                Err(e) => failed.push((row.old_file_name.clone(), e)),
             }
         }
-        return BatchRenameOutcome { renamed, failed };
+        return BatchRenameOutcome {
+            renamed,
+            failed,
+            stranded,
+        };
     }
 
-    // 2 段階目での衝突を避けるため、一旦すべてユニークな一時名に退避する
+    // 2 段階目での衝突・DB 二重書込・監視混入を避けるため、非サポート拡張子 .mvtmp で一時退避する
     struct StagedItem<'a> {
         row: &'a BatchRenamePreviewRow,
-        temp_item: MangaBookItem,
+        temp_path: PathBuf,
+        file_size: u64,
+        modified_time: u64,
     }
 
     let pid = std::process::id();
     let mut staged = Vec::with_capacity(targets.len());
 
     for (idx, row) in targets.into_iter().enumerate() {
+        let (file_size, modified_time) = std::fs::metadata(&row.path)
+            .ok()
+            .map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                (m.len(), mt)
+            })
+            .unwrap_or((0, 0));
         let seq = BATCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".__mv_batch_{pid}_{seq}_{idx}{}", row.extension);
-        match LibraryManager::rename_book_item(&row.path, &tmp_name, Some(cache_dir), parser) {
-            Ok(temp_item) => staged.push(StagedItem { row, temp_item }),
+        let tmp_name = format!(
+            "{}{pid}_{seq}_{idx}.mvtmp",
+            manga_core::watcher::BATCH_RENAME_TMP_PREFIX
+        );
+        match raw_rename_fn(&row.path, &tmp_name) {
+            Ok(temp_path) => staged.push(StagedItem {
+                row,
+                temp_path,
+                file_size,
+                modified_time,
+            }),
             Err(e) => {
                 // 1 段階目で失敗した場合は退避済みのファイルを元名へ戻して中断し、
                 // 残存ファイルと目標名の衝突連鎖を防ぐ
                 for st in staged.into_iter().rev() {
-                    let _ = LibraryManager::rename_book_item(
-                        &st.temp_item.path,
-                        &st.row.old_file_name,
-                        Some(cache_dir),
-                        parser,
-                    );
+                    if let Err(rollback_err) = raw_rename_fn(&st.temp_path, &st.row.old_file_name) {
+                        let temp_name = st
+                            .temp_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        stranded.push(st.temp_path);
+                        failed.push((
+                            st.row.old_file_name.clone(),
+                            format!(
+                                "rollback failed, temp file remains as {temp_name}: {rollback_err}"
+                            ),
+                        ));
+                    }
                 }
-                failed.push((row.old_file_name.clone(), e.to_string()));
-                return BatchRenameOutcome { renamed, failed };
+                failed.push((row.old_file_name.clone(), e));
+                return BatchRenameOutcome {
+                    renamed,
+                    failed,
+                    stranded,
+                };
             }
         }
     }
 
+    let mut finalized_inputs = Vec::with_capacity(staged.len());
     for st in staged {
-        match LibraryManager::rename_book_item(
-            &st.temp_item.path,
-            &st.row.new_file_name,
-            Some(cache_dir),
-            parser,
-        ) {
-            Ok(item) => renamed.push((st.row.path.clone(), item)),
+        match raw_rename_fn(&st.temp_path, &st.row.new_file_name) {
+            Ok(final_path) => {
+                finalized_inputs.push((st.row, st.file_size, st.modified_time, final_path));
+            }
             Err(e) => {
-                // 最終名への変更に失敗した場合は可能な限り元名に戻す
-                let _ = LibraryManager::rename_book_item(
-                    &st.temp_item.path,
-                    &st.row.old_file_name,
-                    Some(cache_dir),
-                    parser,
-                );
-                failed.push((st.row.old_file_name.clone(), e.to_string()));
+                // 最終名への変更に失敗した場合は可能な限り元名に戻し、戻せない一時ファイルは報告する
+                match raw_rename_fn(&st.temp_path, &st.row.old_file_name) {
+                    Ok(_) => failed.push((st.row.old_file_name.clone(), e)),
+                    Err(rollback_err) => {
+                        let temp_name = st
+                            .temp_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        stranded.push(st.temp_path);
+                        failed.push((
+                            st.row.old_file_name.clone(),
+                            format!(
+                                "{e} (rollback failed, temp file remains as {temp_name}: {rollback_err})"
+                            ),
+                        ));
+                    }
+                }
             }
         }
     }
+    if !finalized_inputs.is_empty() {
+        renamed.extend(finalize_fn(finalized_inputs));
+    }
 
-    BatchRenameOutcome { renamed, failed }
+    BatchRenameOutcome {
+        renamed,
+        failed,
+        stranded,
+    }
 }
 
 #[cfg(test)]
@@ -624,5 +876,169 @@ mod tests {
         assert_eq!(std::fs::read(&p_a).unwrap(), b"content-a");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_phase_rename_reports_stranded_temp_when_second_phase_rollback_fails() {
+        let preview = BatchRenamePreview {
+            rows: vec![
+                BatchRenamePreviewRow {
+                    path: PathBuf::from("dir/a.zip"),
+                    old_file_name: "a.zip".into(),
+                    new_file_name: "b.zip".into(),
+                    extension: ".zip".into(),
+                    changed: true,
+                    error: None,
+                },
+                BatchRenamePreviewRow {
+                    path: PathBuf::from("dir/b.zip"),
+                    old_file_name: "b.zip".into(),
+                    new_file_name: "c.zip".into(),
+                    extension: ".zip".into(),
+                    changed: true,
+                    error: None,
+                },
+            ],
+            changed_count: 2,
+            error_count: 0,
+        };
+
+        let outcome = apply_batch_rename_with(&preview, |from, new_name| {
+            let from_name = from
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if from_name.starts_with(".__mv_batch_") && new_name == "c.zip" {
+                return Err("target locked".into());
+            }
+            if from_name.starts_with(".__mv_batch_")
+                && new_name == "b.zip"
+                && from_name.ends_with("_1.mvtmp")
+            {
+                return Err("original name occupied".into());
+            }
+            let mut item = book(new_name);
+            item.path = PathBuf::from("dir").join(new_name);
+            Ok(item)
+        });
+
+        assert_eq!(outcome.renamed.len(), 1);
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.stranded.len(), 1);
+        let stranded_name = outcome.stranded[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(stranded_name.starts_with(".__mv_batch_"));
+        assert!(stranded_name.ends_with(".mvtmp"));
+        assert!(outcome.failed[0].1.contains(&stranded_name));
+    }
+
+    #[test]
+    fn swap_rename_preserves_distinct_redb_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let books_dir = dir.path().join("books");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&books_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let path_a = books_dir.join("a.zip");
+        let path_b = books_dir.join("b.zip");
+        std::fs::write(&path_a, b"archive-a").unwrap();
+        std::fs::write(&path_b, b"archive-b-longer").unwrap();
+
+        let meta_of = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap();
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (m.len(), mt)
+        };
+        let (sz_a, mt_a) = meta_of(&path_a);
+        let (sz_b, mt_b) = meta_of(&path_b);
+        let key_a = LibraryManager::compute_thumbnail_key("a.zip", sz_a, mt_a);
+        let key_b = LibraryManager::compute_thumbnail_key("b.zip", sz_b, mt_b);
+
+        let folder_hash = LibraryManager::get_folder_hash(&books_dir);
+        let db_path = LibraryManager::get_cache_file_by_hash(&cache_dir, &folder_hash);
+        let store = manga_core::store::get_or_create_redb_store(&db_path).unwrap();
+        store
+            .put_many_with_dhashes(&[
+                manga_core::store::ThumbnailBatchEntry {
+                    key: key_a.clone(),
+                    file_size: sz_a,
+                    modified_time: mt_a,
+                    page_count: 10,
+                    media_type: 0,
+                    data: vec![1, 2, 3],
+                    dhash: Some(0xaaaa),
+                },
+                manga_core::store::ThumbnailBatchEntry {
+                    key: key_b.clone(),
+                    file_size: sz_b,
+                    modified_time: mt_b,
+                    page_count: 20,
+                    media_type: 0,
+                    data: vec![4, 5, 6],
+                    dhash: Some(0xbbbb),
+                },
+            ])
+            .unwrap();
+        drop(store);
+
+        let preview = BatchRenamePreview {
+            rows: vec![
+                BatchRenamePreviewRow {
+                    path: path_a.clone(),
+                    old_file_name: "a.zip".into(),
+                    new_file_name: "b.zip".into(),
+                    extension: ".zip".into(),
+                    changed: true,
+                    error: None,
+                },
+                BatchRenamePreviewRow {
+                    path: path_b.clone(),
+                    old_file_name: "b.zip".into(),
+                    new_file_name: "a.zip".into(),
+                    extension: ".zip".into(),
+                    changed: true,
+                    error: None,
+                },
+            ],
+            changed_count: 2,
+            error_count: 0,
+        };
+
+        let parser = BookNameParser::new(Vec::new());
+        let outcome = apply_batch_rename(&preview, &cache_dir, &parser);
+        assert!(outcome.failed.is_empty());
+        assert!(outcome.stranded.is_empty());
+        assert_eq!(outcome.renamed.len(), 2);
+
+        let renamed_to_b = outcome
+            .renamed
+            .iter()
+            .find(|(old, _)| old == &path_a)
+            .map(|(_, item)| item)
+            .unwrap();
+        let renamed_to_a = outcome
+            .renamed
+            .iter()
+            .find(|(old, _)| old == &path_b)
+            .map(|(_, item)| item)
+            .unwrap();
+        assert_eq!(renamed_to_b.page_count, Some(10));
+        assert_eq!(renamed_to_a.page_count, Some(20));
+
+        let new_key_b = LibraryManager::compute_thumbnail_key("b.zip", sz_a, mt_a);
+        let new_key_a = LibraryManager::compute_thumbnail_key("a.zip", sz_b, mt_b);
+        let store = manga_core::store::get_existing_redb_store(&db_path).unwrap();
+        assert_eq!(store.read_bytes(&new_key_b).unwrap(), vec![1, 2, 3]);
+        assert_eq!(store.read_bytes(&new_key_a).unwrap(), vec![4, 5, 6]);
+        let _ = manga_core::store::clear_cache_stores(&cache_dir);
     }
 }

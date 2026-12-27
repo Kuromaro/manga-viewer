@@ -61,7 +61,7 @@ const META_TABLE: TableDefinition<&str, (u64, u64, u32, u8)> = TableDefinition::
 /// 既存の META_TABLE スキーマを変更せず後方互換性を100%維持したままビジュアル類似検知を実現
 /// 単色無地画像（dHash = None）が毎スキャン時に再デコードされるのを防ぐため、センチネル値 0 を記録する
 const DHASH_TABLE: TableDefinition<&str, u64> = TableDefinition::new("dhash");
-const DHASH_SOLID_SENTINEL: u64 = 0;
+pub(crate) const DHASH_SOLID_SENTINEL: u64 = 0;
 /// 書籍ごとの個別設定・事前解析キャッシュを格納するテーブル (key: thumb_key -> value: TOML bytes [BookSettings])
 const BOOK_SETTINGS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("book_settings");
 
@@ -563,6 +563,20 @@ impl FolderRedbStore {
             let mut dhashes = write_txn.open_table(DHASH_TABLE).map_err(to_io_err)?;
             let mut settings_table = write_txn.open_table(BOOK_SETTINGS_TABLE).map_err(to_io_err)?;
 
+            // スワップ（a↔b）やチェーン（a→b→c）時に未読の old_key を上書き破壊しないよう、
+            // 第1段階で全 old_key を取り出して退避し、第2段階で全 new_key へ書き込む。
+            struct StagedThumbMeta {
+                bytes: Vec<u8>,
+                meta: (u64, u64, u32, u8),
+                dhash: Option<u64>,
+            }
+            struct StagedAlias {
+                old_key: String,
+                new_key: String,
+                thumb_meta: Option<StagedThumbMeta>,
+                settings: Option<Vec<u8>>,
+            }
+            let mut staged = Vec::with_capacity(pairs.len());
             for (old_key, new_key) in pairs {
                 if old_key == new_key {
                     continue;
@@ -584,12 +598,35 @@ impl FolderRedbStore {
                     .map_err(to_io_err)?
                     .map(|g| g.value().to_vec());
 
+                let thumb_meta = match (data_opt, meta_opt) {
+                    (Some(bytes), Some(meta_val)) => Some(StagedThumbMeta {
+                        bytes,
+                        meta: meta_val,
+                        dhash: dhash_opt,
+                    }),
+                    _ => None,
+                };
+                staged.push(StagedAlias {
+                    old_key: old_key.clone(),
+                    new_key: new_key.clone(),
+                    thumb_meta,
+                    settings: settings_opt,
+                });
+            }
+
+            for item in staged {
                 let mut moved_any = false;
-                if let (Some(bytes), Some(meta_val)) = (data_opt, meta_opt) {
+                if let Some(StagedThumbMeta {
+                    bytes,
+                    meta: meta_val,
+                    dhash: dhash_opt,
+                }) = item.thumb_meta
+                {
                     thumbs
-                        .insert(new_key.as_str(), bytes.as_slice())
+                        .insert(item.new_key.as_str(), bytes.as_slice())
                         .map_err(to_io_err)?;
-                    meta.insert(new_key.as_str(), meta_val).map_err(to_io_err)?;
+                    meta.insert(item.new_key.as_str(), meta_val)
+                        .map_err(to_io_err)?;
                     let resolved_dhash = match dhash_opt {
                         Some(DHASH_SOLID_SENTINEL) => None,
                         Some(h) => Some(h),
@@ -598,7 +635,7 @@ impl FolderRedbStore {
                     };
                     dhashes
                         .insert(
-                            new_key.as_str(),
+                            item.new_key.as_str(),
                             resolved_dhash.unwrap_or(DHASH_SOLID_SENTINEL),
                         )
                         .map_err(to_io_err)?;
@@ -610,22 +647,22 @@ impl FolderRedbStore {
                         cover_dhash: resolved_dhash,
                         dhash_checked: true,
                     };
-                    moved_entries.push((old_key.clone(), new_key.clone(), cached));
+                    moved_entries.push((item.old_key.clone(), item.new_key.clone(), cached));
                     moved_any = true;
                 } else {
                     // 片側欠損時は旧キーの幽霊エントリを self.entries からも除去 (MV-067)
-                    removed_old_only.push(old_key.clone());
+                    removed_old_only.push(item.old_key.clone());
                 }
 
-                if let Some(settings_bytes) = settings_opt {
+                if let Some(settings_bytes) = item.settings {
                     settings_table
-                        .insert(new_key.as_str(), settings_bytes.as_slice())
+                        .insert(item.new_key.as_str(), settings_bytes.as_slice())
                         .map_err(to_io_err)?;
                     moved_any = true;
                 }
 
                 if moved_any {
-                    moved_keys.push(new_key.clone());
+                    moved_keys.push(item.new_key);
                 }
             }
         }
@@ -636,8 +673,11 @@ impl FolderRedbStore {
             for old_key in &removed_old_only {
                 map.remove(old_key);
             }
-            for (old_key, new_key, cached) in &moved_entries {
+            // スワップ・チェーン時に挿入済み new_key を後続 remove で消さないよう 2 段階で更新する
+            for (old_key, _, _) in &moved_entries {
                 map.remove(old_key);
+            }
+            for (_, new_key, cached) in &moved_entries {
                 map.insert(new_key.clone(), *cached);
             }
         }
@@ -989,7 +1029,72 @@ pub fn get_or_create_redb_store(db_path: &Path) -> CoreResult<Arc<FolderRedbStor
     Ok(store)
 }
 
-/// 指定された .redb ファイルをオンメモリレジストリから解放し、ディスクからも削除する
+fn has_live_weak_store(key: &Path) -> bool {
+    let Some(weak_reg) = REDB_WEAK_STORES.get() else {
+        return false;
+    };
+    weak_reg
+        .read()
+        .ok()
+        .and_then(|wmap| wmap.get(key).map(|w| w.strong_count() > 0))
+        .unwrap_or(false)
+}
+
+fn remove_dead_weak_store(key: &Path) {
+    if let Some(weak_reg) = REDB_WEAK_STORES.get() {
+        if let Ok(mut wmap) = weak_reg.write() {
+            if wmap.get(key).is_some_and(|w| w.strong_count() == 0) {
+                wmap.remove(key);
+            }
+        }
+    }
+}
+
+/// 呼び出し元が既に `path_open_lock` を保持した状態で、空判定・残存参照確認・レジストリ解除・削除を原子的に行う。
+fn remove_redb_store_if_empty_locked(key: &Path, store: Arc<FolderRedbStore>) -> bool {
+    let is_empty = {
+        let _write_guard = store.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let empty = store.is_empty();
+        if !empty {
+            return false;
+        }
+        // `write_lock` 保持中に強参照レジストリから外すことで、書き込みと削除の TOCTOU 競合を防ぐ
+        if let Some(registry) = REDB_STORES.get() {
+            if let Ok(mut reg) = registry.write() {
+                reg.remove(key);
+            }
+        }
+        empty
+    };
+    let _ = is_empty;
+    let real_path = store.db_path.clone();
+    // 呼び出し元の `store` 以外に保持者がいる場合は `REDB_WEAK_STORES` を維持して `DatabaseAlreadyOpen` を防ぐ
+    if Arc::strong_count(&store) > 1 {
+        drop(store);
+        return false;
+    }
+    drop(store);
+    if has_live_weak_store(key) {
+        return false;
+    }
+    if real_path.exists() && fs::remove_file(&real_path).is_err() {
+        return false;
+    }
+    remove_dead_weak_store(key);
+    true
+}
+
+/// ストアが空かつ他スレッドからの参照が残っていない場合のみ、レジストリ解除と DB ファイル削除を原子的に行う。
+/// 他スレッドが `Arc<FolderRedbStore>` を保持している場合は `REDB_WEAK_STORES` を維持して二重オープンを防ぐ。
+pub fn remove_redb_store_if_empty(db_path: &Path, store: Arc<FolderRedbStore>) -> bool {
+    let key = normalize_store_key(db_path);
+    let path_lock = get_path_open_lock(&key);
+    let _open_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
+    remove_redb_store_if_empty_locked(&key, store)
+}
+
+/// 指定された .redb ファイルをオンメモリレジストリから解放し、ディスクからも削除する。
+/// 他スレッドが `Arc<FolderRedbStore>` を保持中の場合は `REDB_WEAK_STORES` と DB ファイルを維持して `DatabaseAlreadyOpen` を防ぐ。
 pub fn remove_redb_file(db_path: &Path) {
     let key = normalize_store_key(db_path);
     let path_lock = get_path_open_lock(&key);
@@ -999,17 +1104,17 @@ pub fn remove_redb_file(db_path: &Path) {
             reg.remove(&key);
         }
     }
-    if let Some(weak_reg) = REDB_WEAK_STORES.get() {
-        if let Ok(mut wmap) = weak_reg.write() {
-            wmap.remove(&key);
-        }
+    if has_live_weak_store(&key) {
+        return;
     }
-    if db_path.exists() {
-        let _ = fs::remove_file(db_path);
+    if db_path.exists() && fs::remove_file(db_path).is_err() {
+        return;
     }
+    remove_dead_weak_store(&key);
 }
 
-/// キャッシュディレクトリ内の全 redb ファイルをレジストリ（強参照・弱参照とも）からアンロードする
+/// キャッシュディレクトリ内の全 redb ファイルをレジストリからアンロードする。
+/// 他スレッドが保持中の `Weak<FolderRedbStore>` は残して二重オープン (`DatabaseAlreadyOpen`) を防ぐ。
 pub fn clear_cache_stores(cache_dir: &Path) -> CoreResult<()> {
     let norm_cache = normalize_store_key(cache_dir);
     let registry = REDB_STORES.get_or_init(|| RwLock::new(StoreRegistry::new(MAX_OPEN_REDB_STORES)));
@@ -1022,7 +1127,7 @@ pub fn clear_cache_stores(cache_dir: &Path) -> CoreResult<()> {
     drop(reg);
     if let Some(weak_reg) = REDB_WEAK_STORES.get() {
         if let Ok(mut wmap) = weak_reg.write() {
-            wmap.retain(|k, _| !k.starts_with(&norm_cache));
+            wmap.retain(|k, w| !k.starts_with(&norm_cache) || w.strong_count() > 0);
         }
     }
     Ok(())
@@ -1061,24 +1166,8 @@ pub fn remove_keys_by_folder_hash_in_cache(
     for (p, store) in targets {
         let path_lock = get_path_open_lock(&p);
         let _guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let real_path = store.db_path.clone();
         let _ = store.remove_many(keys);
-        if store.is_empty() {
-            drop(store);
-            if let Some(registry) = REDB_STORES.get() {
-                if let Ok(mut reg) = registry.write() {
-                    reg.remove(&p);
-                }
-            }
-            if let Some(weak_reg) = REDB_WEAK_STORES.get() {
-                if let Ok(mut wmap) = weak_reg.write() {
-                    wmap.remove(&p);
-                }
-            }
-            if real_path.exists() {
-                let _ = fs::remove_file(&real_path);
-            }
-        }
+        remove_redb_store_if_empty_locked(&p, store);
     }
 }
 
@@ -1460,5 +1549,124 @@ mod tests {
         let reacquired = get_existing_redb_store(&first_path).unwrap();
         assert!(Arc::ptr_eq(&first_store, &reacquired));
         let _ = clear_cache_stores(dir.path());
+    }
+
+    #[test]
+    fn remove_and_clear_preserve_weak_ref_while_store_is_still_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("held.redb");
+        let held = get_or_create_redb_store(&db_path).unwrap();
+
+        // 別スレッド等が Arc を保持している間は remove_redb_file / clear_cache_stores でも弱参照が維持される
+        remove_redb_file(&db_path);
+        assert!(db_path.exists());
+        let via_get = get_or_create_redb_store(&db_path).unwrap();
+        assert!(Arc::ptr_eq(&held, &via_get));
+        drop(via_get);
+
+        clear_cache_stores(dir.path()).unwrap();
+        let via_existing = get_existing_redb_store(&db_path).unwrap();
+        assert!(Arc::ptr_eq(&held, &via_existing));
+        drop(via_existing);
+
+        // 別保持者がいる間の remove_redb_store_if_empty は削除を見送る
+        let held_clone = Arc::clone(&held);
+        assert!(!remove_redb_store_if_empty(&db_path, held));
+        assert!(db_path.exists());
+
+        // 最後の保持者が呼べば原子的に削除される
+        assert!(remove_redb_store_if_empty(&db_path, held_clone));
+        assert!(!db_path.exists());
+    }
+
+    #[test]
+    fn alias_many_handles_swap_and_chain_without_data_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("alias_swap.redb");
+        let store = FolderRedbStore::open(&db_path).unwrap();
+
+        let bytes_a = vec![10u8, 20, 30];
+        let bytes_b = vec![40u8, 50, 60];
+        let bytes_c = vec![70u8, 80, 90];
+        store
+            .put_many_with_dhashes(&[
+                ThumbnailBatchEntry {
+                    key: "a".into(),
+                    file_size: 100,
+                    modified_time: 1,
+                    page_count: 11,
+                    media_type: 0,
+                    data: bytes_a.clone(),
+                    dhash: Some(0x1111),
+                },
+                ThumbnailBatchEntry {
+                    key: "b".into(),
+                    file_size: 200,
+                    modified_time: 2,
+                    page_count: 22,
+                    media_type: 0,
+                    data: bytes_b.clone(),
+                    dhash: Some(0x2222),
+                },
+                ThumbnailBatchEntry {
+                    key: "c".into(),
+                    file_size: 300,
+                    modified_time: 3,
+                    page_count: 33,
+                    media_type: 0,
+                    data: bytes_c.clone(),
+                    dhash: Some(0x3333),
+                },
+            ])
+            .unwrap();
+        store
+            .set_book_settings(
+                "a",
+                &crate::store::BookSettings {
+                    file_size: Some(100),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .set_book_settings(
+                "b",
+                &crate::store::BookSettings {
+                    file_size: Some(200),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // スワップ: a <-> b
+        let moved = store
+            .alias_many(&[("a".into(), "b".into()), ("b".into(), "a".into())])
+            .unwrap();
+        assert_eq!(moved.len(), 2);
+        assert_eq!(store.read_bytes("a").unwrap(), bytes_b);
+        assert_eq!(store.read_bytes("b").unwrap(), bytes_a);
+        assert_eq!(store.get_meta("a").unwrap().page_count, 22);
+        assert_eq!(store.get_meta("b").unwrap().page_count, 11);
+        assert_eq!(store.get_meta("a").unwrap().cover_dhash, Some(0x2222));
+        assert_eq!(store.get_meta("b").unwrap().cover_dhash, Some(0x1111));
+        assert_eq!(store.get_book_settings("a").unwrap().file_size, Some(200));
+        assert_eq!(store.get_book_settings("b").unwrap().file_size, Some(100));
+
+        // チェーン: a -> b, b -> c, c -> d
+        let moved_chain = store
+            .alias_many(&[
+                ("a".into(), "b".into()),
+                ("b".into(), "c".into()),
+                ("c".into(), "d".into()),
+            ])
+            .unwrap();
+        assert_eq!(moved_chain.len(), 3);
+        assert!(store.get_meta("a").is_none());
+        assert_eq!(store.read_bytes("b").unwrap(), bytes_b);
+        assert_eq!(store.read_bytes("c").unwrap(), bytes_a);
+        assert_eq!(store.read_bytes("d").unwrap(), bytes_c);
+        assert_eq!(store.get_meta("b").unwrap().page_count, 22);
+        assert_eq!(store.get_meta("c").unwrap().page_count, 11);
+        assert_eq!(store.get_meta("d").unwrap().page_count, 33);
     }
 }
