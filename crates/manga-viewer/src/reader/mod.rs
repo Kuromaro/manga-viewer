@@ -24,7 +24,7 @@ use crate::input_bindings::{
     resolve_wheel_action, ReaderAction,
 };
 use crate::media::animated_player::{AnimatedFrameEvent, AnimatedImagePlayer};
-use crate::media::ugoira_player::{AdvanceOutcome, UgoiraEvent, UgoiraPlayerState};
+use crate::media::ugoira_player::{UgoiraEvent, UgoiraPlayerState};
 use crate::media::wmf_player::{VideoFrameEvent, WmfVideoPlayer};
 use crate::reader::hud::{
     compute_dummy_blank_size, compute_narrow_right_page_frame, compute_paired_spread_sizes,
@@ -38,10 +38,10 @@ use crate::ui::theme::{is_light_rgb, ThemeTokens};
 
 const PREFETCH_AHEAD: usize = 6;
 const PREFETCH_BEHIND: usize = 2;
-const PREFETCH_WORKER_COUNT: usize = 4;
-const PAGE_CACHE_LIMIT: usize = 16;
-/// リーダーのページキャッシュ推定バイト予算上限（256 MiB: 先読み 6+2 枚＋見開き 8 スプレッド分を安全保持）
-const PAGE_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const PREFETCH_WORKER_COUNT: usize = 2;
+const PAGE_CACHE_LIMIT: usize = 12;
+/// リーダーのページキャッシュ推定バイト予算上限（144 MiB: 現在 2 + 先読み 6 + 後方 2 枚＋α を保持しつつ大解像度時の定常圧迫を抑える）
+const PAGE_CACHE_MAX_BYTES: u64 = 144 * 1024 * 1024;
 const HUD_EDGE_ZONE_PX: f32 = 76.0;
 const KEY_REPEAT_THROTTLE_MS: u64 = 85;
 const WHEEL_COOLDOWN_MS: u64 = 75;
@@ -140,6 +140,7 @@ struct PrefetchJob {
 
 struct PrefetchQueueState {
     gen_id: u64,
+    resizer_epoch: u64,
     closed: bool,
     active_targets: HashSet<usize>,
     in_flight: HashSet<(u64, usize)>,
@@ -160,6 +161,7 @@ impl PrefetchQueue {
             state: Arc::new((
                 std::sync::Mutex::new(PrefetchQueueState {
                     gen_id: 0,
+                    resizer_epoch: 0,
                     closed: false,
                     active_targets: HashSet::new(),
                     in_flight: HashSet::new(),
@@ -242,11 +244,35 @@ impl PrefetchQueue {
         self.state.1.notify_all();
     }
 
+    /// 全ワーカースレッドにスレッドローカル `Resizer` 内部バッファの解放を要求する。
+    fn request_resizer_reset(&self) {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.resizer_epoch = guard.resizer_epoch.wrapping_add(1);
+        self.state.1.notify_all();
+    }
+
+    #[cfg(test)]
     fn pop(&self) -> Option<PrefetchJob> {
+        let mut seen = 0u64;
+        self.pop_with_reset(&mut seen, || {})
+    }
+
+    fn pop_with_reset(
+        &self,
+        seen_resizer_epoch: &mut u64,
+        mut on_reset: impl FnMut(),
+    ) -> Option<PrefetchJob> {
         let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if guard.closed {
                 return None;
+            }
+            if *seen_resizer_epoch != guard.resizer_epoch {
+                *seen_resizer_epoch = guard.resizer_epoch;
+                drop(guard);
+                on_reset();
+                guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
             }
             if let Some(job) = guard.current.pop_front().or_else(|| guard.prefetch.pop_front()) {
                 guard.in_flight.insert((job.gen_id, job.page_idx));
@@ -323,6 +349,7 @@ struct OpenBookOutcome {
 struct OpenBookQueueState {
     pending: Option<OpenBookJob>,
     in_flight_path: Option<PathBuf>,
+    resizer_epoch: u64,
     closed: bool,
 }
 
@@ -532,6 +559,7 @@ impl OpenBookQueue {
             std::sync::Mutex::new(OpenBookQueueState {
                 pending: None,
                 in_flight_path: None,
+                resizer_epoch: 0,
                 closed: false,
             }),
             std::sync::Condvar::new(),
@@ -541,7 +569,12 @@ impl OpenBookQueue {
         let handle = std::thread::Builder::new()
             .name("open-book".to_string())
             .spawn(move || {
-                while let Some((job, queue_wait_ms)) = Self::pop_from(&worker_state) {
+                let mut seen_resizer_epoch = 0u64;
+                while let Some((job, queue_wait_ms)) = Self::pop_from(
+                    &worker_state,
+                    &mut seen_resizer_epoch,
+                    crate::image_util::reset_thread_local_resizer,
+                ) {
                     let _in_flight_guard = OpenBookJobGuard(&worker_state);
                     executor(job, queue_wait_ms);
                 }
@@ -556,11 +589,20 @@ impl OpenBookQueue {
 
     fn pop_from(
         state: &(std::sync::Mutex<OpenBookQueueState>, std::sync::Condvar),
+        seen_resizer_epoch: &mut u64,
+        mut on_reset: impl FnMut(),
     ) -> Option<(OpenBookJob, f64)> {
         let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if guard.closed {
                 return None;
+            }
+            if *seen_resizer_epoch != guard.resizer_epoch {
+                *seen_resizer_epoch = guard.resizer_epoch;
+                drop(guard);
+                on_reset();
+                guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
             }
             if let Some(job) = guard.pending.take() {
                 let wait_ms = job.enqueued_at.elapsed().as_secs_f64() * 1000.0;
@@ -629,6 +671,13 @@ impl OpenBookQueue {
         }
     }
 
+    /// ワーカースレッドにスレッドローカル `Resizer` 内部バッファの解放を要求する。
+    fn request_resizer_reset(&self) {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.resizer_epoch = guard.resizer_epoch.wrapping_add(1);
+        self.state.1.notify_all();
+    }
+
     /// キューを閉じて待機ジョブを解放し、ワーカースレッドを終了させる（非ブロッキング）。
     fn close(&self) {
         let dropped = {
@@ -653,6 +702,24 @@ impl Drop for OpenBookQueue {
     }
 }
 
+/// ページキャッシュ退避時の優先順位キー（小さいほど優先保持）。
+/// `loader.rs` の先読み順序と一致させることで、先読み完了直後のページが範囲外の古い履歴より先に追い出されるのを防ぐ。
+/// 0: 現在表示中ページ（保護）
+/// 1: 前方先読み範囲（`max_p + 1 ..= max_p + PREFETCH_AHEAD`）
+/// 2: 後方保持範囲（`min_p - PREFETCH_BEHIND .. min_p`）
+/// 3: 上記以外の過去/遠方履歴
+fn cache_retention_key(p: usize, protected: &[usize], min_p: usize, max_p: usize) -> (u8, usize) {
+    if protected.contains(&p) {
+        (0, 0)
+    } else if p > max_p && p - max_p <= PREFETCH_AHEAD {
+        (1, p - max_p)
+    } else if p < min_p && min_p - p <= PREFETCH_BEHIND {
+        (2, min_p - p)
+    } else {
+        (3, p.abs_diff(min_p).min(p.abs_diff(max_p)))
+    }
+}
+
 fn retain_page_cache_by_distance(
     cache: &mut HashMap<usize, VisualFrame>,
     gc: &TextureGcQueue,
@@ -661,9 +728,10 @@ fn retain_page_cache_by_distance(
     anchor: usize,
     protected: &[usize],
 ) {
+    let min_p = protected.iter().copied().min().unwrap_or(anchor);
+    let max_p = protected.iter().copied().max().unwrap_or(anchor);
     let mut keys: Vec<usize> = cache.keys().copied().collect();
-    // 現在表示中のページを先頭に保護し、それ以外はアンカーからの距離順で保持判定する
-    keys.sort_by_key(|&p| (!protected.contains(&p), p.abs_diff(anchor)));
+    keys.sort_by_key(|&p| cache_retention_key(p, protected, min_p, max_p));
 
     let mut kept_count = 0usize;
     let mut kept_bytes = 0u64;
@@ -752,7 +820,6 @@ pub struct ReaderView {
     // うごイラ再生状態
     ugoira_state: Option<UgoiraPlayerState>,
     ugoira_tx: flume::Sender<UgoiraEvent>,
-    ugoira_anim_gen: Arc<AtomicU64>,
 
     // 動画再生状態
     video_player: Option<WmfVideoPlayer>,
@@ -835,7 +902,6 @@ impl ReaderView {
         let generation = Arc::new(AtomicU64::new(0));
         let open_req_gen = Arc::new(AtomicU64::new(0));
         let open_book_queue = OpenBookQueue::spawn(Arc::clone(&open_req_gen), open_tx);
-        let ugoira_anim_gen = Arc::new(AtomicU64::new(0));
         let cursor_hide_deadline = Arc::new(Mutex::new(None));
         let cursor_hide_running = Arc::new(AtomicBool::new(false));
         let resize_debounce_gen = Arc::new(AtomicU64::new(0));
@@ -847,7 +913,11 @@ impl ReaderView {
             let gen_ref = Arc::clone(&generation);
             let tx = page_tx.clone();
             std::thread::spawn(move || {
-                while let Some(job) = queue.pop() {
+                let mut seen_resizer_epoch = 0u64;
+                while let Some(job) = queue.pop_with_reset(
+                    &mut seen_resizer_epoch,
+                    crate::image_util::reset_thread_local_resizer,
+                ) {
                     let _in_flight_guard = PrefetchJobGuard {
                         queue: &queue,
                         gen_id: job.gen_id,
@@ -999,10 +1069,10 @@ impl ReaderView {
         })
         .detach();
 
-        // うごイラフレーム逐次受信タスク（バッチ取り込み＋ストリーミング再生起動/自動復帰）
+        // うごイラフレーム受信タスク（最新 1 フレームのみ保持して GPU 共有リングの再利用を促進）
         cx.spawn(async move |this, cx| {
             while let Ok(first_ev) = ugoira_rx.recv_async().await {
-                let mut batch = Vec::with_capacity(16);
+                let mut batch = Vec::with_capacity(8);
                 batch.push(first_ev);
                 while batch.len() < 32 {
                     match ugoira_rx.try_recv() {
@@ -1014,30 +1084,43 @@ impl ReaderView {
                 let ok = this
                     .update(cx, |view, cx| {
                         let mut needs_notify = false;
+                        let mut latest_frame: Option<(u64, usize, VisualFrame, usize, bool, bool)> =
+                            None;
 
                         for ev in batch {
                             match ev {
-                                UgoiraEvent::FrameReady {
+                                UgoiraEvent::Frame {
                                     generation,
                                     index,
                                     image,
+                                    decoded_count,
+                                    is_complete,
+                                    is_buffering,
+                                } => {
+                                    if let Some((_, _, prev_img, _, _, _)) = latest_frame.replace((
+                                        generation,
+                                        index,
+                                        image,
+                                        decoded_count,
+                                        is_complete,
+                                        is_buffering,
+                                    )) {
+                                        prev_img.retire(&view.gc);
+                                    }
+                                }
+                                UgoiraEvent::Status {
+                                    generation,
+                                    decoded_count,
+                                    is_complete,
+                                    is_buffering,
                                 } => {
                                     if let Some(state) = &mut view.ugoira_state {
                                         if state.generation == generation {
-                                            if state.insert_frame(index, image, &view.gc) {
-                                                needs_notify = true;
-                                            }
-                                        } else {
-                                            image.retire(&view.gc);
-                                        }
-                                    } else {
-                                        image.retire(&view.gc);
-                                    }
-                                }
-                                UgoiraEvent::Completed { generation } => {
-                                    if let Some(state) = &mut view.ugoira_state {
-                                        if state.generation == generation {
-                                            state.mark_completed();
+                                            state.apply_status(
+                                                decoded_count,
+                                                is_complete,
+                                                is_buffering,
+                                            );
                                             needs_notify = true;
                                         }
                                     }
@@ -1065,31 +1148,35 @@ impl ReaderView {
                             }
                         }
 
-                        let mut loop_delay_to_start: Option<Duration> = None;
-                        if let Some(state) = &mut view.ugoira_state {
-                            if state.should_start_initial_loop() {
-                                if let Some(delay) = state.current_delay() {
-                                    state.loop_running = true;
-                                    loop_delay_to_start = Some(delay);
-                                }
-                            } else if state.can_resume_from_buffering()
-                                || (state.is_buffering && state.is_complete)
-                            {
-                                if let AdvanceOutcome::Advanced(next_delay) =
-                                    state.advance_if_ready()
-                                {
-                                    state.loop_running = true;
+                        if let Some((
+                            generation,
+                            index,
+                            image,
+                            decoded_count,
+                            is_complete,
+                            is_buffering,
+                        )) = latest_frame
+                        {
+                            if let Some(state) = &mut view.ugoira_state {
+                                if state.generation == generation {
+                                    state.apply_frame(
+                                        index,
+                                        image,
+                                        decoded_count,
+                                        is_complete,
+                                        is_buffering,
+                                        &view.gc,
+                                    );
+                                    state.set_paused((view.hooks.is_own_window_minimized)());
                                     needs_notify = true;
-                                    loop_delay_to_start = Some(next_delay);
-                                } else if !state.is_buffering {
-                                    needs_notify = true;
+                                } else {
+                                    image.retire(&view.gc);
                                 }
+                            } else {
+                                image.retire(&view.gc);
                             }
                         }
 
-                        if let Some(delay) = loop_delay_to_start {
-                            view.start_ugoira_animation_loop(delay, cx);
-                        }
                         if needs_notify {
                             cx.notify();
                         }
@@ -1384,7 +1471,6 @@ impl ReaderView {
             dimension_scan_cancel: None,
             ugoira_state: None,
             ugoira_tx,
-            ugoira_anim_gen,
             video_player: None,
             video_gen: 0,
             video_frame: None,
@@ -1547,10 +1633,12 @@ impl ReaderView {
             self.book_path = Some(path.clone());
             self.status_message = Some(i18n::t().reader_opening_book.to_string());
         } else {
-            // 新本オープン中は旧本の待機中先読み・寸法スキャン・前付け判定を即キャンセルして I/O 競合を抑える
+            // 新本オープン中は旧本の待機中先読み・寸法スキャン・前付け判定を即キャンセルして I/O 競合を抑え、
+            // 待機先読みワーカーの保持するリサイザ内部バッファも先に解放する
             for dropped in self.prefetch_queue.clear_pending_only() {
                 self.loading_pages.remove(&dropped);
             }
+            self.prefetch_queue.request_resizer_reset();
             if let Some(cancel) = self.dimension_scan_cancel.take() {
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -1659,21 +1747,38 @@ impl ReaderView {
             .as_ref()
             .is_some_and(UgoiraPlayerState::has_stale_gpu_frame);
         if ugoira_stale {
-            if let Some(archive) = self.archive.clone() {
-                if let Some(meta) = archive.ugoira_metadata().cloned() {
-                    let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-                    self.stop_ugoira();
-                    let ugoira_box = self.current_stage_target_box();
-                    self.ugoira_state = Some(UgoiraPlayerState::new_loading(
-                        gen_id,
-                        archive,
-                        meta,
-                        ugoira_box,
-                        self.ugoira_tx.clone(),
-                    ));
-                }
+            self.restart_ugoira_player();
+        }
+    }
+
+    fn restart_ugoira_player(&mut self) {
+        if let Some(archive) = self.archive.clone() {
+            if let Some(meta) = archive.ugoira_metadata().cloned() {
+                let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                self.stop_ugoira();
+                let ugoira_box = self.current_stage_target_box();
+                self.ugoira_state = Some(UgoiraPlayerState::new_loading(
+                    gen_id,
+                    archive,
+                    meta,
+                    ugoira_box,
+                    self.ugoira_tx.clone(),
+                ));
             }
         }
+    }
+
+    fn restart_ugoira_if_resized(&mut self) -> bool {
+        let target_box = self.current_stage_target_box();
+        let needs_restart = self
+            .ugoira_state
+            .as_ref()
+            .is_some_and(|st| st.needs_resize_restart(target_box));
+        if needs_restart {
+            self.restart_ugoira_player();
+            return true;
+        }
+        false
     }
 
     pub fn close_book(&mut self) {
@@ -1683,11 +1788,14 @@ impl ReaderView {
         self.is_opening_book = false;
         self.opening_path = None;
         self.release_active_resources(false);
+        #[cfg(windows)]
+        crate::media::gpu_context::GpuMediaContext::release();
         self.book_path = None;
         #[cfg(feature = "perf-log")]
         {
             crate::platform::perf_log::set_view(1);
             crate::platform::perf_log::record_event("book_close", "{}");
+            self.record_mem_diag("book_close");
         }
     }
 
@@ -1698,12 +1806,35 @@ impl ReaderView {
         self.is_opening_book = false;
         self.opening_path = None;
         self.release_active_resources(true);
+        #[cfg(windows)]
+        crate::media::gpu_context::GpuMediaContext::release();
         self.book_path = None;
         #[cfg(feature = "perf-log")]
         {
             crate::platform::perf_log::set_view(1);
             crate::platform::perf_log::record_event("book_close", "{\"sync\":true}");
+            self.record_mem_diag("book_close_sync");
         }
+    }
+
+    #[cfg(feature = "perf-log")]
+    fn record_mem_diag(&self, stage: &str) {
+        let (strong_stores, alive_weak, pending_cnt, pending_bytes, pending_cap) =
+            manga_core::store::store_registry_stats();
+        #[cfg(windows)]
+        let gpu_init = crate::media::gpu_context::GpuMediaContext::is_initialized();
+        #[cfg(not(windows))]
+        let gpu_init = false;
+        let detail = format!(
+            "{{\"stage\":\"{stage}\",\"page_cache_cap\":{},\"dims_cap\":{},\"has_archive\":{},\"has_ugoira\":{},\"has_video\":{},\"has_anim\":{},\"stores\":{strong_stores},\"weak_stores\":{alive_weak},\"pending_thumbs\":{pending_cnt},\"pending_bytes\":{pending_bytes},\"pending_cap\":{pending_cap},\"gpu_ctx\":{gpu_init}}}",
+            self.page_cache.capacity(),
+            self.dimensions.capacity(),
+            self.archive.is_some(),
+            self.ugoira_state.is_some(),
+            self.video_player.is_some(),
+            self.animated_player.is_some(),
+        );
+        crate::platform::perf_log::record_event("mem_diag", &detail);
     }
 
     fn release_active_resources(&mut self, wait_archive: bool) {
@@ -1753,10 +1884,11 @@ impl ReaderView {
         self.scrubber_hovered = false;
         self.is_scrubbing = false;
         self.scrubber_bounds = None;
+        self.open_book_queue.request_resizer_reset();
+        self.prefetch_queue.request_resizer_reset();
     }
 
     fn stop_ugoira(&mut self) {
-        self.ugoira_anim_gen.fetch_add(1, Ordering::SeqCst);
         if let Some(mut st) = self.ugoira_state.take() {
             st.stop(&self.gc);
         }
@@ -1989,49 +2121,6 @@ impl ReaderView {
         needs_notify
     }
 
-    fn start_ugoira_animation_loop(&self, initial_delay: Duration, cx: &mut Context<Self>) {
-        let anim_gen = self.ugoira_anim_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let anim_gen_ref = Arc::clone(&self.ugoira_anim_gen);
-
-        cx.spawn(async move |this, cx| {
-            let mut wait_delay = initial_delay;
-            loop {
-                cx.background_executor().timer(wait_delay).await;
-                let minimized = this
-                    .read_with(cx, |v, _| (v.hooks.is_own_window_minimized)())
-                    .unwrap_or(false);
-                let next_delay_opt = this
-                    .update(cx, |view, cx| {
-                        if anim_gen_ref.load(Ordering::SeqCst) != anim_gen {
-                            return None;
-                        }
-                        if minimized {
-                            return Some(Duration::from_millis(250));
-                        }
-                        let st = view.ugoira_state.as_mut()?;
-                        match st.advance_if_ready() {
-                            AdvanceOutcome::Advanced(delay) => {
-                                cx.notify();
-                                Some(delay)
-                            }
-                            AdvanceOutcome::Buffering | AdvanceOutcome::Stopped => {
-                                cx.notify();
-                                None
-                            }
-                        }
-                    })
-                    .ok()
-                    .flatten();
-
-                let Some(next_delay) = next_delay_opt else {
-                    break;
-                };
-                wait_delay = next_delay;
-            }
-        })
-        .detach();
-    }
-
     #[inline]
     fn report_page_cache_perf(&self) {
         #[cfg(feature = "perf-log")]
@@ -2145,11 +2234,15 @@ impl ReaderView {
         }
         let was_zero = self.stage_phys_size == (0, 0);
         self.stage_phys_size = new_phys;
-        if self.archive.is_none() || self.ugoira_state.is_some() {
+        if self.archive.is_none() {
             return;
         }
         if was_zero {
-            self.sync_media_or_prefetch();
+            if self.ugoira_state.is_some() {
+                self.restart_ugoira_if_resized();
+            } else {
+                self.sync_media_or_prefetch();
+            }
             return;
         }
         let req_gen = self.resize_debounce_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2162,7 +2255,14 @@ impl ReaderView {
                 return;
             }
             let _ = this.update(cx, |view, cx| {
-                if view.archive.is_some() && view.ugoira_state.is_none() {
+                if view.archive.is_none() {
+                    return;
+                }
+                if view.ugoira_state.is_some() {
+                    if view.restart_ugoira_if_resized() {
+                        cx.notify();
+                    }
+                } else {
                     view.sync_media_or_prefetch();
                     cx.notify();
                 }
@@ -2825,6 +2925,9 @@ impl Render for ReaderView {
         if let Some(player) = &self.animated_player {
             player.set_paused((self.hooks.is_own_window_minimized)());
         }
+        if let Some(st) = &self.ugoira_state {
+            st.set_paused((self.hooks.is_own_window_minimized)());
+        }
 
         div()
             .id("reader-root")
@@ -3124,6 +3227,40 @@ mod tests {
     }
 
     #[test]
+    fn retain_page_cache_prefers_forward_prefetch_over_old_history() {
+        let gc = TextureGcQueue::new();
+        let mut cache = HashMap::new();
+        // 0..=12 の 13 枚、現在スプレッド [5, 6]、上限 12 枚なら最古の 0 を退避して前方先読み末尾 12 を残す
+        for p in 0..=12 {
+            cache.insert(p, dummy_visual(100, 100));
+        }
+
+        retain_page_cache_by_distance(&mut cache, &gc, 12, u64::MAX, 5, &[5, 6]);
+        assert_eq!(cache.len(), 12);
+        assert!(!cache.contains_key(&0));
+        assert!(cache.contains_key(&12));
+        assert!(cache.contains_key(&4));
+        assert!(cache.contains_key(&3));
+        assert_eq!(gc.pending_len(), 1);
+
+        // バイト予算超過時も、範囲外履歴(2, 3)より前方先読み(7, 12)と後方保持(4)を優先する
+        let gc2 = TextureGcQueue::new();
+        let mut cache2 = HashMap::new();
+        for p in [2, 3, 4, 5, 6, 7, 12] {
+            cache2.insert(p, dummy_visual(100, 100));
+        }
+        // 40,000 bytes/枚 × 5 枚 = 200,000 bytes
+        retain_page_cache_by_distance(&mut cache2, &gc2, 12, 200_000, 5, &[5, 6]);
+        assert_eq!(cache2.len(), 5);
+        for kept in [4, 5, 6, 7, 12] {
+            assert!(cache2.contains_key(&kept), "page {kept} should be kept");
+        }
+        assert!(!cache2.contains_key(&2));
+        assert!(!cache2.contains_key(&3));
+        assert_eq!(gc2.pending_len(), 2);
+    }
+
+    #[test]
     fn prefetch_queue_prioritizes_current_promotes_waiting_and_purges_stale_jobs() {
         use std::collections::HashSet;
         use std::sync::Arc;
@@ -3209,6 +3346,32 @@ mod tests {
         queue.close();
         assert!(handle.join().unwrap());
         assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn prefetch_queue_request_resizer_reset_wakes_worker_and_runs_callback() {
+        let queue = super::PrefetchQueue::new();
+        let worker_queue = queue.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (reset_tx, reset_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let mut seen = 0u64;
+            let res = worker_queue.pop_with_reset(&mut seen, || {
+                let _ = reset_tx.send(());
+            });
+            (res.is_none(), seen)
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        queue.request_resizer_reset();
+        reset_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("waiting worker should invoke reset callback");
+        queue.close();
+        let (closed_none, seen) = handle.join().unwrap();
+        assert!(closed_none);
+        assert_eq!(seen, 1);
     }
 
     #[test]
@@ -3636,6 +3799,47 @@ mod tests {
             done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
             "OpenBookQueue の Drop 時にワーカースレッドが終了するべき"
         );
+    }
+
+    #[test]
+    fn open_book_queue_request_resizer_reset_wakes_worker_and_runs_callback() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        let state = Arc::new((
+            Mutex::new(super::OpenBookQueueState {
+                pending: None,
+                in_flight_path: None,
+                resizer_epoch: 0,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (reset_tx, reset_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let mut seen = 0u64;
+            let res = super::OpenBookQueue::pop_from(&worker_state, &mut seen, || {
+                let _ = reset_tx.send(());
+            });
+            (res.is_none(), seen)
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let queue = super::OpenBookQueue {
+            state,
+            worker: None,
+        };
+        queue.request_resizer_reset();
+        reset_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiting open-book worker should invoke reset callback");
+        queue.close();
+        let (closed_none, seen) = handle.join().unwrap();
+        assert!(closed_none);
+        assert_eq!(seen, 1);
     }
 
     #[test]

@@ -307,6 +307,27 @@ impl ShelfView {
         if let Some(stop) = self.watcher_stop.take() {
             stop.store(true, Ordering::SeqCst);
         }
+        #[cfg(feature = "perf-log")]
+        self.record_mem_diag("shelf_shutdown");
+    }
+
+    #[cfg(feature = "perf-log")]
+    pub(super) fn record_mem_diag(&self, stage: &str) {
+        let (thumb_len, thumb_cap, thumb_order_len) = self.thumbnails.diag_stats();
+        let (strong_stores, alive_weak, pending_cnt, pending_bytes, pending_cap) =
+            manga_core::store::store_registry_stats();
+        #[cfg(windows)]
+        let gpu_init = crate::media::gpu_context::GpuMediaContext::is_initialized();
+        #[cfg(not(windows))]
+        let gpu_init = false;
+        let detail = format!(
+            "{{\"stage\":\"{stage}\",\"books_len\":{},\"books_cap\":{},\"idx_cap\":{},\"filtered_cap\":{},\"thumb_len\":{thumb_len},\"thumb_cap\":{thumb_cap},\"thumb_order_len\":{thumb_order_len},\"stores\":{strong_stores},\"weak_stores\":{alive_weak},\"pending_thumbs\":{pending_cnt},\"pending_bytes\":{pending_bytes},\"pending_cap\":{pending_cap},\"gpu_ctx\":{gpu_init}}}",
+            self.all_books.len(),
+            self.all_books.capacity(),
+            self.book_index_by_path.capacity(),
+            self.filtered_indices.capacity(),
+        );
+        crate::platform::perf_log::record_event("mem_diag", &detail);
     }
 
     pub(super) fn mark_internal_fs_action(&mut self) {

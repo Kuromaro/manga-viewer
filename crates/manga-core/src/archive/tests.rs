@@ -1979,6 +1979,138 @@ fn test_decode_image_bytes_checked_webp_lossy_vp8_alph_and_metadata() {
     }
 }
 
+#[test]
+fn test_decode_webp_with_wpd_uses_rgb_for_opaque_lossy_and_rgba_otherwise() {
+    // 1. 不透明 VP8L (ColorType::Rgb8) -> 4 B/px 直接デコード優先のため ImageRgba8 を維持
+    let rgb_img = image::RgbImage::from_fn(17, 13, |x, y| {
+        image::Rgb([x as u8 * 14, y as u8 * 18, 200])
+    });
+    let mut opaque_vp8l = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut opaque_vp8l)
+        .encode(
+            rgb_img.as_raw(),
+            rgb_img.width(),
+            rgb_img.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    let decoded_vp8l = MangaArchive::decode_webp_with_wpd(&opaque_vp8l)
+        .unwrap()
+        .expect("wpd should decode opaque VP8L via zero-copy RGBA");
+    assert!(
+        matches!(decoded_vp8l, DynamicImage::ImageRgba8(_)),
+        "expected ImageRgba8 for opaque VP8L to avoid 10 B/px copy peak"
+    );
+    assert_eq!(
+        decoded_vp8l.to_rgba8(),
+        image::load_from_memory(&opaque_vp8l).unwrap().to_rgba8()
+    );
+
+    // 2. 不透明 VP8 (lossy) -> ImageRgb8（奇数寸法 37x23 で行コピー・ストライドを検証）
+    const LOSSY_RGB_37X23: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x2a, 0x01, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x20, 0x1e, 0x01, 0x00, 0x00, 0x70, 0x09, 0x00, 0x9d, 0x01, 0x2a, 0x25, 0x00, 0x17, 0x00,
+        0x3e, 0x91, 0x3c, 0x98, 0x49, 0xa5, 0xa3, 0x22, 0x21, 0x2a, 0xb8, 0x0a, 0x00, 0xb0, 0x12,
+        0x09, 0x6c, 0x00, 0x9d, 0x32, 0x84, 0x77, 0x37, 0xa4, 0xfe, 0x33, 0x7b, 0x02, 0x52, 0x7f,
+        0xac, 0xeb, 0x08, 0x94, 0xd7, 0x57, 0xef, 0x2b, 0xbb, 0x20, 0xde, 0x1e, 0xfd, 0xc8, 0x05,
+        0x81, 0xdb, 0xb2, 0xd4, 0x40, 0x96, 0x93, 0xca, 0x1d, 0xa1, 0xa6, 0x59, 0xbd, 0xef, 0x8d,
+        0xb7, 0x03, 0xcc, 0x31, 0xa5, 0x03, 0x7e, 0xe7, 0x59, 0xff, 0x5d, 0xc9, 0xa5, 0x70, 0x00,
+        0xfe, 0xfe, 0x5a, 0x5a, 0xd3, 0x59, 0xb6, 0x97, 0x70, 0x04, 0x0d, 0xd9, 0x5e, 0x51, 0x5d,
+        0x43, 0xe4, 0xf4, 0x69, 0x42, 0x2e, 0x35, 0xa2, 0x26, 0x18, 0xb3, 0x95, 0x9a, 0x18, 0x64,
+        0xe3, 0x63, 0xb9, 0x5f, 0xab, 0xd8, 0xf6, 0x3d, 0x0b, 0x2c, 0x26, 0xf6, 0xe3, 0xa4, 0x00,
+        0xb4, 0x1e, 0xe6, 0x38, 0x34, 0xb9, 0x72, 0x1c, 0x4f, 0xb4, 0x73, 0xff, 0x53, 0xff, 0x45,
+        0xc1, 0xf4, 0x8c, 0xfa, 0x9f, 0xfa, 0x30, 0x71, 0xb6, 0x2d, 0x2d, 0x36, 0xf2, 0x20, 0x91,
+        0xb3, 0xc0, 0x43, 0xca, 0xc9, 0x00, 0xe9, 0x72, 0x0b, 0x0e, 0xa7, 0x11, 0x61, 0x69, 0xeb,
+        0x8d, 0x65, 0x42, 0xd7, 0xb8, 0xae, 0xb2, 0xb7, 0x7e, 0x32, 0xd7, 0x57, 0x57, 0x71, 0x1c,
+        0x82, 0x3c, 0xe1, 0x8b, 0x1a, 0x74, 0xa4, 0x1c, 0x2e, 0xeb, 0x78, 0x10, 0xfe, 0xa8, 0x0c,
+        0x9a, 0x9d, 0xe3, 0x0f, 0xf3, 0xff, 0xe0, 0xdf, 0xb4, 0xb1, 0x85, 0x5d, 0xeb, 0x99, 0xf2,
+        0x9a, 0x8b, 0xb6, 0xf3, 0xcf, 0xa1, 0x3e, 0x5d, 0x09, 0x28, 0x9e, 0x9f, 0xf1, 0x4e, 0xe4,
+        0xbe, 0xbf, 0x43, 0x41, 0x2d, 0xff, 0xc5, 0xf5, 0x15, 0x54, 0x78, 0x8a, 0xd3, 0xb4, 0xbf,
+        0xf7, 0x53, 0xf9, 0xff, 0xc8, 0xcf, 0x32, 0x56, 0x59, 0xa2, 0xff, 0xe2, 0x63, 0xfc, 0x9c,
+        0x99, 0x66, 0xf0, 0xbf, 0xfe, 0x04, 0x55, 0xf5, 0xdf, 0xe6, 0x83, 0xae, 0xbf, 0xa4, 0x9b,
+        0xa5, 0xb2, 0xb6, 0x00, 0x00, 0x00,
+    ];
+    let decoded_vp8_rgb = MangaArchive::decode_webp_with_wpd(LOSSY_RGB_37X23)
+        .unwrap()
+        .expect("wpd should decode opaque VP8 as RGB");
+    assert!(
+        matches!(decoded_vp8_rgb, DynamicImage::ImageRgb8(_)),
+        "expected ImageRgb8 for opaque lossy VP8"
+    );
+    assert_eq!(
+        decoded_vp8_rgb.to_rgba8(),
+        image::load_from_memory(LOSSY_RGB_37X23).unwrap().to_rgba8()
+    );
+
+    // 2b. VP8X（alpha フラグあり）+ VP8（ALPH チャンクなし）-> 安全側で ImageRgba8
+    let vp8_37x23 = extract_webp_chunk(LOSSY_RGB_37X23, b"VP8 ");
+    let vp8x_alpha_flag = build_vp8x_payload(0x10, 37, 23);
+    let vp8x_flagged = build_webp_riff(&[(b"VP8X", &vp8x_alpha_flag), (b"VP8 ", vp8_37x23)]);
+    let decoded_flagged = MangaArchive::decode_webp_with_wpd(&vp8x_flagged)
+        .unwrap()
+        .expect("wpd should decode VP8X(alpha)+VP8 as RGBA");
+    assert!(
+        matches!(decoded_flagged, DynamicImage::ImageRgba8(_)),
+        "expected ImageRgba8 when VP8X sets alpha flag"
+    );
+
+    // 2c. VP8X（メタデータのみ、alpha フラグなし）+ VP8 -> ImageRgb8
+    let vp8x_meta_only = build_vp8x_payload(0x08 | 0x04, 37, 23);
+    let vp8x_meta = build_webp_riff(&[
+        (b"VP8X", &vp8x_meta_only),
+        (b"VP8 ", vp8_37x23),
+        (b"EXIF", b"Exif\0\0MM"),
+    ]);
+    let decoded_meta_rgb = MangaArchive::decode_webp_with_wpd(&vp8x_meta)
+        .unwrap()
+        .expect("wpd should decode opaque VP8X+VP8 with metadata as RGB");
+    assert!(
+        matches!(decoded_meta_rgb, DynamicImage::ImageRgb8(_)),
+        "expected ImageRgb8 for opaque lossy VP8 with metadata"
+    );
+
+    // 3. 透過 VP8L（および VP8X が alpha フラグを欠落させた透過 VP8L）-> ImageRgba8
+    let rgba_img = image::RgbaImage::from_fn(12, 10, |x, y| {
+        image::Rgba([x as u8 * 20, y as u8 * 22, 90, if x < 4 { 0 } else if x < 8 { 128 } else { 255 }])
+    });
+    let alpha_vp8l = encode_test_webp_rgba(&rgba_img);
+    let decoded_alpha = MangaArchive::decode_webp_with_wpd(&alpha_vp8l)
+        .unwrap()
+        .expect("wpd should decode alpha VP8L as RGBA");
+    assert!(
+        matches!(decoded_alpha, DynamicImage::ImageRgba8(_)),
+        "expected ImageRgba8 for transparent VP8L"
+    );
+    assert_eq!(decoded_alpha.to_rgba8(), rgba_img);
+
+    let vp8l_payload = extract_vp8l_payload(&alpha_vp8l);
+    let vp8x_no_alpha_flag = build_vp8x_payload(0x00, 12, 10);
+    let vp8x_omitted = build_webp_riff(&[
+        (b"VP8X", &vp8x_no_alpha_flag),
+        (b"VP8L", vp8l_payload),
+    ]);
+    let decoded_omitted = MangaArchive::decode_webp_with_wpd(&vp8x_omitted)
+        .unwrap()
+        .expect("wpd should preserve alpha when VP8X omits alpha flag on VP8L");
+    assert!(
+        matches!(decoded_omitted, DynamicImage::ImageRgba8(_)),
+        "expected ImageRgba8 when VP8L bitstream carries alpha bit"
+    );
+    assert_eq!(decoded_omitted.to_rgba8().get_pixel(0, 0)[3], 0);
+    assert_eq!(decoded_omitted.to_rgba8().get_pixel(5, 0)[3], 128);
+    assert_eq!(decoded_omitted.to_rgba8().get_pixel(10, 0)[3], 255);
+
+    // 4. アニメーション WebP -> 安全側で ImageRgba8
+    let anim_webp = build_test_animated_webp();
+    let decoded_anim = MangaArchive::decode_webp_with_wpd(&anim_webp)
+        .unwrap()
+        .expect("wpd should decode animated WebP first frame as RGBA");
+    assert!(
+        matches!(decoded_anim, DynamicImage::ImageRgba8(_)),
+        "expected ImageRgba8 for animated WebP"
+    );
+}
+
 fn encode_test_animated_gif(frames: &[([u8; 4], u32)]) -> Vec<u8> {
     let mut out = Vec::new();
     {

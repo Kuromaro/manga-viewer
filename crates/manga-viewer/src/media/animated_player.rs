@@ -4,23 +4,28 @@ use std::time::{Duration, Instant};
 
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use image::{Frame, ImageBuffer, Rgba};
 use manga_core::{decode_animated_frames_streaming, MangaArchive};
-use smallvec::SmallVec;
 
 use crate::image_util::{compute_downscale_target, unpack_target_box, VisualFrame};
+use crate::media::gpu_ring::{resolve_media_target_box, Rgba8FrameUploader};
 use crate::ui::image_cache::TextureGcQueue;
 
 const MAX_ANIMATED_FRAMES: usize = 2_000;
 /// キャッシュ済みフレームの推定バイト予算上限（96 MiB）。超過時は自動でストリーミング再生へ切り替える。
 const ANIMATED_CACHE_MAX_BYTES: u64 = 96 * 1024 * 1024;
-/// キャッシュ済み GPU フレーム数上限（Windows NT 共有ハンドル / IDXGIKeyedMutex の枯渇防止）。
-/// 超過分は `CpuBgra` キャッシュへフォールバックし、バイト予算超過時はストリーミングへ移行する。
-const MAX_CACHED_GPU_FRAMES: usize = 128;
+/// CPU フォールバック経路および `target_box` 未指定時の安全解像度上限（長辺）。
+/// GPU 共有リング経路では動画（`wmf_player.rs`）と同様に物理表示サイズをそのまま利用する。
 const ANIMATED_MAX_SIDE: u32 = 1920;
+/// `ANIM_RESIZER` の内部ワークバッファがこの閾値を超えた直後に解放し、高解像度アニメ縮小後の常駐を防ぐ。
+const ANIM_RESIZER_RESET_MIN_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MIN_FRAME_DELAY_MS: u64 = 16;
 const DEFAULT_ZERO_DELAY_MS: u64 = 100;
 const MAX_FRAME_DELAY_MS: u64 = 60_000;
+
+thread_local! {
+    static ANIM_RESIZER: std::cell::RefCell<Resizer> =
+        std::cell::RefCell::new(Resizer::new());
+}
 
 /// フレーム表示遅延時間（ミリ秒）を安全な再生範囲へ正規化する。
 /// 0ms 指定はブラウザ互換の 100ms として扱い、ビジーループを防ぐ。
@@ -124,6 +129,7 @@ impl PlayerControl {
 }
 
 /// アーカイブ内アニメーション GIF / WebP の自動ループ再生プレイヤー
+/// （CPU `RGBA8` 96 MiB キャッシュ / ストリーミング自動切替 ＋ 固定 6 スロット GPU 共有リング）
 pub struct AnimatedImagePlayer {
     control: Arc<PlayerControl>,
 }
@@ -143,7 +149,20 @@ impl AnimatedImagePlayer {
         std::thread::Builder::new()
             .name("animated-image".to_string())
             .spawn(move || {
-                run_player_loop(generation, archive, page_index, target_box, ctrl_bg, gc, tx);
+                let _ = &gc;
+                run_player_loop_with_budget(
+                    LoopParams {
+                        generation,
+                        archive,
+                        page_index,
+                        target_box,
+                        control: ctrl_bg,
+                        tx,
+                        cache_max_bytes: ANIMATED_CACHE_MAX_BYTES,
+                    },
+                    &mut Rgba8FrameUploader::new(),
+                    |_w, _h, _rgba| {},
+                );
             })
             .expect("animated-image ワーカースレッドの起動に失敗しました");
 
@@ -166,101 +185,21 @@ impl Drop for AnimatedImagePlayer {
 }
 
 #[derive(Clone)]
-enum CachedFrame {
-    #[cfg(windows)]
-    Gpu(VisualFrame),
-    CpuBgra {
-        width: u32,
-        height: u32,
-        bgra: Arc<[u8]>,
-    },
+struct CachedRgbaFrame {
+    width: u32,
+    height: u32,
+    rgba: Arc<[u8]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FrameCacheMode {
-    None,
-    GpuOrCpu,
-    CpuOnly,
-}
-
-fn select_frame_cache_mode(
-    fits_budget: bool,
-    cached_gpu_frames: usize,
-    max_cached_gpu_frames: usize,
-) -> FrameCacheMode {
-    if !fits_budget {
-        FrameCacheMode::None
-    } else if cached_gpu_frames < max_cached_gpu_frames {
-        FrameCacheMode::GpuOrCpu
-    } else {
-        FrameCacheMode::CpuOnly
-    }
-}
-
-impl CachedFrame {
-    fn is_gpu(&self) -> bool {
-        match self {
-            #[cfg(windows)]
-            Self::Gpu(_) => true,
-            Self::CpuBgra { .. } => false,
-        }
-    }
-
-    fn is_valid_for_current_device(&self) -> bool {
-        match self {
-            #[cfg(windows)]
-            Self::Gpu(frame) => frame.is_valid_for_current_device(),
-            Self::CpuBgra { .. } => true,
-        }
-    }
-
+impl CachedRgbaFrame {
+    #[inline]
     fn estimated_bytes(&self) -> u64 {
-        match self {
-            #[cfg(windows)]
-            Self::Gpu(frame) => frame.estimated_bytes(),
-            Self::CpuBgra { bgra, .. } => bgra.len() as u64,
-        }
-    }
-
-    fn to_visual_frame(&self) -> Option<VisualFrame> {
-        match self {
-            #[cfg(windows)]
-            Self::Gpu(frame) => Some(frame.clone()),
-            Self::CpuBgra {
-                width,
-                height,
-                bgra,
-            } => {
-                let buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
-                    ImageBuffer::from_raw(*width, *height, bgra.as_ref().to_vec())?;
-                Some(VisualFrame::CpuImage(Arc::new(gpui::RenderImage::new(
-                    SmallVec::from_elem(Frame::new(buf), 1),
-                ))))
-            }
-        }
-    }
-
-    fn retire(self, gc: &TextureGcQueue) {
-        #[cfg(windows)]
-        if let Self::Gpu(frame) = self {
-            frame.retire(gc);
-        }
-        #[cfg(not(windows))]
-        let _ = gc;
+        self.rgba.len() as u64
     }
 }
 
-fn retire_cached_frames(frames: Vec<(CachedFrame, Duration)>, gc: &TextureGcQueue) {
-    for (frame, _) in frames {
-        frame.retire(gc);
-    }
-}
-
-fn compute_effective_target_box(packed_target: u64) -> (u32, u32) {
-    match unpack_target_box(packed_target) {
-        Some((w, h)) => (w.min(ANIMATED_MAX_SIDE), h.min(ANIMATED_MAX_SIDE)),
-        None => (ANIMATED_MAX_SIDE, ANIMATED_MAX_SIDE),
-    }
+fn compute_effective_target_box(packed_target: u64, has_gpu: bool) -> (u32, u32) {
+    resolve_media_target_box(unpack_target_box(packed_target), has_gpu, ANIMATED_MAX_SIDE)
 }
 
 fn resize_rgba_bilinear(
@@ -279,32 +218,42 @@ fn resize_rgba_bilinear(
     let src_img = ImageRef::new(src_w, src_h, src_rgba, PixelType::U8x4).ok()?;
     let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x4);
     let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
-    thread_local! {
-        static ANIM_RESIZER: std::cell::RefCell<Resizer> =
-            std::cell::RefCell::new(Resizer::new());
-    }
+    let ok = ANIM_RESIZER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let res = guard.resize(&src_img, &mut dst_img, &options).is_ok();
+        if guard.size_of_internal_buffers() > ANIM_RESIZER_RESET_MIN_BUFFER_BYTES {
+            guard.reset_internal_buffers();
+        }
+        res
+    });
+    ok.then(|| dst_img.into_vec())
+}
+
+#[cfg(test)]
+fn anim_resizer_buffer_bytes() -> usize {
     ANIM_RESIZER
-        .with(|cell| cell.borrow_mut().resize(&src_img, &mut dst_img, &options))
-        .ok()?;
-    Some(dst_img.into_vec())
+        .try_with(|cell| cell.borrow().size_of_internal_buffers())
+        .unwrap_or(0)
 }
 
-fn rgba_to_bgra_vec(rgba: &[u8]) -> Vec<u8> {
-    let mut bgra = rgba.to_vec();
-    let (pixels, _) = bgra.as_chunks_mut::<4>();
-    for pixel in pixels {
-        pixel.swap(0, 2);
-    }
-    bgra
+#[cfg(test)]
+fn reset_anim_resizer() {
+    let _ = ANIM_RESIZER.try_with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            guard.reset_internal_buffers();
+        }
+    });
 }
 
-fn build_frame_from_rgba(
+fn fit_and_upload_rgba(
     src_w: u32,
     src_h: u32,
     src_rgba: &[u8],
     max_box: (u32, u32),
-    cache_mode: FrameCacheMode,
-) -> Option<(VisualFrame, Option<CachedFrame>)> {
+    keep_cpu_copy: bool,
+    control: &PlayerControl,
+    uploader: &mut Rgba8FrameUploader,
+) -> Option<(VisualFrame, Option<CachedRgbaFrame>)> {
     let expected = (src_w as usize)
         .checked_mul(src_h as usize)
         .and_then(|p| p.checked_mul(4))?;
@@ -325,41 +274,12 @@ fn build_frame_from_rgba(
             (src_w, src_h, src_rgba)
         };
 
-    #[cfg(windows)]
-    {
-        if cache_mode != FrameCacheMode::CpuOnly {
-            if let Some(gpu) = crate::media::gpu_context::GpuMediaContext::get_or_init() {
-                if let Ok(handle) = gpu.upload_rgba8_shared(w, h, rgba_slice) {
-                    let visual = VisualFrame::GpuSurface {
-                        handle,
-                        params: gpui::WindowsSurfaceParams {
-                            format: gpui::WindowsSurfaceFormat::Rgba8Unorm,
-                            color_space: gpui::WindowsSurfaceColorSpace::Srgb,
-                            filter: gpui::WindowsSurfaceFilter::Mitchell,
-                            ..Default::default()
-                        },
-                        width: w,
-                        height: h,
-                    };
-                    let cached = (cache_mode == FrameCacheMode::GpuOrCpu)
-                        .then(|| CachedFrame::Gpu(visual.clone()));
-                    return Some((visual, cached));
-                }
-            }
-        }
-    }
-
-    let bgra = rgba_to_bgra_vec(rgba_slice);
-    let cached = (cache_mode != FrameCacheMode::None).then(|| CachedFrame::CpuBgra {
+    let cached = keep_cpu_copy.then(|| CachedRgbaFrame {
         width: w,
         height: h,
-        bgra: Arc::from(bgra.as_slice()),
+        rgba: Arc::from(rgba_slice),
     });
-    let buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, bgra)?;
-    let visual = VisualFrame::CpuImage(Arc::new(gpui::RenderImage::new(SmallVec::from_elem(
-        Frame::new(buf),
-        1,
-    ))));
+    let visual = uploader.upload(w, h, rgba_slice, |d| control.wait_interruptible(d))?;
     Some((visual, cached))
 }
 
@@ -403,82 +323,33 @@ fn should_rebuild_cache_for_resize(
     new_w > out_w || new_h > out_h
 }
 
-fn run_player_loop(
+struct LoopParams {
     generation: u64,
     archive: Arc<MangaArchive>,
     page_index: usize,
     target_box: Arc<AtomicU64>,
     control: Arc<PlayerControl>,
-    gc: TextureGcQueue,
-    tx: flume::Sender<AnimatedFrameEvent>,
-) {
-    run_player_loop_with_budget(
-        generation,
-        archive,
-        page_index,
-        target_box,
-        control,
-        gc,
-        tx,
-        ANIMATED_CACHE_MAX_BYTES,
-        MAX_CACHED_GPU_FRAMES,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_player_loop_with_budget(
-    generation: u64,
-    archive: Arc<MangaArchive>,
-    page_index: usize,
-    target_box: Arc<AtomicU64>,
-    control: Arc<PlayerControl>,
-    gc: TextureGcQueue,
     tx: flume::Sender<AnimatedFrameEvent>,
     cache_max_bytes: u64,
-    cache_max_gpu_frames: usize,
-) {
-    run_player_loop_core(
+}
+
+fn run_player_loop_with_budget<F>(
+    params: LoopParams,
+    uploader: &mut Rgba8FrameUploader,
+    mut on_decoded: F,
+) where
+    F: FnMut(u32, u32, &[u8]),
+{
+    let LoopParams {
         generation,
         archive,
         page_index,
         target_box,
         control,
-        gc,
         tx,
         cache_max_bytes,
-        cache_max_gpu_frames,
-        |w, h, rgba, max_box, cache_mode| {
-            let (visual, cached_opt) = build_frame_from_rgba(w, h, rgba, max_box, cache_mode)?;
-            let cached_with_kind = cached_opt.map(|cf| {
-                let is_gpu = cf.is_gpu();
-                (cf, is_gpu)
-            });
-            Some((visual, cached_with_kind))
-        },
-    );
-}
+    } = params;
 
-#[allow(clippy::too_many_arguments)]
-fn run_player_loop_core<F>(
-    generation: u64,
-    archive: Arc<MangaArchive>,
-    page_index: usize,
-    target_box: Arc<AtomicU64>,
-    control: Arc<PlayerControl>,
-    gc: TextureGcQueue,
-    tx: flume::Sender<AnimatedFrameEvent>,
-    cache_max_bytes: u64,
-    cache_max_gpu_frames: usize,
-    mut build_frame: F,
-) where
-    F: FnMut(
-        u32,
-        u32,
-        &[u8],
-        (u32, u32),
-        FrameCacheMode,
-    ) -> Option<(VisualFrame, Option<(CachedFrame, bool)>)>,
-{
     if control.is_cancelled() {
         return;
     }
@@ -504,21 +375,22 @@ fn run_player_loop_core<F>(
     let mut last_present: Option<Instant> = None;
     let mut prev_delay = Duration::ZERO;
 
-    // パス1: デコードしつつ予算内ならキャッシュ（リサイズで拡大された場合のみ新解像度で再構築）
+    // パス1: デコードしつつ予算内なら CPU RGBA8 へキャッシュし、表示時は固定 6 スロット GPU 共有リングへ転送する
     loop {
-        let mut cached: Option<Vec<(CachedFrame, Duration)>> = Some(Vec::new());
+        let mut cached: Option<Vec<(CachedRgbaFrame, Duration)>> = Some(Vec::new());
         let mut cached_bytes: u64 = 0;
-        let mut cached_gpu_frames: usize = 0;
         let mut emitted_pass1: usize = 0;
         let mut send_disconnected = false;
         let mut downscaled_pair: Option<((u32, u32), (u32, u32))> = None;
-        let initial_box = compute_effective_target_box(target_box.load(Ordering::Relaxed));
+        let initial_box =
+            compute_effective_target_box(target_box.load(Ordering::Relaxed), uploader.has_gpu());
 
         let pass1_res =
             decode_animated_frames_streaming(&bytes, MAX_ANIMATED_FRAMES, |w, h, rgba, delay_ms| {
                 if !pace_and_wait(&control, last_present, prev_delay) {
                     return false;
                 }
+                on_decoded(w, h, rgba);
                 if let Some((out_w, out_h)) =
                     compute_downscale_target(w, h, initial_box.0, initial_box.1)
                 {
@@ -533,47 +405,35 @@ fn run_player_loop_core<F>(
                 let fits_budget = cached.is_some()
                     && cached_bytes.saturating_add(est_bytes) <= cache_max_bytes;
                 if cached.is_some() && !fits_budget {
-                    if let Some(drained) = cached.take() {
-                        retire_cached_frames(drained, &gc);
-                    }
-                    cached_gpu_frames = 0;
+                    cached = None;
                 }
-                let cache_mode =
-                    select_frame_cache_mode(fits_budget, cached_gpu_frames, cache_max_gpu_frames);
-                let Some((visual, cached_opt)) =
-                    build_frame(w, h, rgba, initial_box, cache_mode)
-                else {
-                    return true;
+                let Some((visual, cached_opt)) = fit_and_upload_rgba(
+                    w,
+                    h,
+                    rgba,
+                    initial_box,
+                    fits_budget,
+                    &control,
+                    uploader,
+                ) else {
+                    return !control.is_cancelled();
                 };
 
                 if let Some(cached_vec) = cached.as_mut() {
-                    if let Some((cf, counts_as_gpu)) = cached_opt {
+                    if let Some(cf) = cached_opt {
                         let est = cf.estimated_bytes();
-                        let gpu_allowed =
-                            !counts_as_gpu || cached_gpu_frames < cache_max_gpu_frames;
-                        if cached_bytes.saturating_add(est) <= cache_max_bytes && gpu_allowed {
+                        if cached_bytes.saturating_add(est) <= cache_max_bytes {
                             cached_bytes = cached_bytes.saturating_add(est);
-                            if counts_as_gpu {
-                                cached_gpu_frames += 1;
-                            }
                             cached_vec.push((cf, delay));
                         } else {
-                            cf.retire(&gc);
-                            let drained = std::mem::take(cached_vec);
-                            retire_cached_frames(drained, &gc);
                             cached = None;
-                            cached_gpu_frames = 0;
                         }
                     } else {
-                        let drained = std::mem::take(cached_vec);
-                        retire_cached_frames(drained, &gc);
                         cached = None;
-                        cached_gpu_frames = 0;
                     }
                 }
 
                 if control.is_cancelled() {
-                    visual.retire(&gc);
                     return false;
                 }
 
@@ -594,9 +454,6 @@ fn run_player_loop_core<F>(
             });
 
         if let Err(e) = pass1_res {
-            if let Some(c) = cached.take() {
-                retire_cached_frames(c, &gc);
-            }
             if emitted_pass1 == 0 && !control.is_cancelled() {
                 let _ = tx.send(AnimatedFrameEvent::Error {
                     generation,
@@ -607,39 +464,32 @@ fn run_player_loop_core<F>(
         }
 
         if control.is_cancelled() || send_disconnected || emitted_pass1 <= 1 {
-            if let Some(c) = cached.take() {
-                retire_cached_frames(c, &gc);
-            }
             return;
         }
 
-        // キャッシュヒットループ（予算内のアニメーションをゼロデコードで循環再生）
-        let mut needs_streaming = true;
-        let mut resize_rebuild = false;
+        // キャッシュヒットループ（予算内のアニメーションをゼロデコードで固定 6 スロット GPU 共有リングへ転送）
         if let Some(frames) = cached.take() {
-            let mut device_lost = false;
             'cache_loop: loop {
                 for (cf, delay) in &frames {
                     if !pace_and_wait(&control, last_present, prev_delay) {
-                        needs_streaming = false;
-                        break 'cache_loop;
+                        return;
                     }
                     if downscaled_pair.is_some() {
-                        let cur_box =
-                            compute_effective_target_box(target_box.load(Ordering::Relaxed));
+                        let cur_box = compute_effective_target_box(
+                            target_box.load(Ordering::Relaxed),
+                            uploader.has_gpu(),
+                        );
                         if should_rebuild_cache_for_resize(downscaled_pair, initial_box, cur_box) {
-                            resize_rebuild = true;
-                            needs_streaming = false;
                             break 'cache_loop;
                         }
                     }
-                    if !cf.is_valid_for_current_device() {
-                        device_lost = true;
-                        break 'cache_loop;
-                    }
-                    let Some(visual) = cf.to_visual_frame() else {
-                        device_lost = true;
-                        break 'cache_loop;
+                    let Some(visual) = uploader.upload(cf.width, cf.height, &cf.rgba, |d| {
+                        control.wait_interruptible(d)
+                    }) else {
+                        if control.is_cancelled() {
+                            return;
+                        }
+                        continue;
                     };
                     if tx
                         .send(AnimatedFrameEvent::Frame {
@@ -648,25 +498,21 @@ fn run_player_loop_core<F>(
                         })
                         .is_err()
                     {
-                        needs_streaming = false;
-                        break 'cache_loop;
+                        return;
                     }
                     last_present = Some(Instant::now());
                     prev_delay = *delay;
                 }
             }
-            retire_cached_frames(frames, &gc);
-            if resize_rebuild && !control.is_cancelled() {
+            if !control.is_cancelled() {
                 continue;
             }
-            if !device_lost && !needs_streaming {
-                return;
-            }
+            return;
         }
         break;
     }
 
-    // ストリーミングループ（大容量アニメーションまたはデバイスロスト後の O(1) VRAM 再生）
+    // ストリーミングループ（大容量アニメーションを固定 6 スロット GPU 共有リング再利用で O(1) VRAM 再生）
     while !control.is_cancelled() {
         let mut emitted = 0usize;
         let mut disconnected = false;
@@ -675,14 +521,17 @@ fn run_player_loop_core<F>(
                 if !pace_and_wait(&control, last_present, prev_delay) {
                     return false;
                 }
-                let cur_box = compute_effective_target_box(target_box.load(Ordering::Relaxed));
+                on_decoded(w, h, rgba);
+                let cur_box = compute_effective_target_box(
+                    target_box.load(Ordering::Relaxed),
+                    uploader.has_gpu(),
+                );
                 let Some((visual, _)) =
-                    build_frame(w, h, rgba, cur_box, FrameCacheMode::None)
+                    fit_and_upload_rgba(w, h, rgba, cur_box, false, &control, uploader)
                 else {
-                    return true;
+                    return !control.is_cancelled();
                 };
                 if control.is_cancelled() {
-                    visual.retire(&gc);
                     return false;
                 }
                 if tx
@@ -710,6 +559,33 @@ fn run_player_loop_core<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_test_gif_zip(path: &std::path::Path, size: (u32, u32), colors: &[[u8; 4]]) {
+        use std::io::Write;
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            enc.set_repeat(image::codecs::gif::Repeat::Infinite)
+                .unwrap();
+            for &rgba in colors {
+                let img = image::RgbaImage::from_pixel(size.0, size.1, image::Rgba(rgba));
+                let frame = image::Frame::from_parts(
+                    img,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(16, 1),
+                );
+                enc.encode_frame(frame).unwrap();
+            }
+        }
+        let f = std::fs::File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zw.start_file("001.gif", opts).unwrap();
+        zw.write_all(&gif_bytes).unwrap();
+        zw.finish().unwrap();
+    }
 
     #[test]
     fn normalizes_frame_delays_safely() {
@@ -749,11 +625,30 @@ mod tests {
     }
 
     #[test]
+    fn anim_resizer_resets_buffers_above_threshold() {
+        reset_anim_resizer();
+        assert_eq!(anim_resizer_buffer_bytes(), 0);
+
+        // 小サイズは再利用のため内部バッファを保持する
+        let small = vec![128u8; 400 * 300 * 4];
+        let small_out = resize_rgba_bilinear(400, 300, &small, 200, 150).unwrap();
+        assert_eq!(small_out.len(), 200 * 150 * 4);
+        assert!(anim_resizer_buffer_bytes() > 0);
+
+        // 8 MiB を超える中〜高解像度 U8x4 のリサイズ直後に自動解放される
+        let large = vec![96u8; 1600 * 2200 * 4];
+        let large_out = resize_rgba_bilinear(1600, 2200, &large, 1000, 1375).unwrap();
+        assert_eq!(large_out.len(), 1000 * 1375 * 4);
+        assert_eq!(anim_resizer_buffer_bytes(), 0);
+    }
+
+    #[test]
     fn player_control_cancel_wakes_immediately() {
         let ctrl = Arc::new(PlayerControl::new());
         let ctrl_thread = Arc::clone(&ctrl);
         let started = Instant::now();
-        let handle = std::thread::spawn(move || ctrl_thread.wait_interruptible(Duration::from_secs(10)));
+        let handle =
+            std::thread::spawn(move || ctrl_thread.wait_interruptible(Duration::from_secs(10)));
         std::thread::sleep(Duration::from_millis(20));
         ctrl.cancel();
         let result = handle.join().unwrap();
@@ -786,55 +681,103 @@ mod tests {
     }
 
     #[test]
-    fn animated_player_streams_when_cache_budget_exceeded() {
-        use std::io::Write;
+    fn animated_player_caches_rgba_within_budget_without_redecode() {
         let temp = tempfile::tempdir().unwrap();
-        let zip_path = temp.path().join("anim_stream.zip");
-
-        let mut gif_bytes = Vec::new();
-        {
-            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
-            enc.set_repeat(image::codecs::gif::Repeat::Infinite)
-                .unwrap();
-            for rgba in [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] {
-                let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
-                let frame = image::Frame::from_parts(
-                    img,
-                    0,
-                    0,
-                    image::Delay::from_numer_denom_ms(16, 1),
-                );
-                enc.encode_frame(frame).unwrap();
-            }
-        }
-        {
-            let f = std::fs::File::create(&zip_path).unwrap();
-            let mut zw = zip::ZipWriter::new(f);
-            let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            zw.start_file("001.gif", opts).unwrap();
-            zw.write_all(&gif_bytes).unwrap();
-            zw.finish().unwrap();
-        }
+        let zip_path = temp.path().join("anim_cache_rgba.zip");
+        write_test_gif_zip(
+            &zip_path,
+            (4, 4),
+            &[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]],
+        );
 
         let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
         let (tx, rx) = flume::bounded(2);
-        let gc = TextureGcQueue::new();
         let target_box = Arc::new(AtomicU64::new(0));
         let control = Arc::new(PlayerControl::new());
         let ctrl_bg = Arc::clone(&control);
+        let decoded_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let decoded_bg = Arc::clone(&decoded_count);
+
+        let handle = std::thread::spawn(move || {
+            let mut uploader = Rgba8FrameUploader::new();
+            run_player_loop_with_budget(
+                LoopParams {
+                    generation: 11,
+                    archive,
+                    page_index: 0,
+                    target_box,
+                    control: ctrl_bg,
+                    tx,
+                    cache_max_bytes: 1024 * 1024,
+                },
+                &mut uploader,
+                |_, _, _| {
+                    decoded_bg.fetch_add(1, Ordering::Relaxed);
+                },
+            );
+        });
+
+        let mut received = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while received < 6 && Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(AnimatedFrameEvent::Frame { generation, image }) => {
+                    assert_eq!(generation, 11);
+                    assert_eq!(image.dimensions(), Some((4, 4)));
+                    received += 1;
+                    drop(image);
+                }
+                Ok(AnimatedFrameEvent::Error { message, .. }) => {
+                    panic!("unexpected cache test error: {message}");
+                }
+                Err(_) => {}
+            }
+        }
+        control.cancel();
+        handle.join().unwrap();
+        assert_eq!(received, 6);
+        assert_eq!(
+            decoded_count.load(Ordering::Relaxed),
+            3,
+            "予算内キャッシュは 1 周目のみデコードし 2 周目はゼロデコードであるべき"
+        );
+    }
+
+    #[test]
+    fn animated_player_streams_when_cache_budget_exceeded() {
+        let temp = tempfile::tempdir().unwrap();
+        let zip_path = temp.path().join("anim_stream.zip");
+        write_test_gif_zip(
+            &zip_path,
+            (4, 4),
+            &[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]],
+        );
+
+        let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
+        let (tx, rx) = flume::bounded(2);
+        let target_box = Arc::new(AtomicU64::new(0));
+        let control = Arc::new(PlayerControl::new());
+        let ctrl_bg = Arc::clone(&control);
+        let decoded_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let decoded_bg = Arc::clone(&decoded_count);
+
         // 1 フレーム = 64 バイト。96 バイト上限で 2 フレーム目にキャッシュ破棄 -> ストリーミングループへ移行
         let handle = std::thread::spawn(move || {
+            let mut uploader = Rgba8FrameUploader::new();
             run_player_loop_with_budget(
-                9,
-                archive,
-                0,
-                target_box,
-                ctrl_bg,
-                gc,
-                tx,
-                96,
-                MAX_CACHED_GPU_FRAMES,
+                LoopParams {
+                    generation: 9,
+                    archive,
+                    page_index: 0,
+                    target_box,
+                    control: ctrl_bg,
+                    tx,
+                    cache_max_bytes: 96,
+                },
+                &mut uploader,
+                |_, _, _| {
+                    decoded_bg.fetch_add(1, Ordering::Relaxed);
+                },
             );
         });
 
@@ -846,6 +789,7 @@ mod tests {
                     assert_eq!(generation, 9);
                     assert_eq!(image.dimensions(), Some((4, 4)));
                     received += 1;
+                    drop(image);
                 }
                 Ok(AnimatedFrameEvent::Error { message, .. }) => {
                     panic!("unexpected streaming error: {message}");
@@ -859,52 +803,24 @@ mod tests {
             received >= 7,
             "ストリーミングループへ移行して2周目以降も再生すべき: actual={received}"
         );
+        assert!(
+            decoded_count.load(Ordering::Relaxed) >= 7,
+            "予算超過後は毎ループ再デコードされるべき"
+        );
     }
 
     #[test]
     fn animated_player_rebuilds_cache_when_target_box_grows() {
-        use std::io::Write;
         let temp = tempfile::tempdir().unwrap();
         let zip_path = temp.path().join("anim_resize.zip");
-
-        let mut gif_bytes = Vec::new();
-        {
-            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
-            enc.set_repeat(image::codecs::gif::Repeat::Infinite)
-                .unwrap();
-            for rgba in [[255, 0, 0, 255], [0, 0, 255, 255]] {
-                let img = image::RgbaImage::from_pixel(32, 32, image::Rgba(rgba));
-                let frame = image::Frame::from_parts(
-                    img,
-                    0,
-                    0,
-                    image::Delay::from_numer_denom_ms(20, 1),
-                );
-                enc.encode_frame(frame).unwrap();
-            }
-        }
-        {
-            let f = std::fs::File::create(&zip_path).unwrap();
-            let mut zw = zip::ZipWriter::new(f);
-            let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            zw.start_file("001.gif", opts).unwrap();
-            zw.write_all(&gif_bytes).unwrap();
-            zw.finish().unwrap();
-        }
+        write_test_gif_zip(&zip_path, (32, 32), &[[255, 0, 0, 255], [0, 0, 255, 255]]);
 
         let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
         let (tx, rx) = flume::bounded(2);
         let gc = TextureGcQueue::new();
         let target_box = Arc::new(AtomicU64::new(crate::image_util::pack_target_box(8, 8)));
-        let player = AnimatedImagePlayer::start(
-            3,
-            archive,
-            0,
-            Arc::clone(&target_box),
-            gc,
-            tx,
-        );
+        let player =
+            AnimatedImagePlayer::start(3, archive, 0, Arc::clone(&target_box), gc, tx);
 
         let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         match first {
@@ -939,46 +855,14 @@ mod tests {
     }
 
     #[test]
-    fn rgba_to_bgra_swaps_red_and_blue_preserving_green_and_alpha() {
-        let out = rgba_to_bgra_vec(&[10, 20, 30, 40, 255, 0, 128, 200]);
-        assert_eq!(out, vec![30, 20, 10, 40, 128, 0, 255, 200]);
-    }
-
-    #[test]
     fn animated_player_loops_gif_from_zip_and_stops_cleanly() {
-        use std::io::Write;
         let temp = tempfile::tempdir().unwrap();
         let zip_path = temp.path().join("anim_loop.zip");
-
-        let mut gif_bytes = Vec::new();
-        {
-            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
-            enc.set_repeat(image::codecs::gif::Repeat::Infinite)
-                .unwrap();
-            for rgba in [
-                [255, 0, 0, 255],
-                [0, 255, 0, 255],
-                [0, 0, 255, 255],
-            ] {
-                let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
-                let frame = image::Frame::from_parts(
-                    img,
-                    0,
-                    0,
-                    image::Delay::from_numer_denom_ms(20, 1),
-                );
-                enc.encode_frame(frame).unwrap();
-            }
-        }
-        {
-            let f = std::fs::File::create(&zip_path).unwrap();
-            let mut zw = zip::ZipWriter::new(f);
-            let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            zw.start_file("001.gif", opts).unwrap();
-            zw.write_all(&gif_bytes).unwrap();
-            zw.finish().unwrap();
-        }
+        write_test_gif_zip(
+            &zip_path,
+            (4, 4),
+            &[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]],
+        );
 
         let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
         let (tx, rx) = flume::bounded(2);
@@ -1010,31 +894,9 @@ mod tests {
 
     #[test]
     fn animated_player_stops_after_single_frame_without_looping() {
-        use std::io::Write;
         let temp = tempfile::tempdir().unwrap();
         let zip_path = temp.path().join("single_frame.zip");
-
-        let mut gif_bytes = Vec::new();
-        {
-            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
-            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([120, 60, 30, 255]));
-            let frame = image::Frame::from_parts(
-                img,
-                0,
-                0,
-                image::Delay::from_numer_denom_ms(20, 1),
-            );
-            enc.encode_frame(frame).unwrap();
-        }
-        {
-            let f = std::fs::File::create(&zip_path).unwrap();
-            let mut zw = zip::ZipWriter::new(f);
-            let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            zw.start_file("001.gif", opts).unwrap();
-            zw.write_all(&gif_bytes).unwrap();
-            zw.finish().unwrap();
-        }
+        write_test_gif_zip(&zip_path, (4, 4), &[[120, 60, 30, 255]]);
 
         let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
         let (tx, rx) = flume::bounded(2);
@@ -1047,440 +909,5 @@ mod tests {
         // 1フレームのみの場合はループせずチャネルが閉じる（または追加フレームが来ない）
         assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
         player.stop();
-    }
-
-    #[test]
-    fn select_frame_cache_mode_respects_budget_and_gpu_cap() {
-        assert_eq!(select_frame_cache_mode(false, 0, 10), FrameCacheMode::None);
-        assert_eq!(select_frame_cache_mode(false, 10, 10), FrameCacheMode::None);
-        assert_eq!(
-            select_frame_cache_mode(true, 0, 2),
-            FrameCacheMode::GpuOrCpu
-        );
-        assert_eq!(
-            select_frame_cache_mode(true, 1, 2),
-            FrameCacheMode::GpuOrCpu
-        );
-        assert_eq!(
-            select_frame_cache_mode(true, 2, 2),
-            FrameCacheMode::CpuOnly
-        );
-        assert_eq!(
-            select_frame_cache_mode(true, 3, 2),
-            FrameCacheMode::CpuOnly
-        );
-        assert_eq!(
-            select_frame_cache_mode(true, 0, 0),
-            FrameCacheMode::CpuOnly
-        );
-    }
-
-    fn write_test_gif_zip(path: &std::path::Path, colors: &[[u8; 4]]) {
-        use std::io::Write;
-        let mut gif_bytes = Vec::new();
-        {
-            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
-            enc.set_repeat(image::codecs::gif::Repeat::Infinite)
-                .unwrap();
-            for &rgba in colors {
-                let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
-                let frame = image::Frame::from_parts(
-                    img,
-                    0,
-                    0,
-                    image::Delay::from_numer_denom_ms(16, 1),
-                );
-                enc.encode_frame(frame).unwrap();
-            }
-        }
-        let f = std::fs::File::create(path).unwrap();
-        let mut zw = zip::ZipWriter::new(f);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        zw.start_file("001.gif", opts).unwrap();
-        zw.write_all(&gif_bytes).unwrap();
-        zw.finish().unwrap();
-    }
-
-    #[test]
-    fn animated_player_caps_cached_gpu_frames_and_falls_back_to_cpu() {
-        let temp = tempfile::tempdir().unwrap();
-        let zip_path = temp.path().join("anim_gpu_cap.zip");
-        write_test_gif_zip(
-            &zip_path,
-            &[
-                [255, 0, 0, 255],
-                [0, 255, 0, 255],
-                [0, 0, 255, 255],
-                [255, 255, 0, 255],
-                [255, 0, 255, 255],
-            ],
-        );
-
-        let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
-        let (tx, rx) = flume::bounded(2);
-        let gc = TextureGcQueue::new();
-        let target_box = Arc::new(AtomicU64::new(0));
-        let control = Arc::new(PlayerControl::new());
-        let ctrl_bg = Arc::clone(&control);
-        // バイト予算は十分大きい（1 MiB）が、GPU キャッシュ上限は 2 フレーム
-        let handle = std::thread::spawn(move || {
-            run_player_loop_with_budget(
-                12,
-                archive,
-                0,
-                target_box,
-                ctrl_bg,
-                gc,
-                tx,
-                1024 * 1024,
-                2,
-            );
-        });
-
-        let mut is_gpu_flags = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while is_gpu_flags.len() < 10 && Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(AnimatedFrameEvent::Frame { generation, image }) => {
-                    assert_eq!(generation, 12);
-                    assert_eq!(image.dimensions(), Some((4, 4)));
-                    is_gpu_flags.push(image.is_gpu());
-                }
-                Ok(AnimatedFrameEvent::Error { message, .. }) => {
-                    panic!("unexpected gpu-cap test error: {message}");
-                }
-                Err(_) => {}
-            }
-        }
-        control.cancel();
-        handle.join().unwrap();
-
-        assert_eq!(is_gpu_flags.len(), 10, "2周分の10フレームが届くべき");
-        #[cfg(windows)]
-        let has_gpu = crate::media::gpu_context::GpuMediaContext::get_or_init().is_some();
-        #[cfg(not(windows))]
-        let has_gpu = false;
-        if has_gpu {
-            assert_eq!(
-                is_gpu_flags,
-                vec![true, true, false, false, false, true, true, false, false, false],
-                "GPUキャッシュは上限2フレームで打ち切られ、3フレーム目以降はCpuBgraキャッシュへフォールバックするべき"
-            );
-        } else {
-            assert!(is_gpu_flags.iter().all(|&g| !g));
-        }
-    }
-
-    #[test]
-    fn animated_player_zero_gpu_cap_caches_all_frames_as_cpu() {
-        let temp = tempfile::tempdir().unwrap();
-        let zip_path = temp.path().join("anim_zero_gpu_cap.zip");
-        write_test_gif_zip(
-            &zip_path,
-            &[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]],
-        );
-
-        let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
-        let (tx, rx) = flume::bounded(2);
-        let gc = TextureGcQueue::new();
-        let target_box = Arc::new(AtomicU64::new(0));
-        let control = Arc::new(PlayerControl::new());
-        let ctrl_bg = Arc::clone(&control);
-        let handle = std::thread::spawn(move || {
-            run_player_loop_with_budget(
-                13,
-                archive,
-                0,
-                target_box,
-                ctrl_bg,
-                gc,
-                tx,
-                1024 * 1024,
-                0,
-            );
-        });
-
-        let mut is_gpu_flags = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while is_gpu_flags.len() < 6 && Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(AnimatedFrameEvent::Frame { generation, image }) => {
-                    assert_eq!(generation, 13);
-                    assert_eq!(image.dimensions(), Some((4, 4)));
-                    is_gpu_flags.push(image.is_gpu());
-                }
-                Ok(AnimatedFrameEvent::Error { message, .. }) => {
-                    panic!("unexpected zero-gpu-cap test error: {message}");
-                }
-                Err(_) => {}
-            }
-        }
-        control.cancel();
-        handle.join().unwrap();
-
-        assert_eq!(is_gpu_flags.len(), 6, "2周分の6フレームが届くべき");
-        assert!(
-            is_gpu_flags.iter().all(|&g| !g),
-            "cache_max_gpu_frames=0 のときは全フレーム CpuBgra としてキャッシュするべき: {is_gpu_flags:?}"
-        );
-    }
-
-    fn make_tagged_cpu_visual(w: u32, h: u32, tag_bgra: [u8; 4]) -> (VisualFrame, CachedFrame) {
-        let count = (w as usize) * (h as usize);
-        let mut bgra = Vec::with_capacity(count * 4);
-        for _ in 0..count {
-            bgra.extend_from_slice(&tag_bgra);
-        }
-        let buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
-            ImageBuffer::from_raw(w, h, bgra.clone()).unwrap();
-        let visual = VisualFrame::CpuImage(Arc::new(gpui::RenderImage::new(SmallVec::from_elem(
-            Frame::new(buf),
-            1,
-        ))));
-        let cached = CachedFrame::CpuBgra {
-            width: w,
-            height: h,
-            bgra: Arc::from(bgra.as_slice()),
-        };
-        (visual, cached)
-    }
-
-    fn first_pixel_of_cpu_visual(image: &VisualFrame) -> [u8; 4] {
-        match image {
-            VisualFrame::CpuImage(render) => {
-                let bytes = render.as_bytes(0).unwrap();
-                [bytes[0], bytes[1], bytes[2], bytes[3]]
-            }
-            #[cfg(windows)]
-            VisualFrame::GpuSurface { .. } => panic!("expected CpuImage sentinel"),
-        }
-    }
-
-    #[test]
-    fn animated_player_gpu_cap_transitions_to_cpu_cache_and_replays_without_redecode() {
-        let temp = tempfile::tempdir().unwrap();
-        let zip_path = temp.path().join("anim_gpu_cap_det.zip");
-        write_test_gif_zip(
-            &zip_path,
-            &[
-                [255, 0, 0, 255],
-                [0, 255, 0, 255],
-                [0, 0, 255, 255],
-                [255, 255, 0, 255],
-                [255, 0, 255, 255],
-            ],
-        );
-
-        let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
-        let (tx, rx) = flume::bounded(2);
-        let gc = TextureGcQueue::new();
-        let target_box = Arc::new(AtomicU64::new(0));
-        let control = Arc::new(PlayerControl::new());
-        let ctrl_bg = Arc::clone(&control);
-        let seen_modes = Arc::new(Mutex::new(Vec::<FrameCacheMode>::new()));
-        let seen_modes_bg = Arc::clone(&seen_modes);
-
-        let handle = std::thread::spawn(move || {
-            run_player_loop_core(
-                21,
-                archive,
-                0,
-                target_box,
-                ctrl_bg,
-                gc,
-                tx,
-                1024 * 1024,
-                2,
-                |w, h, _rgba, _box, mode| {
-                    seen_modes_bg.lock().unwrap().push(mode);
-                    let simulated_gpu = mode == FrameCacheMode::GpuOrCpu;
-                    let tag = if simulated_gpu {
-                        [0, 0, 255, 255] // GPU sentinel
-                    } else {
-                        [255, 0, 0, 255] // CPU sentinel
-                    };
-                    let (visual, cached) = make_tagged_cpu_visual(w, h, tag);
-                    let cached_opt =
-                        (mode != FrameCacheMode::None).then_some((cached, simulated_gpu));
-                    Some((visual, cached_opt))
-                },
-            );
-        });
-
-        let mut tags = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while tags.len() < 10 && Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(AnimatedFrameEvent::Frame { generation, image }) => {
-                    assert_eq!(generation, 21);
-                    tags.push(first_pixel_of_cpu_visual(&image) == [0, 0, 255, 255]);
-                }
-                Ok(AnimatedFrameEvent::Error { message, .. }) => {
-                    panic!("unexpected deterministic gpu-cap error: {message}");
-                }
-                Err(_) => {}
-            }
-        }
-        control.cancel();
-        handle.join().unwrap();
-
-        assert_eq!(
-            *seen_modes.lock().unwrap(),
-            vec![
-                FrameCacheMode::GpuOrCpu,
-                FrameCacheMode::GpuOrCpu,
-                FrameCacheMode::CpuOnly,
-                FrameCacheMode::CpuOnly,
-                FrameCacheMode::CpuOnly,
-            ],
-            "pass1 の2フレーム目以降は CpuOnly へ遷移し、2周目は再デコードしないべき"
-        );
-        assert_eq!(
-            tags,
-            vec![true, true, false, false, false, true, true, false, false, false],
-            "2周分の再生で GPU2フレーム + CPU3フレームの順が維持されるべき"
-        );
-    }
-
-    #[test]
-    fn animated_player_gpu_cap_then_byte_budget_exceeded_drops_cache_and_streams() {
-        let temp = tempfile::tempdir().unwrap();
-        let zip_path = temp.path().join("anim_gpu_cap_budget.zip");
-        write_test_gif_zip(
-            &zip_path,
-            &[
-                [255, 0, 0, 255],
-                [0, 255, 0, 255],
-                [0, 0, 255, 255],
-                [255, 255, 0, 255],
-            ],
-        );
-
-        let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
-        let (tx, rx) = flume::bounded(2);
-        let gc = TextureGcQueue::new();
-        let target_box = Arc::new(AtomicU64::new(0));
-        let control = Arc::new(PlayerControl::new());
-        let ctrl_bg = Arc::clone(&control);
-        let seen_modes = Arc::new(Mutex::new(Vec::<FrameCacheMode>::new()));
-        let seen_modes_bg = Arc::clone(&seen_modes);
-
-        // 1 フレーム = 4x4x4 = 64 bytes。予算 192 bytes (3 フレーム) かつ GPU 上限 2 フレーム
-        let handle = std::thread::spawn(move || {
-            run_player_loop_core(
-                22,
-                archive,
-                0,
-                target_box,
-                ctrl_bg,
-                gc,
-                tx,
-                192,
-                2,
-                |w, h, _rgba, _box, mode| {
-                    seen_modes_bg.lock().unwrap().push(mode);
-                    let simulated_gpu = mode == FrameCacheMode::GpuOrCpu;
-                    let (visual, cached) = make_tagged_cpu_visual(w, h, [1, 2, 3, 255]);
-                    let cached_opt =
-                        (mode != FrameCacheMode::None).then_some((cached, simulated_gpu));
-                    Some((visual, cached_opt))
-                },
-            );
-        });
-
-        let mut received = 0usize;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while received < 6 && Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(AnimatedFrameEvent::Frame { generation, .. }) => {
-                    assert_eq!(generation, 22);
-                    received += 1;
-                }
-                Ok(AnimatedFrameEvent::Error { message, .. }) => {
-                    panic!("unexpected gpu-cap-budget error: {message}");
-                }
-                Err(_) => {}
-            }
-        }
-        control.cancel();
-        handle.join().unwrap();
-
-        let modes = seen_modes.lock().unwrap().clone();
-        assert!(modes.len() >= 6, "ストリーミング移行で再デコードが走るべき: {modes:?}");
-        assert_eq!(
-            &modes[..4],
-            &[
-                FrameCacheMode::GpuOrCpu,
-                FrameCacheMode::GpuOrCpu,
-                FrameCacheMode::CpuOnly,
-                FrameCacheMode::None,
-            ]
-        );
-        assert!(
-            modes[3..].iter().all(|&m| m == FrameCacheMode::None),
-            "予算超過後はすべてストリーミング (None) になるべき: {modes:?}"
-        );
-    }
-
-    #[test]
-    fn animated_player_zero_gpu_cap_requests_cpu_only_even_when_gpu_available() {
-        let temp = tempfile::tempdir().unwrap();
-        let zip_path = temp.path().join("anim_zero_gpu_det.zip");
-        write_test_gif_zip(
-            &zip_path,
-            &[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]],
-        );
-
-        let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
-        let (tx, rx) = flume::bounded(2);
-        let gc = TextureGcQueue::new();
-        let target_box = Arc::new(AtomicU64::new(0));
-        let control = Arc::new(PlayerControl::new());
-        let ctrl_bg = Arc::clone(&control);
-        let seen_modes = Arc::new(Mutex::new(Vec::<FrameCacheMode>::new()));
-        let seen_modes_bg = Arc::clone(&seen_modes);
-
-        let handle = std::thread::spawn(move || {
-            run_player_loop_core(
-                23,
-                archive,
-                0,
-                target_box,
-                ctrl_bg,
-                gc,
-                tx,
-                1024 * 1024,
-                0,
-                |w, h, _rgba, _box, mode| {
-                    seen_modes_bg.lock().unwrap().push(mode);
-                    let (visual, cached) = make_tagged_cpu_visual(w, h, [9, 9, 9, 255]);
-                    Some((visual, Some((cached, mode == FrameCacheMode::GpuOrCpu))))
-                },
-            );
-        });
-
-        let mut received = 0usize;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while received < 6 && Instant::now() < deadline {
-            if let Ok(AnimatedFrameEvent::Frame { generation, .. }) =
-                rx.recv_timeout(Duration::from_millis(200))
-            {
-                assert_eq!(generation, 23);
-                received += 1;
-            }
-        }
-        control.cancel();
-        handle.join().unwrap();
-
-        assert_eq!(received, 6);
-        assert_eq!(
-            *seen_modes.lock().unwrap(),
-            vec![
-                FrameCacheMode::CpuOnly,
-                FrameCacheMode::CpuOnly,
-                FrameCacheMode::CpuOnly,
-            ]
-        );
     }
 }

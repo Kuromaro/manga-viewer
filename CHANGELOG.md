@@ -4,6 +4,42 @@
 
 ## [Unreleased]
 
+## [v2.18.0] - 2026-12-27
+
+### ⚡ パフォーマンス・メモリ改善 (`manga-core` `v7.2.0`)
+- **うごイラ・アニメーション画像の共通 GPU 共有リング 6 枠移行＆ CPU 2 モード再生**:
+  - `media/gpu_ring.rs`（`Rgba8FrameUploader`, `SHARED_RGBA8_RING_SLOT_COUNT = 6`）を新設し、うごイラとアニメーション WebP / GIF を動画プレイヤーと同じ 6 枠の D3D11 共有リングバッファへ統合してフレーム単位の GPU テクスチャ／NT ハンドル常駐を削減しました。
+  - うごイラに CPU 2 モード再生（予算 `96 MiB` 以内は全フレーム CPU RGBA8 保持、超過時は先読み `12` フレームのストリーミング再生）および未キャッシュのソリッド 7z 向け縮小フォールバック安全弁（`256 MiB`）を導入しました。
+  - `ANIM_RESIZER` の内部ワークバッファが `8 MiB` を超えた直後に自動解放するようにしました。
+- **リーダーのページキャッシュ上限・先読み並列数の適正化と退避優先順位修正**:
+  - `PREFETCH_WORKER_COUNT` を `4 → 2`、`PAGE_CACHE_LIMIT` を `16 → 12`、`PAGE_CACHE_MAX_BYTES` を `256 MiB → 144 MiB` に調整しました（`PREFETCH_AHEAD = 6` / `PREFETCH_BEHIND = 2` は維持）。
+  - `retain_page_cache_by_distance` に `cache_retention_key` を導入し、退避優先順位を「表示中見開き → 前方先読み → 後方保持 → それ以前の履歴」に揃えて、先読み完了直後のページが過去履歴に負けて即座に破棄される重複デコード（スラッシング）を解消しました。
+  - 実アプリ計測（`perf-log`、`32168` → `36124`）で `peak_alloc_mb: 405.64 → 290.26 MiB`（−28.4%）、`peak_ws_mb: 676.77 → 480.55 MiB`（−29.0%）、連続閲覧時の重複デコード 0 件、終了時 `live_alloc_mb: 0.94 MiB` / VRAM `0.00` を確認しました。また `36088`（`2160 px` 相当・`2456×2456` PNG + `1080×1080` `webp_anim` + うごイラ + `webm`）で `peak_alloc_mb: 279.94 MiB`（`2248` の 4 並列時 `402.44 MiB` から −122.50 MiB）、終了時 `live_alloc_mb: 0.93 MiB` / VRAM `0.00` を確認しました。
+- **想定外メモリ残存の解消＆不透明 VP8 WebP の RGB デコード**:
+  - 書籍クローズ時にリサイザ内部バッファと共有 GPU コンテキストを解放するようにし、`MITCHELL_RESIZER` も 800 万画素超または内部バッファ `8 MiB` 超で自動解放するようにしました。
+  - 不透明な非可逆 WebP 静止画（`VP8`）を `wpd` から RGB（3ch）で直接出力し、後段 Mitchell リサイズ時の `alpha_buffer` 確保と 4ch 処理を省略しました。
+- **本棚サムネイルの省メモリ化**:
+  - 本棚サムネイルキャッシュ上限を `600 → 240` に引き下げ、横長表紙のデコード時中央クロップ（`240×340` 基準）を追加しました。
+- **`perf-log` 診断拡張**:
+  - `mem_diag` 等の診断出力を拡張し、`redb` ストアレジストリ・ペンディングサムネイル・GPU コンテキスト・リサイザの保持状況を計測可能にしました。
+
+### 🐛 バグ修正
+- **アニメーション WebP / GIF・うごイラの `1,920 px` 解像度上限を動画と統一**:
+  - 動画（`wmf_player.rs`）と同様、`resolve_media_target_box` を用いて **GPU 共有リング経路では `1,920 px` で頭打ちにせず物理表示サイズをそのまま利用**し、`1,920 px` 上限は CPU フォールバック経路および `target_box` 未指定時のみ適用するよう修正しました（`96 MiB` CPU 予算／ソリッド 7z `256 MiB` 安全弁は維持）。
+- **うごイラのウィンドウ拡大リサイズ追従・デバイスロスト時の GPU 判定リセット**:
+  - `UgoiraResizeInfo` / `should_restart_ugoira_for_resize` を追加し、うごイラ表示中にウィンドウを拡大して出力解像度が実際に上がる場合のみデバウンス後に再起動するよう修正しました（縮小・元解像度済み・ソリッド 7z 予算上限到達時・CPU フォールバック `1,920 px` 上限到達時は不要な再起動を抑制）。
+  - `Rgba8FrameUploader::try_upload_gpu` で D3D11 デバイスロスト・スロット作成失敗・`get_or_init() == None` 時に `self.gpu` を `None` へリセットし、`has_gpu()` が CPU フォールバック経路（`1,920 px` 上限）へ正しく切り替わるようにしました（次回フレーム以降で再取得を再試行）。
+
+### 🔧 公開 API 追加 (`manga-core` `v7.2.0` MINOR)
+- `MangaArchive::has_solid_blocks(&self) -> bool` / `MangaArchive::are_all_solid_blocks_cached(&self) -> bool` を追加しました。
+- 診断用の `store::store_registry_stats() -> (usize, usize, usize, usize, usize)` を追加しました。
+
+### 🧪 テスト
+- `manga-core` 192 件（単体 187 / 統合 1 / doc 4）、`manga-viewer` 単体 114 件・E2E 全 18 件（`e2e_reader` 6 / `e2e_settings` 2 / `e2e_shelf` 7 / `e2e_ui_components` 3）の通過を確認しました。
+
+### 🔧 依存関係
+- 依存クレートの追加・更新はありません（`RUST_THIRD_PARTY_LICENSES` 同期不要）。
+
 ## [v2.17.0] - 2026-12-27
 
 ### ✨ 新機能 (`manga-core` `v7.1.0`)

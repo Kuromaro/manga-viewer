@@ -371,6 +371,36 @@ impl SevenZArchiveState {
         }
     }
 
+    /// ソリッド圧縮ブロック（2つ以上のストリームを含むブロック）を1つ以上持つか返す
+    #[inline]
+    pub(crate) fn has_solid_block(&self) -> bool {
+        self.entry_locations.iter().any(|loc| loc.is_solid_block)
+    }
+
+    /// すべてのソリッドブロック対象ページが既に `Completed` かつオンメモリ保持されており、再展開なしでランダムアクセスできるか返す
+    pub(crate) fn are_all_solid_blocks_cached(&self) -> bool {
+        for (page_idx, loc) in self.entry_locations.iter().enumerate() {
+            if !loc.is_solid_block {
+                continue;
+            }
+            let Some(bi) = loc.block_index else {
+                continue;
+            };
+            let is_cached = self
+                .solid_block_slots
+                .get(bi)
+                .and_then(|slot| slot.state.lock().ok())
+                .is_some_and(|guard| {
+                    matches!(guard.status, SolidBlockStatus::Completed)
+                        && guard.pages.contains_key(&page_idx)
+                });
+            if !is_cached {
+                return false;
+            }
+        }
+        true
+    }
+
     /// テスト用: ソリッドキャッシュ総量上限を差し替える
     #[cfg(test)]
     pub(crate) fn set_max_solid_cache_bytes(&mut self, limit: usize) {

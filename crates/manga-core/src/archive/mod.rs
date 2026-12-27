@@ -882,6 +882,24 @@ impl MangaArchive {
         matches!(self.backend, ArchiveBackend::SevenZ(_))
     }
 
+    /// ソリッド圧縮ブロック（2つ以上のストリームを共有するブロック）を含むかどうかを返す（7z 以外は false）
+    #[inline]
+    pub fn has_solid_blocks(&self) -> bool {
+        match &self.backend {
+            ArchiveBackend::SevenZ(state) => state.has_solid_block(),
+            _ => false,
+        }
+    }
+
+    /// すべてのソリッドブロックが既にオンメモリキャッシュ済みか返す（非ソリッド・7z 以外は true）
+    #[inline]
+    pub fn are_all_solid_blocks_cached(&self) -> bool {
+        match &self.backend {
+            ArchiveBackend::SevenZ(state) => state.are_all_solid_blocks_cached(),
+            _ => true,
+        }
+    }
+
     /// バックグラウンド展開がキャンセル済みかどうかを返す（7z 以外は false）
     pub fn is_background_work_cancelled(&self) -> bool {
         match &self.backend {
@@ -1561,9 +1579,6 @@ impl MangaArchive {
         {
             return Ok(None);
         }
-        if decoder.set_format(wpd::api::Format::Rgba).is_err() {
-            return Ok(None);
-        }
         match decoder.open_borrowed(bytes) {
             Ok(()) => {}
             Err(wpd::api::Error::TooLarge) => {
@@ -1605,6 +1620,73 @@ impl MangaArchive {
         let height = info.height as u32;
         Self::validate_image_dimensions(width, height)?;
 
+        // 不透明な非可逆 WebP 静止画（VP8）のみ RGB（3ch）で出力し、後段 Mitchell リサイズ時の
+        // alpha_buffer 確保・4ch 処理を省く。
+        // - VP8L（ロスレス）は wpd の next_frame_into が RGBA/BGRA 専用であり、next_frame(Rgb) では
+        //   内部 ARGB（4 B/px）+ output（3 B/px）+ rgb（3 B/px）= 10 B/px とコピー負荷が悪化するため、
+        //   4 B/px 直接デコード経路（next_frame_into）を維持する。
+        // - 透過またはアニメーション WebP は安全側で RGBA（4ch）を維持する。
+        let use_rgb =
+            !info.is_animation && !info.has_alpha && info.coding == wpd::api::Coding::Lossy;
+        if use_rgb {
+            if decoder.set_format(wpd::api::Format::Rgb).is_err() {
+                return Ok(None);
+            }
+            let row_bytes = (width as usize)
+                .checked_mul(3)
+                .ok_or(CoreError::ImagePixelsTooLarge { width, height })?;
+            let total_bytes = row_bytes
+                .checked_mul(height as usize)
+                .ok_or(CoreError::ImagePixelsTooLarge { width, height })?;
+
+            let rgb = {
+                let pic = match decoder.next_frame() {
+                    Ok(Some(pic)) => pic,
+                    Ok(None) => return Ok(None),
+                    Err(wpd::api::Error::TooLarge) => {
+                        Self::validate_image_dimensions(width, height)?;
+                        return Err(CoreError::ImagePixelsTooLarge { width, height });
+                    }
+                    Err(wpd::api::Error::NoMemory) => {
+                        return Err(CoreError::ArchiveMemoryLimitExceeded(format!(
+                            "wpd failed to allocate memory while decoding WebP ({width}x{height})"
+                        )));
+                    }
+                    Err(_) => return Ok(None),
+                };
+                if pic.width() != width as i32
+                    || pic.height() != height as i32
+                    || pic.format() != wpd::api::Format::Rgb
+                    || pic.planes() != 1
+                    || pic.rows(0) != info.height
+                    || pic.has_alpha()
+                {
+                    return Ok(None);
+                }
+
+                let mut rgb = Vec::new();
+                rgb.try_reserve_exact(total_bytes).map_err(|e| {
+                    CoreError::ArchiveMemoryLimitExceeded(format!(
+                        "WebP デコードバッファの確保に失敗しました ({width}x{height}): {e}"
+                    ))
+                })?;
+                for y in 0..info.height {
+                    let row = pic.row(0, y);
+                    let Some(src) = row.get(..row_bytes) else {
+                        return Ok(None);
+                    };
+                    rgb.extend_from_slice(src);
+                }
+                rgb
+            };
+            drop(decoder);
+
+            return Ok(image::RgbImage::from_raw(width, height, rgb).map(DynamicImage::ImageRgb8));
+        }
+
+        if decoder.set_format(wpd::api::Format::Rgba).is_err() {
+            return Ok(None);
+        }
         let row_bytes = (width as usize)
             .checked_mul(4)
             .ok_or(CoreError::ImagePixelsTooLarge { width, height })?;

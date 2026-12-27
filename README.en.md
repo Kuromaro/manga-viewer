@@ -17,19 +17,13 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 - **On-demand viewport loading & progressive parallel thumbnails**  
   Uses a variable-column virtualized scrolling grid with fixed card width and centered alignment to handle tens of thousands of books while rendering only visible rows. Includes always-visible vertical overlay scrollbars (supporting drag and track click) across the shelf, settings modal, dropdowns, and dialogs. Uncached thumbnails are generated in a single pipeline reusing scanned metadata with a `Condvar` bounded queue, prioritizing visible and selected items (up to 64 books) with debouncing, displaying progress at the bottom-right, and updating progressively as they finish (with fallback cards on failure).
 - **Bounded worker-pool prefetch & atomic book switching**  
-  Prefetches adjacent pages using a bounded worker thread pool (4 workers, 6 pages ahead / 2 behind, automatic retry). When switching to the next/previous book, the previous view is kept on screen until the new cover is ready to prevent black-screen flicker.
+  Prefetches adjacent pages using a bounded worker thread pool (2 workers, 6 pages ahead / 2 behind, automatic retry). When switching to the next/previous book, the previous view is kept on screen until the new cover is ready to prevent black-screen flicker.
 
-### 2. Wide Format Support
-- **Archives & E-books**:
-  - **ZIP / CBZ** (`.zip`, `.cbz`) & **7z / CB7** (`.7z`, `.cb7`): Standard comic archive formats, including large files.
-  - **EPUB** (`.epub`): Displays pages in the book's reading order.
-  - **PDF** (`.pdf`): Opens and displays smoothly, including large files (with rotation, transparency, and permission-protected PDF support).
-- **Still Images (inside archives)**:
-  - **JPEG** (`.jpg`, `.jpeg`) / **PNG** (`.png`) / **WebP** (`.webp`, with transparency) / **BMP** (`.bmp`) / **GIF** (`.gif`)
-- **Video & Animation**:
-  - **Animated WebP / GIF** (`.webp`, `.gif`, inside archives): Automatically detects multi-frame images and plays them in an auto-loop with forced single-page display (treated as regular still images for the shelf, thumbnails, and cover setting).
-  - **MP4 / M4V / WebM** (`.mp4`, `.m4v`, `.webm`): Auto-loop playback for standalone files and videos inside archives (video-only; no audio or seek bar yet).
-  - **pixiv Ugoira** (`animation.json` / `ugoira.json`): Smooth auto-loop playback.
+### 2. Supported Formats
+- **Archives & E-books**: `zip` / `cbz` / `7z` / `cb7` / `epub` / `pdf`
+- **Images (inside archives)**: `jpg` / `jpeg` / `png` / `webp` / `bmp` / `gif`
+- **Animation (inside archives)**: Animated `webp` / `gif`, pixiv Ugoira (`animation.json` / `ugoira.json`) — auto-loop
+- **Video (standalone & inside archives)**: `mp4` / `m4v` / `webm` — video-only, auto-loop
 
 ### 3. Smart Library Management, Search & Duplicate Detection
 - **Windows natural sorting (`StrCmpLogicalW`) & per-folder preferences**: Matches Windows Explorer ordering and re-sorts immediately without rescanning. Shelf sort order and default view mode are remembered per folder with no history entry limit (defaulting to natural order and spread view for new folders).
@@ -41,7 +35,7 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 ### 4. Comfortable Reading UI & Layout
 - **Seamless center-gutter spread stage & front-matter detection**: Automatically displays covers, final pages, and landscape pages centered singly, and pads narrow right-side pages on the right edge. Supports `S` (advance 1 page), `V` (toggle spread / single page), and `T` (set current page as cover), saved per book.
 - **Floating island pill HUD**: Top header bar unified with the shelf header (with fullscreen and close buttons) and bottom floating pill HUD (monospace page counter, RTL seek bar, settings flyout, tooltips with shortcuts), auto-hiding cursor while reading, and fast 85ms key-repeat page turning.
-- **D3D11 shared-texture video/ugoira & O(1) Mitchell downsampling for still images (256 MiB budget)**: Renders D3D11VA video and ugoira via D3D11 shared textures (`PaintSurface`), while downscaling still images to the physical stage size via SIMD Mitchell filtering before converting to `BGRA` for predictable O(1) memory and low peak RAM. Combined with lock-free Stored/Deflated ZIP caching, SIMD CRC32 (`crc32fast`) verification, single-pass decoding (`zune-jpeg` / `wpd`), lazy `mmap` direct PDF decoding, zero-copy 7z decoding, serialized `open_book` loading, and chunked dimension scanning, rapid page flipping and book switching stay responsive even on high-resolution manga (page cache limit: 16 pages / estimated 256 MiB).
+- **D3D11 shared-texture video/animation (6-slot ring) & O(1) Mitchell downsampling for still images (144 MiB budget)**: Renders D3D11VA video, ugoira, and animated WebP/GIF via D3D11 shared textures (`PaintSurface`, shared 6-slot ring buffer), while downscaling still images to the physical stage size via SIMD Mitchell filtering before converting to `BGRA` for predictable O(1) memory and low peak RAM. Combined with lock-free Stored/Deflated ZIP caching, SIMD CRC32 (`crc32fast`) verification, single-pass decoding (`zune-jpeg` / `wpd` with RGB decoding for opaque VP8), lazy `mmap` direct PDF decoding, zero-copy 7z decoding, serialized `open_book` loading, and chunked dimension scanning, rapid page flipping and book switching stay responsive even on high-resolution manga (page cache limit: 12 pages / estimated 144 MiB).
 
 ### 5. Customization, About & Security
 - **Native Windows 11 look (Mica / Mica Alt & integrated custom titlebar)**: Integrates the titlebar into the shelf header with native window dragging, Snap Layouts, and caption buttons. Choose between **Mica**, **Mica Alt**, or **Solid** backgrounds for the shelf, and customize the reader background color via presets (Black / Dark Gray / Gray / White) or a custom HEX value.

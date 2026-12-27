@@ -23,6 +23,74 @@ mod enabled {
     const AGG_FLUSH_EVERY_TICKS: u32 = 4; // 2 秒ごとに高頻度処理の集計を出力
     const MB: f64 = 1024.0 * 1024.0;
 
+    static LIVE_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+    static PEAK_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+    #[inline]
+    fn track_alloc(size: usize) {
+        let next = LIVE_ALLOC_BYTES.fetch_add(size, Ordering::Relaxed).saturating_add(size);
+        PEAK_ALLOC_BYTES.fetch_max(next, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn track_dealloc(size: usize) {
+        let _ = LIVE_ALLOC_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(size))
+        });
+    }
+
+    /// `perf-log` 有効時のみ `main.rs` に設置される軽量アロケーション計測ラッパー。
+    /// `live_alloc_mb` / `peak_alloc_mb` と OS の `private_mb` / `ws_mb` を比較し、
+    /// Rust ヒープ保持とアロケータ/ドライバ/OS 側保持を切り分ける。
+    pub struct TrackingAllocator;
+
+    unsafe impl std::alloc::GlobalAlloc for TrackingAllocator {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let ptr = unsafe { std::alloc::System.alloc(layout) };
+            if !ptr.is_null() {
+                track_alloc(layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let ptr = unsafe { std::alloc::System.alloc_zeroed(layout) };
+            if !ptr.is_null() {
+                track_alloc(layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            track_dealloc(layout.size());
+            unsafe { std::alloc::System.dealloc(ptr, layout) };
+        }
+
+        unsafe fn realloc(
+            &self,
+            ptr: *mut u8,
+            layout: std::alloc::Layout,
+            new_size: usize,
+        ) -> *mut u8 {
+            let new_ptr = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
+            if !new_ptr.is_null() {
+                if new_size > layout.size() {
+                    track_alloc(new_size - layout.size());
+                } else if new_size < layout.size() {
+                    track_dealloc(layout.size() - new_size);
+                }
+            }
+            new_ptr
+        }
+    }
+
+    #[inline]
+    fn alloc_snapshot_mb() -> (f64, f64) {
+        let live = LIVE_ALLOC_BYTES.load(Ordering::Relaxed) as f64 / MB;
+        let peak = PEAK_ALLOC_BYTES.load(Ordering::Relaxed) as f64 / MB;
+        (live, peak)
+    }
+
     #[derive(Clone, Copy, Default)]
     struct MemSnapshot {
         ws_mb: f64,
@@ -187,7 +255,22 @@ mod enabled {
                 let _ = h.join();
             }
             flush_aggs(&self.state);
-            write_line(&self.state, "app_exit", None, "{}");
+            let (strong_stores, alive_weak, pending_cnt, pending_bytes, pending_cap) =
+                manga_core::store::store_registry_stats();
+            #[cfg(windows)]
+            let gpu_init = crate::media::gpu_context::GpuMediaContext::is_initialized();
+            #[cfg(not(windows))]
+            let gpu_init = false;
+            let pre_detail = format!(
+                "{{\"stores\":{strong_stores},\"weak_stores\":{alive_weak},\"pending_thumbs\":{pending_cnt},\"pending_bytes\":{pending_bytes},\"pending_cap\":{pending_cap},\"gpu_ctx\":{gpu_init}}}"
+            );
+            write_line(&self.state, "app_exit_pre_gpu", None, &pre_detail);
+            #[cfg(windows)]
+            let gpu_dropped = crate::media::gpu_context::GpuMediaContext::release();
+            #[cfg(not(windows))]
+            let gpu_dropped = false;
+            let exit_detail = format!("{{\"gpu_ctx_dropped\":{gpu_dropped}}}");
+            write_line(&self.state, "app_exit", None, &exit_detail);
             let _ = self.state.writer.lock().flush();
         }
     }
@@ -263,6 +346,7 @@ mod enabled {
     ) -> std::io::Result<()> {
         let t_ms = state.start.elapsed().as_millis();
         let m = win_mem::snapshot();
+        let (live_alloc_mb, peak_alloc_mb) = alloc_snapshot_mb();
         let view = view_name(state.view_code.load(Ordering::Relaxed));
         let pc_len = state.page_cache_len.load(Ordering::Relaxed);
         let pc_mb = state.page_cache_bytes.load(Ordering::Relaxed) as f64 / MB;
@@ -277,12 +361,15 @@ mod enabled {
         let line = format!(
             "{{\"t_ms\":{t_ms},\"kind\":\"{kind}\",\"dur_ms\":{dur_field},\"view\":\"{view}\",\
 \"ws_mb\":{ws:.2},\"private_mb\":{priv_m:.2},\"peak_ws_mb\":{pws:.2},\
+\"live_alloc_mb\":{la:.2},\"peak_alloc_mb\":{pa:.2},\
 \"vram_local_mb\":{vl:.2},\"vram_budget_mb\":{vb:.2},\"vram_shared_mb\":{vs:.2},\
 \"page_cache_len\":{pc_len},\"page_cache_mb\":{pc_mb:.2},\
 \"thumb_cache_len\":{tc_len},\"gc_pending_len\":{gc_len},\"detail\":{detail_json}}}\n",
             ws = m.ws_mb,
             priv_m = m.private_mb,
             pws = m.peak_ws_mb,
+            la = live_alloc_mb,
+            pa = peak_alloc_mb,
             vl = m.vram_local_mb,
             vb = m.vram_budget_mb,
             vs = m.vram_shared_mb,

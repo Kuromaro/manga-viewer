@@ -20,6 +20,11 @@ const MIN_WINDOW_WIDTH_PX: f32 = 1024.0;
 /// 最小ウィンドウ高さ（論理px: ヘッダー＋カード2行が収まる高さ）
 const MIN_WINDOW_HEIGHT_PX: f32 = 684.0;
 
+#[cfg(feature = "perf-log")]
+#[global_allocator]
+static GLOBAL_ALLOC: manga_viewer::platform::perf_log::TrackingAllocator =
+    manga_viewer::platform::perf_log::TrackingAllocator;
+
 fn main() {
     let _perf_log = manga_viewer::platform::perf_log::init();
     let initial_arg = std::env::args_os().nth(1).map(PathBuf::from);

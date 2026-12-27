@@ -289,6 +289,8 @@ where
     {
         return Ok(None);
     }
+    // wpd の next_frame_into は RGBA / BGRA のみ対応しており、コールバック契約および
+    // 背景色・部分フレーム透過合成の安全性からアニメーションは RGBA（4ch）固定とする。
     if decoder.set_format(wpd::api::Format::Rgba).is_err() {
         return Ok(None);
     }

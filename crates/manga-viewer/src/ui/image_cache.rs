@@ -86,6 +86,11 @@ impl<K: Eq + Hash + Clone> ManagedImageCache<K> {
         self.map.len()
     }
 
+    #[cfg(feature = "perf-log")]
+    pub fn diag_stats(&self) -> (usize, usize, usize) {
+        (self.map.len(), self.map.capacity(), self.order.len())
+    }
+
     pub fn contains_key(&self, key: &K) -> bool {
         self.map.contains_key(key)
     }

@@ -9,8 +9,9 @@ use manga_core::{
     BatchThumbnailItem, BatchThumbnailTarget, LibraryManager, MangaArchive, SupportedFormat,
 };
 
-use crate::image_util::decode_bytes_to_render_image;
+use crate::image_util::decode_thumbnail_to_render_image;
 use crate::media::wmf_player::{extract_first_frame_jpeg, WmfVideoSource};
+use crate::shelf::{THUMB_MAX_HEIGHT, THUMB_MAX_WIDTH};
 
 /// サムネイル生成のディスク I/O 競合を防ぐ直列化ロック
 static THUMBNAIL_IO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -95,8 +96,14 @@ fn cached_thumb_worker_tx() -> &'static flume::Sender<CachedThumbLoadJob> {
                         if job.folder_gen_ref.load(Ordering::SeqCst) != job.folder_gen {
                             continue;
                         }
-                        let decoded =
-                            bytes_opt.and_then(|bytes| decode_bytes_to_render_image(&bytes).ok());
+                        let decoded = bytes_opt.and_then(|bytes| {
+                            decode_thumbnail_to_render_image(
+                                &bytes,
+                                THUMB_MAX_WIDTH,
+                                THUMB_MAX_HEIGHT,
+                            )
+                            .ok()
+                        });
                         #[cfg(feature = "perf-log")]
                         crate::platform::perf_log::record_agg(
                             "thumb_cache_read",
@@ -426,7 +433,7 @@ fn generate_wmf_fallback_thumb(
     .ok()?;
     let token_str = token_path.to_string_lossy().to_string();
     let render_image = if decode_render_image {
-        decode_bytes_to_render_image(&normalized_jpeg).ok()
+        decode_thumbnail_to_render_image(&normalized_jpeg, THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT).ok()
     } else {
         None
     };

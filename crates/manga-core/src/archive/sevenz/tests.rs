@@ -418,6 +418,8 @@ fn test_solid_sevenz_ugoira_single_pass_caches_all_frames_on_open() {
     );
 
     let archive = MangaArchive::open(&archive_path).unwrap();
+    assert!(archive.has_solid_blocks());
+    assert!(archive.are_all_solid_blocks_cached());
     let meta = archive.ugoira_metadata().expect("ugoira metadata must exist");
     assert_eq!(meta.frames.len(), 3);
     assert_eq!(meta.frames[0].delay, 60);
@@ -480,6 +482,10 @@ fn test_solid_sevenz_reextraction_keeps_cached_bytes_total_exact() {
         assert_eq!(state.cached_bytes_total.load(Ordering::Acquire), actual_sum);
         assert!(!guard.pages.contains_key(&0), "01.png は退避済みであるべき");
     }
+    assert!(
+        !archive.are_all_solid_blocks_cached(),
+        "一部ページが退避されたソリッド 7z は false を返すべき"
+    );
 
     // 退避済みページを再要求し、残存ページを上書きしながら再展開させる
     assert_eq!(archive.extract_page_bytes(0).unwrap(), img0);
@@ -501,4 +507,26 @@ fn test_solid_sevenz_reextraction_keeps_cached_bytes_total_exact() {
             "再展開時の上書き挿入で cached_bytes_total が実容量と乖離してはならない"
         );
     }
+}
+
+#[test]
+fn test_non_solid_sevenz_reports_no_solid_blocks() {
+    let dir = tempdir().unwrap();
+    let archive_path = dir.path().join("non_solid_ugoira.7z");
+    let frame0 = make_test_png(32, 32, [10, 20, 30]);
+    let frame1 = make_test_png(32, 32, [40, 50, 60]);
+    let ugoira_json = br#"{"frames":[{"file":"000000.png","delay":50},{"file":"000001.png","delay":50}]}"#;
+
+    write_non_solid_7z(
+        &archive_path,
+        &[
+            ("000000.png", &frame0),
+            ("000001.png", &frame1),
+            ("animation.json", ugoira_json),
+        ],
+    );
+
+    let archive = MangaArchive::open(&archive_path).unwrap();
+    assert!(!archive.has_solid_blocks());
+    assert!(archive.ugoira_metadata().is_some());
 }

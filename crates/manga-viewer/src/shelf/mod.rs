@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 
 use crate::i18n;
 
-use crate::image_util::decode_bytes_to_render_image;
+use crate::image_util::decode_thumbnail_to_render_image;
 use crate::input_bindings::{resolve_shelf_key_action, ShelfAction};
 use crate::shelf::card::{render_book_card, BookCardProps};
 use crate::shelf::dialogs::{
@@ -56,7 +56,9 @@ const GRID_GAP_PX: f32 = 20.0;
 const GRID_PAD_PX: f32 = 20.0;
 const CARD_WIDTH_PX: f32 = 170.0;
 const CARD_INFO_HEIGHT_PX: f32 = 52.0;
-const THUMB_CACHE_LIMIT: usize = 600;
+const THUMB_CACHE_LIMIT: usize = 240;
+pub(crate) const THUMB_MAX_WIDTH: u32 = 240;
+pub(crate) const THUMB_MAX_HEIGHT: u32 = 340;
 const VISIBLE_BUFFER_ROWS: usize = 3;
 
 pub enum ShelfEvent {
@@ -644,7 +646,9 @@ impl ShelfView {
         token_path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        if let Ok(render_img) = decode_bytes_to_render_image(jpeg_bytes) {
+        if let Ok(render_img) =
+            decode_thumbnail_to_render_image(jpeg_bytes, THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT)
+        {
             self.thumbnails.insert(book_path.to_path_buf(), render_img);
             self.report_thumb_cache_perf();
             if let Some(tok) = token_path {
@@ -1002,6 +1006,8 @@ impl ShelfView {
         self.is_checking_duplicates = false;
         self.thumbnails.clear();
         self.report_thumb_cache_perf();
+        #[cfg(feature = "perf-log")]
+        self.record_mem_diag("folder_switch_cleared");
         self.queued_thumbs.clear();
         self.queued_uncached.clear();
         self.active_priority_uncached.clear();
@@ -1083,6 +1089,8 @@ impl ShelfView {
                         );
                         view.all_books = books;
                         view.rebuild_filtered_indices(cx);
+                        #[cfg(feature = "perf-log")]
+                        view.record_mem_diag("folder_scan_loaded");
                         let restore_path = view.pending_restore_book_path.take();
                         if reset_to_top {
                             if !view.filtered_indices.is_empty() {

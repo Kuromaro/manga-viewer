@@ -1306,6 +1306,39 @@ pub fn clear_all_pending_thumbnails() {
     }
 }
 
+/// 診断用: オンメモリ redb ストアレジストリおよびペンディングバッファの保持状況を返す。
+/// 戻り値: `(strong_stores, alive_weak_stores, pending_thumb_count, pending_thumb_bytes, pending_thumb_map_cap)`
+pub fn store_registry_stats() -> (usize, usize, usize, usize, usize) {
+    let strong_stores = REDB_STORES
+        .get()
+        .and_then(|r| r.read().ok().map(|reg| reg.map.len()))
+        .unwrap_or(0);
+    let alive_weak_stores = REDB_WEAK_STORES
+        .get()
+        .and_then(|r| {
+            r.read()
+                .ok()
+                .map(|wmap| wmap.values().filter(|w| w.strong_count() > 0).count())
+        })
+        .unwrap_or(0);
+    let (pending_thumb_count, pending_thumb_bytes, pending_thumb_map_cap) = PENDING_THUMBNAIL_BYTES
+        .get()
+        .and_then(|r| {
+            r.read().ok().map(|cache| {
+                let bytes = cache.map.values().map(Vec::len).sum();
+                (cache.map.len(), bytes, cache.map.capacity())
+            })
+        })
+        .unwrap_or((0, 0, 0));
+    (
+        strong_stores,
+        alive_weak_stores,
+        pending_thumb_count,
+        pending_thumb_bytes,
+        pending_thumb_map_cap,
+    )
+}
+
 #[cfg(test)]
 pub(crate) static PENDING_META_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

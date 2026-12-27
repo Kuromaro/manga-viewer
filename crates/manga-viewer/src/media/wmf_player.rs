@@ -581,7 +581,7 @@ mod win_impl {
     fn align_video_dimension(val: u32, format: VideoSharedFormat) -> u32 {
         match format {
             VideoSharedFormat::Nv12 | VideoSharedFormat::P010 => (val + 1) & !1,
-            VideoSharedFormat::Bgra8 => val,
+            VideoSharedFormat::Bgra8 | VideoSharedFormat::Rgba8 => val,
         }
     }
 

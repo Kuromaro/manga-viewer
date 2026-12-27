@@ -60,12 +60,13 @@ mod win_impl {
         }
     }
 
-    /// 動画共有リングバッファ用フォーマット
+    /// 動画・うごイラ共有リングバッファ用フォーマット
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum VideoSharedFormat {
         Nv12,
         P010,
         Bgra8,
+        Rgba8,
     }
 
     impl VideoSharedFormat {
@@ -74,6 +75,7 @@ mod win_impl {
                 Self::Nv12 => DXGI_FORMAT_NV12,
                 Self::P010 => DXGI_FORMAT_P010,
                 Self::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
+                Self::Rgba8 => DXGI_FORMAT_R8G8B8A8_UNORM,
             }
         }
 
@@ -82,6 +84,7 @@ mod win_impl {
                 Self::Nv12 => WindowsSurfaceFormat::Nv12,
                 Self::P010 => WindowsSurfaceFormat::P010,
                 Self::Bgra8 => WindowsSurfaceFormat::Bgra8Unorm,
+                Self::Rgba8 => WindowsSurfaceFormat::Rgba8Unorm,
             }
         }
     }
@@ -157,6 +160,64 @@ mod win_impl {
             }
             Ok(true)
         }
+
+        /// CPU 側 RGBA8 バッファを共有スロットへ上書き転送する（NT 共有ハンドル・テクスチャを再利用）。
+        /// ミューテックス待機タイムアウト時は `Ok(false)` を返す。
+        pub fn try_upload_rgba8(
+            &self,
+            ctx: &ID3D11DeviceContext,
+            rgba: &[u8],
+            width: u32,
+            height: u32,
+            timeout_ms: u32,
+        ) -> Result<bool, String> {
+            if self.format != VideoSharedFormat::Rgba8
+                || self.width != width
+                || self.height != height
+            {
+                return Err("共有 RGBA8 スロットのフォーマットまたは寸法が一致しません".to_string());
+            }
+            let row_pitch = width
+                .checked_mul(4)
+                .ok_or_else(|| "画像行バイト数がオーバーフローしました".to_string())?;
+            let expected_len = (row_pitch as usize)
+                .checked_mul(height as usize)
+                .ok_or_else(|| "画像バッファ長がオーバーフローしました".to_string())?;
+            if rgba.len() != expected_len {
+                return Err(format!(
+                    "RGBA8 バッファ長が寸法と一致しません: {} != {}",
+                    rgba.len(),
+                    expected_len
+                ));
+            }
+            match try_acquire_keyed_mutex(&self.keyed_mutex, 0, timeout_ms) {
+                AcquireSyncOutcome::Acquired => {}
+                AcquireSyncOutcome::Timeout => return Ok(false),
+                AcquireSyncOutcome::Abandoned => {
+                    unsafe {
+                        let _ = self.keyed_mutex.ReleaseSync(0);
+                    }
+                    return Err("共有 RGBA8 テクスチャの KeyedMutex が放棄されました".to_string());
+                }
+                AcquireSyncOutcome::Error => {
+                    return Err("共有 RGBA8 テクスチャの KeyedMutex 取得に失敗しました".to_string());
+                }
+            }
+            let _guard = MutexGuard(&self.keyed_mutex);
+
+            // SAFETY: 寸法・フォーマット・バッファ長を検証済みで KeyedMutex 0 番を保持している。
+            unsafe {
+                ctx.UpdateSubresource(
+                    &self.texture,
+                    0,
+                    None,
+                    rgba.as_ptr() as *const _,
+                    row_pitch,
+                    0,
+                );
+            }
+            Ok(true)
+        }
     }
 
     /// アプリ側専用の D3D11 デバイスコンテキスト（GPUI と同一アダプタ LUID）
@@ -170,6 +231,25 @@ mod win_impl {
     static SHARED_CTX: OnceLock<Mutex<Option<Arc<GpuMediaContext>>>> = OnceLock::new();
 
     impl GpuMediaContext {
+        /// 診断用: 共有 `GpuMediaContext` が現在保持されているかを返す。
+        #[cfg(feature = "perf-log")]
+        pub fn is_initialized() -> bool {
+            SHARED_CTX
+                .get()
+                .and_then(|slot| slot.try_lock().map(|g| g.is_some()))
+                .unwrap_or(false)
+        }
+
+        /// 共有 `GpuMediaContext` を破棄し、保持中の `ID3D11Device` と関連共有 VRAM を解放する。
+        /// 既に取得済みの `Arc<GpuMediaContext>` は安全に継続利用でき、次回 `get_or_init()` で再生成される。
+        pub fn release() -> bool {
+            let Some(slot) = SHARED_CTX.get() else {
+                return false;
+            };
+            let dropped = slot.lock().take();
+            dropped.is_some()
+        }
+
         /// GPUI 側の D3D11 レンダラーが起動済みであれば、同一アダプタ上の `GpuMediaContext` を取得（遅延初期化・世代追従）。
         /// ヘッドレス E2E テスト等、D3D11 レンダラー未初期化環境では `None` を返す。
         pub fn get_or_init() -> Option<Arc<Self>> {
@@ -371,7 +451,7 @@ mod win_impl {
                 VideoSharedFormat::Nv12 | VideoSharedFormat::P010 => {
                     ((width + 1) & !1, (height + 1) & !1)
                 }
-                VideoSharedFormat::Bgra8 => (width, height),
+                VideoSharedFormat::Bgra8 | VideoSharedFormat::Rgba8 => (width, height),
             };
             if tex_w == 0 || tex_h == 0 || count == 0 {
                 return Err("動画リングバッファの寸法またはスロット数が不正です".to_string());
