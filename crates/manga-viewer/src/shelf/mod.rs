@@ -152,6 +152,7 @@ pub struct ShelfView {
     context_menu: Option<BookContextMenuState>,
     text_context_menu: Option<TextInputContextMenuState>,
     confirm_modal: Option<ConfirmModalState>,
+    update_badge_version: Option<String>,
 
     _subscriptions: Vec<Subscription>,
     on_event: Option<ShelfEventCallback>,
@@ -425,6 +426,7 @@ impl ShelfView {
             context_menu: None,
             text_context_menu: None,
             confirm_modal: None,
+            update_badge_version: None,
             _subscriptions: vec![sub_observe, sub_events],
             on_event: None,
         };
@@ -597,6 +599,17 @@ impl ShelfView {
             window,
             cx,
         );
+    }
+
+    pub fn set_update_badge_version(
+        &mut self,
+        version: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_badge_version != version {
+            self.update_badge_version = version;
+            cx.notify();
+        }
     }
 
     pub fn set_theme(&mut self, theme: ThemeTokens, cx: &mut Context<Self>) {

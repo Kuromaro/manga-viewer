@@ -464,20 +464,45 @@ impl ShelfView {
                         ))
                     })
                     .child(header_separator(theme))
-                    // 設定ボタン
-                    .child(header_icon_button(
-                        "btn-settings",
-                        icon(IconName::Settings, px(15.), theme.text).into_any_element(),
-                        i18n::t().shelf_settings,
-                        false,
-                        theme,
-                        cx.listener(|this, _, window, cx| {
-                            this.recent_dropdown_open = false;
-                            this.sort_dropdown_open = false;
-                            this.search_dropdown_open = false;
-                            this.emit_event(ShelfEvent::OpenSettings, window, cx);
-                        }),
-                    ))
+                    // 設定ボタン（新バージョン通知時は右上に小さなドットバッジを重ねる）
+                    .child({
+                        let settings_tip = match &self.update_badge_version {
+                            Some(ver) => i18n::fmt_update_settings_tooltip(ver),
+                            None => i18n::t().shelf_settings.to_string(),
+                        };
+                        let has_update_badge = self.update_badge_version.is_some();
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .child(header_icon_button(
+                                "btn-settings",
+                                icon(IconName::Settings, px(15.), theme.text).into_any_element(),
+                                settings_tip,
+                                false,
+                                theme,
+                                cx.listener(|this, _, window, cx| {
+                                    this.recent_dropdown_open = false;
+                                    this.sort_dropdown_open = false;
+                                    this.search_dropdown_open = false;
+                                    this.emit_event(ShelfEvent::OpenSettings, window, cx);
+                                }),
+                            ))
+                            .when(has_update_badge, |el| {
+                                el.child(
+                                    div()
+                                        .id("settings-update-dot")
+                                        .absolute()
+                                        .top(px(4.))
+                                        .right(px(4.))
+                                        .w(px(7.))
+                                        .h(px(7.))
+                                        .rounded_full()
+                                        .bg(theme.accent)
+                                        .border_1()
+                                        .border_color(theme.bg_tertiary),
+                                )
+                            })
+                    })
                     .child(header_separator(theme))
                     // タイトルバー統合ウィンドウコントロール（最小化・最大化/復元・閉じる）
                     .child(render_window_controls(window.is_maximized(), theme)),

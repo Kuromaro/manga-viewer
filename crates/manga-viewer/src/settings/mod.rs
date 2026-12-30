@@ -15,6 +15,7 @@ use manga_core::{
 use parking_lot::Mutex;
 
 use crate::i18n;
+use crate::platform::updater::UpdateState;
 
 use crate::input_bindings::normalize_keystroke_to_config_str;
 use crate::settings::helpers::{
@@ -82,6 +83,10 @@ pub enum SettingsModalEvent {
     AppearanceChanged,
     NgKeywordsChanged,
     CacheCleared,
+    CheckForUpdates,
+    StartUpdate,
+    SkipUpdateVersion(String),
+    OpenReleasePage(String),
     Closed,
     ShowToast {
         message: String,
@@ -109,6 +114,8 @@ pub struct SettingsModal {
     reader_bg_input: Entity<TextInput>,
     license_search_input: Entity<TextInput>,
     selected_license: Option<LicenseTab>,
+    update_state: UpdateState,
+    show_update_notes: bool,
 
     confirm_dialog: Option<ConfirmModalState>,
     text_context_menu: Option<TextInputContextMenuState>,
@@ -305,6 +312,8 @@ impl SettingsModal {
             reader_bg_input,
             license_search_input,
             selected_license: None,
+            update_state: UpdateState::Idle,
+            show_update_notes: false,
             confirm_dialog: None,
             text_context_menu: None,
             content_scroll: ScrollbarController::new(),
@@ -316,6 +325,30 @@ impl SettingsModal {
 
     pub fn is_clearing_cache(&self) -> bool {
         self.is_clearing_cache
+    }
+
+    pub fn set_update_state(&mut self, state: UpdateState, cx: &mut Context<Self>) {
+        self.update_state = state;
+        // 最新のスキップ・チェック日時設定も draft へ同期する
+        {
+            let mgr = self.config_manager.lock();
+            self.draft.skipped_update_version = mgr.config().skipped_update_version.clone();
+            self.draft.last_update_check_epoch = mgr.config().last_update_check_epoch;
+            self.draft.last_update_etag = mgr.config().last_update_etag.clone();
+        }
+        cx.notify();
+    }
+
+    pub(in crate::settings) fn toggle_check_updates_on_startup(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.draft.check_updates_on_startup;
+        self.draft.check_updates_on_startup = !prev;
+        if !self.commit_draft(cx) {
+            self.draft.check_updates_on_startup = prev;
+        }
+        cx.notify();
     }
 
     fn apply_preview_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {

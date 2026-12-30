@@ -41,6 +41,7 @@ Built with **Rust + GPUI (DirectX 11)** and zero-copy archive processing, it lau
 - **Native Windows 11 look (Mica / Mica Alt & integrated custom titlebar)**: Integrates the titlebar into the shelf header with native window dragging, Snap Layouts, and caption buttons. Choose between **Mica**, **Mica Alt**, or **Solid** backgrounds for the shelf, and customize the reader background color via presets (Black / Dark Gray / Gray / White) or a custom HEX value.
 - **Instant-apply two-column settings modal**: Changes apply and persist immediately without a Save button (language, theme, window material, controls, excluded keywords), while cache directory changes ask for confirmation before clearing old caches. Supports switching display language between **System (auto-detect)**, **日本語 (Japanese)**, and **English** instantly, direct capture for keyboard/mouse/wheel bindings, theme selection (system-sync / dark / light), and an About / license viewer displaying dual and third-party OSS licenses.
 - **Single-instance launch & CLI arguments**: Supports opening a folder or book directly via launch arguments, and forwards paths to the existing window (`WM_COPYDATA`) on duplicate launch.
+- **In-app updates (dedicated `manga-updater.exe`, GPUI mini window & SHA-256 verification)**: Automatically checks GitHub Releases every 24 hours with ETag caching (enabled by default, configurable in Settings). Clicking **Update Now** immediately closes the app and hands off to the dedicated updater window with progress bar, speed, ETA, cancel/retry, and SHA-256 verification. Installer builds (`.installed` present) run a silent upgrade and relaunch; portable builds safely replace `manga-viewer.exe`, `manga-updater.exe`, and bundled docs with rollback protection while preserving `settings.toml` and `cache/`.
 - **Layered security hardening**: Zip bomb limits (200 MB for images/videos, 10 MB for metadata), path traversal and symlink prevention, strict extension allowlisting, and linear-time regex (`regex` crate) to prevent ReDoS.
 
 ---
@@ -161,11 +162,11 @@ This runs unit and integration tests for `manga-core` as well as headless GPUI E
 cargo test -p manga-viewer --tests --locked
 ```
 
-### Build Release Binary (Portable Single `.exe`)
+### Build Release Binaries (Portable Edition)
 ```powershell
-cargo build --release -p manga-viewer --locked
+cargo build --release -p manga-viewer -p manga-updater --locked
 ```
-After the build completes, the standalone executable with embedded icon is generated at `target/release/manga-viewer.exe`.
+After the build completes, standalone executables with embedded icons are generated at `target/release/manga-viewer.exe` and `target/release/manga-updater.exe` (dedicated updater).
 
 ---
 

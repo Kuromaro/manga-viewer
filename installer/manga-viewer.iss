@@ -80,6 +80,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#StageDir}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\manga-updater.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\.installed"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.en.md"; DestDir: "{app}"; Flags: ignoreversion

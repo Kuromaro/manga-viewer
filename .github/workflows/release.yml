@@ -25,8 +25,8 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
-        run: cargo build --release -p manga-viewer --locked
+      - name: Build release binaries
+        run: cargo build --release -p manga-viewer -p manga-updater --locked
 
       - name: Ensure Inno Setup is available
         shell: pwsh
@@ -47,6 +47,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
           Copy-Item "target/release/manga-viewer.exe" "$stageDir/"
+          Copy-Item "target/release/manga-updater.exe" "$stageDir/"
           Copy-Item "README.md" "$stageDir/"
           Copy-Item "README.en.md" "$stageDir/"
           Copy-Item "CHANGELOG.md" "$stageDir/"

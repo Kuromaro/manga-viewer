@@ -1,6 +1,6 @@
 [package]
 name = "manga-viewer"
-version = "2.18.0"
+version = "2.19.0"
 edition = "2021"
 description = "Fast, lightweight native Windows manga and comic viewer built with Rust and GPUI"
 authors = ["Kuromaro"]
@@ -23,6 +23,7 @@ flume = "0.11"
 smallvec = "1"
 parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
@@ -35,6 +36,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",

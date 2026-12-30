@@ -309,6 +309,19 @@ pub struct AppConfig {
     pub window_state: Option<WindowState>,
     /// 最近開いたフォルダ履歴（フォルダごとの設定を保持するため件数上限なし）
     pub recent_folders: Vec<RecentFolderEntry>,
+    /// 起動時に最新バージョンを自動確認するか（既定: `true`）
+    #[serde(default = "default_true")]
+    pub check_updates_on_startup: bool,
+    /// ユーザーが「スキップ」を選択したバージョン（例: `"2.19.0"`）
+    pub skipped_update_version: Option<String>,
+    /// 最終アップデート確認日時（UNIX エポック秒）
+    pub last_update_check_epoch: Option<u64>,
+    /// 前回の GitHub Releases API 応答 ETag
+    pub last_update_etag: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Windowsパス表記ゆれ（`\` と `/`）・末尾スラッシュ・大文字小文字を正規化したキー文字列を返す
@@ -478,6 +491,10 @@ impl Default for AppConfig {
             window_state: None,
             search_history: Vec::new(),
             search_bookmarks: Vec::new(),
+            check_updates_on_startup: true,
+            skipped_update_version: None,
+            last_update_check_epoch: None,
+            last_update_etag: None,
         }
     }
 }
@@ -497,7 +514,7 @@ pub struct StoragePaths {
 impl StoragePaths {
     /// インストーラー配置版であることを示すマーカーファイル名。
     /// 実行ファイルと同階層にこのファイルが存在する場合、ポータブルモード判定を行わず OS 標準のユーザーデータ領域を使用する。
-    const INSTALLED_MARKER_FILE: &str = ".installed";
+    pub const INSTALLED_MARKER_FILE: &str = ".installed";
 
     /// 指定ディレクトリにポータブルモード用の設定・キャッシュを保存してよいか判定する
     fn should_use_portable_dir(exe_dir: &Path) -> bool {

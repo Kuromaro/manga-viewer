@@ -370,6 +370,8 @@ fn should_suppress_duplicate_open(
     is_opening_book && latest_target_path == Some(requested_path)
 }
 
+type OpenStepsOutcome<A, S, F, E> = Option<Result<(A, S, Option<F>), E>>;
+
 /// 各境界で `open_req_bg != req_id` を検査し、陳腐化時は後続処理をスキップして即破棄する。
 fn execute_open_steps<A, S, D, F, E>(
     req_id: u64,
@@ -378,7 +380,7 @@ fn execute_open_steps<A, S, D, F, E>(
     load_settings_fn: impl FnOnce(&A) -> S,
     decode_first_fn: impl FnOnce(&A) -> Option<D>,
     build_frame_fn: impl FnOnce(D) -> Option<F>,
-) -> Option<Result<(A, S, Option<F>), E>> {
+) -> OpenStepsOutcome<A, S, F, E> {
     if open_req_bg.load(Ordering::SeqCst) != req_id {
         return None;
     }

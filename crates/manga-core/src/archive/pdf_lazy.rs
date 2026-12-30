@@ -822,7 +822,7 @@ impl<'a, 's> LazyPdfReader<'a, 's> {
                     return None;
                 }
                 let mut r = Vec::with_capacity(arr.len() / 2);
-                for pair in arr.chunks_exact(2) {
+                for pair in arr.as_chunks::<2>().0 {
                     let s = u32::try_from(pair[0].as_int()?).ok()?;
                     let c = usize::try_from(pair[1].as_int()?).ok()?;
                     r.push((s, c));
@@ -985,7 +985,7 @@ impl<'a, 's> LazyPdfReader<'a, 's> {
     fn get_stream_header_and_range(
         &mut self,
         obj_num: u32,
-    ) -> Option<(Vec<(Vec<u8>, PdfVal)>, (usize, usize))> {
+    ) -> Option<(PdfDict, (usize, usize))> {
         let XrefEntry::InUse(offset) = *self.state.xref.get(&obj_num)? else {
             return None;
         };
@@ -2002,7 +2002,7 @@ mod tests {
         ));
 
         // 2 ページ目は FlateDecode + RGB8 + 90 度回転
-        let raw_rgb = vec![10u8, 200, 30].repeat(4 * 6);
+        let raw_rgb = [10u8, 200, 30].repeat(4 * 6);
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
         enc.write_all(&raw_rgb).unwrap();
         let compressed_rgb = enc.finish().unwrap();

@@ -266,6 +266,25 @@ pub struct Strings {
     pub about_oss_empty: &'static str,
     pub about_assets_title: &'static str,
     pub about_assets_desc: &'static str,
+    pub update_section_title: &'static str,
+    pub update_section_desc: &'static str,
+    pub update_auto_check_label: &'static str,
+    pub update_auto_check_desc: &'static str,
+    pub update_channel_label: &'static str,
+    pub update_channel_installer: &'static str,
+    pub update_channel_portable: &'static str,
+    pub update_channel_dev_note: &'static str,
+    pub update_status_idle: &'static str,
+    pub update_status_checking: &'static str,
+    pub update_status_up_to_date: &'static str,
+    pub update_btn_check: &'static str,
+    pub update_btn_install: &'static str,
+    pub update_btn_open_page: &'static str,
+    pub update_btn_skip: &'static str,
+    pub update_btn_skipped: &'static str,
+    pub update_btn_show_notes: &'static str,
+    pub update_btn_hide_notes: &'static str,
+    pub update_error_prefix: &'static str,
 
     // ── 本棚 ──
     pub shelf_rename_placeholder: &'static str,
@@ -752,6 +771,62 @@ pub fn plural_en<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a st
         singular
     } else {
         plural
+    }
+}
+
+/// 新バージョン検出時の表示文字列
+pub fn fmt_update_available(version: &str) -> String {
+    match current_locale() {
+        Locale::Ja => format!("新しいバージョン v{version} が利用可能です"),
+        Locale::En => format!("New version v{version} is available"),
+    }
+}
+
+/// 本棚の設定ボタンに重ねる更新バッジ付きツールチップ文字列
+pub fn fmt_update_settings_tooltip(version: &str) -> String {
+    match current_locale() {
+        Locale::Ja => format!("設定（新バージョン v{version} が利用可能）"),
+        Locale::En => format!("Settings (New version v{version} available)"),
+    }
+}
+
+/// スキップ実行時のトースト文字列
+pub fn fmt_update_skipped_toast(version: &str) -> String {
+    match current_locale() {
+        Locale::Ja => format!("v{version} の通知をスキップしました"),
+        Locale::En => format!("Skipped update notification for v{version}"),
+    }
+}
+
+/// 最終確認日時の表示文字列（経過秒に基づく相対表記）
+pub fn fmt_update_last_checked(last_epoch: u64, now_epoch: u64) -> String {
+    let elapsed = now_epoch.saturating_sub(last_epoch);
+    match current_locale() {
+        Locale::Ja => {
+            if elapsed < 60 {
+                "最終確認: たった今".to_string()
+            } else if elapsed < 3600 {
+                format!("最終確認: {} 分前", elapsed / 60)
+            } else if elapsed < 86400 {
+                format!("最終確認: {} 時間前", elapsed / 3600)
+            } else {
+                format!("最終確認: {} 日前", elapsed / 86400)
+            }
+        }
+        Locale::En => {
+            if elapsed < 60 {
+                "Last checked: just now".to_string()
+            } else if elapsed < 3600 {
+                let m = elapsed / 60;
+                format!("Last checked: {m} {} ago", plural_en(m as usize, "minute", "minutes"))
+            } else if elapsed < 86400 {
+                let h = elapsed / 3600;
+                format!("Last checked: {h} {} ago", plural_en(h as usize, "hour", "hours"))
+            } else {
+                let d = elapsed / 86400;
+                format!("Last checked: {d} {} ago", plural_en(d as usize, "day", "days"))
+            }
+        }
     }
 }
 

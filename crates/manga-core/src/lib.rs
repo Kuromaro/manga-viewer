@@ -28,6 +28,8 @@ pub mod net_path;
 pub mod search;
 /// SQLite / redb 等を用いたメタデータ・サムネイルキャッシュ永続化モジュール
 pub mod store;
+/// アプリケーションのアップデート確認・検証・ポータブル展開モジュール
+pub mod update;
 /// 動画・うごイラ等のメタデータ解析および再生補助モジュール
 pub mod video;
 /// 本棚フォルダのファイルシステム変更監視モジュール
@@ -64,6 +66,14 @@ pub use search::{
     collect_rename_bracket_suggestions, extract_categorized_keywords, format_clean_book_base_name,
     format_file_size, matches_search_tokens, parse_search_tokens, sanitize_or_exclude_word,
     validate_file_name, CategorizedKeyword, KeywordCategory, ParsedSearchTokens,
+};
+pub use update::{
+    apply_portable_files_with_rollback, compute_file_sha256, extract_portable_zip_safe,
+    is_protected_portable_rel_path, is_trusted_update_url, parse_github_release_json,
+    parse_sha256sums, parse_trusted_https_url, sanitize_release_tag_dir, sanitize_zip_rel_path,
+    should_auto_check, should_notify_update, ReleaseInfo, UpdateAsset, UpdateChannelKind,
+    UpdateManifest, UpdateVersion, AUTO_UPDATE_CHECK_INTERVAL_SECS, GITHUB_LATEST_RELEASE_API_URL,
+    GITHUB_RELEASES_PAGE_URL, MAX_CHECKSUMS_BYTES, MAX_UPDATE_ASSET_BYTES,
 };
 pub use watcher::{ShelfChangeEvent, ShelfWatcher};
 

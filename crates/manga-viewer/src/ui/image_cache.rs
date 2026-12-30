@@ -86,6 +86,11 @@ impl<K: Eq + Hash + Clone> ManagedImageCache<K> {
         self.map.len()
     }
 
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     #[cfg(feature = "perf-log")]
     pub fn diag_stats(&self) -> (usize, usize, usize) {
         (self.map.len(), self.map.capacity(), self.order.len())

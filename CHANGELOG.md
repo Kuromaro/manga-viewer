@@ -4,6 +4,32 @@
 
 ## [Unreleased]
 
+## [v2.19.0] - 2026-12-31
+
+### ✨ 新機能 (`manga-core` `v7.3.0`)
+- **アプリ内アップデート機能（専用 `manga-updater.exe`・GPUI ミニウィンドウ・検証付き適用）**:
+  - Windows 標準の **WinHTTP**（外部クレート追加ゼロ・自動プロキシ対応）を用い、GitHub Releases（`releases/latest`）から最新バージョンを 24 時間間隔（ETag キャッシュ付き）で自動確認する機能を追加しました（起動時自動確認は設定画面から ON/OFF 可能、既定: ON）。
+  - 新バージョン検出時は本棚ヘッダーの設定ボタンにドットバッジとトースト通知を表示し、閲覧中（リーダー表示中）は割り込みません。
+  - 設定画面 →「アプリ情報」タブに「ソフトウェア更新」セクションを追加し、手動確認・今すぐ更新・リリースページ表示・このバージョンのスキップ・リリースノート表示・配布形態確認に対応しました。
+  - 「今すぐ更新」を押すと確認ダイアログを挟まず本体を即終了し、一時コピーした専用アップデーター（`crates/manga-updater` / `manga-updater.exe`）の GPUI ミニウィンドウで終了待機・ダウンロード（進捗バー・不確定バー・`MB/s`・残り時間・キャンセル/再試行/リリースページ/再起動）・`SHA256SUMS.txt` 検証・更新適用・自動再起動までを一貫実行します（PowerShell スクリプト不使用）。
+  - ダウンロード時は HTTPS 強制・信頼ホスト限定（リダイレクト先再検証）・`SHA256SUMS.txt` による SHA-256 検証を必須化しています。
+  - `.installed` マーカーの有無で配布形態を判別し、**インストーラー版**は `setup.exe` を `/SILENT /CLOSEAPPLICATIONS /NORESTART` でサイレント上書き適用後に自動再起動、**ポータブル版**は `settings.toml` / `cache/` / `.installed` を保護したまま `manga-viewer.exe`・`manga-updater.exe` と同梱ドキュメント（`README*.md` / `CHANGELOG.md` / `LICENSE-*` 等）をバックアップ＆ロールバック付きで差し替えて再起動します。
+  - 開発ビルドでは誤った自己上書きを防ぐため、アプリ内更新適用を無効化しています。
+
+### 🔧 公開 API・設定構造体追加 (`manga-core` `v7.3.0` MINOR)
+- `manga-core::update` モジュールを新設し、`UpdateVersion` / `UpdateChannelKind` / `UpdateAsset` / `ReleaseInfo` / `UpdateManifest` / `parse_github_release_json` / `parse_sha256sums` / `compute_file_sha256` / `is_trusted_update_url` / `should_auto_check` / `should_notify_update` / `extract_portable_zip_safe` / `apply_portable_files_with_rollback` 等を公開しました。
+- `AppConfig` に `check_updates_on_startup`（既定 `true`）、`skipped_update_version`、`last_update_check_epoch`、`last_update_etag` を追加しました（`#[serde(default)]` で後方互換維持）。
+- `StoragePaths::INSTALLED_MARKER_FILE` を公開しました。
+
+### 🧹 リファクタリング・品質改善
+- ワークスペース全体（`manga-core` / `manga-viewer` / `manga-updater`）の `cargo clippy --workspace --all-targets` 警告を 0 件に解消しました。
+
+### 📦 配布・CI
+- `release.yml` および `installer/manga-viewer.iss` に `manga-updater.exe` のビルドと同梱を追加しました。
+
+### 🧪 テスト
+- `manga-core` 203 件（単体 198 / 統合 1 / doc 4）、`manga-viewer` 単体 114 件・E2E 全 18 件（`e2e_reader` 6 / `e2e_settings` 2 / `e2e_shelf` 7 / `e2e_ui_components` 3）、`manga-updater` コンパイル＆テストの通過、および `cargo clippy --workspace --all-targets` 警告 0 件を確認しました。
+
 ## [v2.18.0] - 2026-12-27
 
 ### ⚡ パフォーマンス・メモリ改善 (`manga-core` `v7.2.0`)

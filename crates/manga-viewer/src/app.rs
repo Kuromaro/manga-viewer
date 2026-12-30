@@ -5,11 +5,19 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use manga_core::{ConfigManager, SupportedFormat, ThemeMode, WindowMaterial, WindowState};
+use manga_core::{
+    should_auto_check, should_notify_update, ConfigManager, SupportedFormat, ThemeMode,
+    UpdateVersion, WindowMaterial, WindowState,
+};
 use parking_lot::Mutex;
 
 use crate::i18n;
 use crate::platform::hooks::PlatformHooks;
+use crate::platform::updater::{
+    cleanup_stale_update_temp_dir, detect_current_channel, fetch_latest_release,
+    launch_updater_for_release, now_unix_epoch, open_url_in_browser, ReleaseCheckResult,
+    UpdateState, CURRENT_APP_VERSION,
+};
 use crate::platform::windows::{
     detect_system_dark_mode, find_missing_recent_folders,
     install_second_instance_listener, logical_to_physical_window_state,
@@ -43,6 +51,7 @@ pub struct MangaApp {
     reader: Entity<ReaderView>,
     settings_modal: Option<Entity<SettingsModal>>,
     settings_sub: Option<Subscription>,
+    update_state: UpdateState,
     toast: Option<ToastState>,
     _subscriptions: Vec<Subscription>,
 }
@@ -387,9 +396,33 @@ impl MangaApp {
             reader,
             settings_modal: None,
             settings_sub: None,
+            update_state: UpdateState::Idle,
             toast: None,
             _subscriptions: vec![reader_sub],
         };
+
+        // 起動時：古い更新一時ファイル掃除 & 24時間間隔のバックグラウンド更新チェック
+        if app.hooks.enable_startup_update_check {
+            let (auto_enabled, last_epoch) = {
+                let mgr = app.config_manager.lock();
+                (
+                    mgr.config().check_updates_on_startup,
+                    mgr.config().last_update_check_epoch,
+                )
+            };
+            let should_check = auto_enabled && should_auto_check(last_epoch, now_unix_epoch());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .spawn(async move { cleanup_stale_update_temp_dir() })
+                    .await;
+                if should_check {
+                    let _ = this.update(cx, |app, cx| {
+                        app.start_update_check(false, cx);
+                    });
+                }
+            })
+            .detach();
+        }
 
         if let Some(book_path) = initial_book {
             app.open_book(book_path, window, cx);
@@ -458,7 +491,12 @@ impl MangaApp {
         if self.settings_modal.is_some() {
             return;
         }
-        let modal = cx.new(|cx| SettingsModal::new(Arc::clone(&self.config_manager), self.theme, cx));
+        let initial_update_state = self.update_state.clone();
+        let modal = cx.new(|cx| {
+            let mut m = SettingsModal::new(Arc::clone(&self.config_manager), self.theme, cx);
+            m.set_update_state(initial_update_state, cx);
+            m
+        });
         let sub = cx.subscribe_in(&modal, window, |app, _, ev: &SettingsModalEvent, window, cx| {
             match ev {
                 SettingsModalEvent::BeforeCacheOp => {
@@ -472,6 +510,20 @@ impl MangaApp {
                 }
                 SettingsModalEvent::CacheCleared => {
                     app.shelf.update(cx, |s, cx| s.reload_current_folder(cx));
+                }
+                SettingsModalEvent::CheckForUpdates => {
+                    app.start_update_check(true, cx);
+                }
+                SettingsModalEvent::StartUpdate => {
+                    app.start_update_install(cx);
+                }
+                SettingsModalEvent::SkipUpdateVersion(ver) => {
+                    app.skip_update_version(ver.clone(), cx);
+                }
+                SettingsModalEvent::OpenReleasePage(url) => {
+                    if let Err(err) = open_url_in_browser(url) {
+                        app.show_toast(format!("{}: {err}", i18n::t().update_error_prefix), true, cx);
+                    }
                 }
                 SettingsModalEvent::ShowToast { message, is_error } => {
                     app.show_toast(message.clone(), *is_error, cx);
@@ -512,6 +564,162 @@ impl MangaApp {
         window.focus(&focus_h, cx);
         self.settings_modal = Some(modal);
         cx.notify();
+    }
+
+    fn set_update_state(&mut self, next: UpdateState, cx: &mut Context<Self>) {
+        let skipped = self
+            .config_manager
+            .lock()
+            .config()
+            .skipped_update_version
+            .clone();
+        let current = UpdateVersion::parse(CURRENT_APP_VERSION);
+        let badge_version = match (&next, current) {
+            (UpdateState::Available(rel), Some(cur))
+                if should_notify_update(rel.version, cur, skipped.as_deref()) =>
+            {
+                Some(rel.version.to_string())
+            }
+            _ => None,
+        };
+        self.update_state = next.clone();
+        self.shelf
+            .update(cx, |s, cx| s.set_update_badge_version(badge_version, cx));
+        if let Some(modal) = &self.settings_modal {
+            modal.update(cx, |m, cx| m.set_update_state(next, cx));
+        }
+        cx.notify();
+    }
+
+    fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_state.is_busy() {
+            return;
+        }
+        let cached_etag = if manual {
+            None
+        } else {
+            self.config_manager.lock().config().last_update_etag.clone()
+        };
+        self.set_update_state(UpdateState::Checking, cx);
+        let cfg_mgr = Arc::clone(&self.config_manager);
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { fetch_latest_release(cached_etag.as_deref()) })
+                .await;
+            let now_epoch = now_unix_epoch();
+
+            match res {
+                Ok(ReleaseCheckResult::NotModified) => {
+                    let _ = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let mut mgr = cfg_mgr.lock();
+                            mgr.config_mut().last_update_check_epoch = Some(now_epoch);
+                            let _ = mgr.save();
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.set_update_state(
+                            UpdateState::UpToDate {
+                                checked_at_epoch: now_epoch,
+                            },
+                            cx,
+                        );
+                    });
+                }
+                Ok(ReleaseCheckResult::Found { release, etag }) => {
+                    let current = UpdateVersion::parse(CURRENT_APP_VERSION);
+                    let is_newer = current
+                        .map(|cur| release.version.is_newer_than(cur))
+                        .unwrap_or(false);
+                    let skipped = {
+                        let mut mgr = cfg_mgr.lock();
+                        mgr.config_mut().last_update_check_epoch = Some(now_epoch);
+                        // 新バージョン検出時は ETag を保持しない（翌日の 304 Not Modified で UpToDate と誤認されるのを防ぐ）
+                        if is_newer {
+                            mgr.config_mut().last_update_etag = None;
+                        } else if let Some(tag) = etag {
+                            mgr.config_mut().last_update_etag = Some(tag);
+                        }
+                        let skipped = mgr.config().skipped_update_version.clone();
+                        let _ = mgr.save();
+                        skipped
+                    };
+                    let should_notify = current
+                        .map(|cur| should_notify_update(release.version, cur, skipped.as_deref()))
+                        .unwrap_or(false);
+
+                    let _ = this.update(cx, |app, cx| {
+                        if is_newer {
+                            let ver_str = release.version.to_string();
+                            app.set_update_state(UpdateState::Available(release), cx);
+                            // 読書中の割り込みを避け、本棚表示中のみ控えめにトースト通知
+                            if (manual || should_notify) && app.active_view == ActiveView::Shelf {
+                                app.show_toast(i18n::fmt_update_available(&ver_str), false, cx);
+                            }
+                        } else {
+                            app.set_update_state(
+                                UpdateState::UpToDate {
+                                    checked_at_epoch: now_epoch,
+                                },
+                                cx,
+                            );
+                        }
+                    });
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |app, cx| {
+                        if manual {
+                            app.set_update_state(UpdateState::Error(err), cx);
+                        } else {
+                            // 起動時自動チェックのネットワークエラーは静かに Idle に戻す
+                            app.set_update_state(UpdateState::Idle, cx);
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_update_install(&mut self, cx: &mut Context<Self>) {
+        if self.update_state.is_busy() {
+            return;
+        }
+        let Some(release) = self.update_state.available_release().cloned() else {
+            return;
+        };
+        let channel = detect_current_channel();
+        let is_dark = self.theme.is_dark;
+        let locale_ja = i18n::current_locale() == i18n::Locale::Ja;
+
+        match launch_updater_for_release(&release, channel, is_dark, locale_ja) {
+            Ok(()) => {
+                // アップデーター起動成功後は確認なしで即座に既存終了経路（設定保存・redb/アーカイブ解放）へ入る
+                (self.hooks.close_own_window)();
+            }
+            Err(err) => {
+                self.set_update_state(UpdateState::Error(err.clone()), cx);
+                self.show_toast(
+                    format!("{}: {err}", i18n::t().update_error_prefix),
+                    true,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn skip_update_version(&mut self, version: String, cx: &mut Context<Self>) {
+        {
+            let mut mgr = self.config_manager.lock();
+            mgr.config_mut().skipped_update_version = Some(version.clone());
+            let _ = mgr.save();
+        }
+        let next_state = self.update_state.clone();
+        self.set_update_state(next_state, cx);
+        self.show_toast(i18n::fmt_update_skipped_toast(&version), false, cx);
     }
 
     fn restore_active_focus(&self, window: &mut Window, cx: &mut App) {

@@ -3376,7 +3376,7 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "manga-core"
-version = "7.2.0"
+version = "7.3.0"
 dependencies = [
  "crc32fast",
  "directories",
@@ -3406,8 +3406,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "manga-updater"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "flume 0.11.1",
+ "gpui",
+ "gpui_platform",
+ "manga-core",
+ "serde_json",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "manga-viewer"
-version = "2.18.0"
+version = "2.19.0"
 dependencies = [
  "embed-resource",
  "fast_image_resize",
@@ -3418,6 +3431,7 @@ dependencies = [
  "manga-core",
  "parking_lot",
  "serde",
+ "serde_json",
  "smallvec",
  "tempfile",
  "windows 0.62.2",
