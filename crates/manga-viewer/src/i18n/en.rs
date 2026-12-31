@@ -68,6 +68,8 @@ pub const STRINGS: Strings = Strings {
     appearance_reading_desc: "Configure the default page layout behavior",
     appearance_auto_left_title: "Auto-adjust spread start position",
     appearance_auto_left_desc: "Detects whether page 2 starts main content and shows it alone on the left to prevent spread misalignment.",
+    appearance_fsr_upscale_title: "Low-res image upscale enhancement (FSR 1.0 EASU)",
+    appearance_fsr_upscale_desc: "Applies GPU edge-adaptive upscaling only when a static image is enlarged beyond its native resolution (downscaling anti-moiré is unaffected).",
 
     // ── 設定: 操作タブ / キー・マウスラベル ──
     controls_title: "Controls (Keyboard & Mouse)",

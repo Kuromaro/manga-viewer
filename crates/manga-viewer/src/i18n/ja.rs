@@ -68,6 +68,8 @@ pub const STRINGS: Strings = Strings {
     appearance_reading_desc: "漫画表示時のレイアウト動作を設定します",
     appearance_auto_left_title: "見開きの開始位置を自動調整",
     appearance_auto_left_desc: "表紙の次のページを自動判別し、本文なら左側単独（右側白紙）から開始して見開きズレを防ぎます。",
+    appearance_fsr_upscale_title: "低解像度画像の拡大補正 (FSR 1.0 EASU)",
+    appearance_fsr_upscale_desc: "表示サイズより小さい静止画を拡大するときのみ、GPU でエッジ適応補間を適用してぼけを抑えます（縮小時のモアレ対策には影響しません）。",
 
     // ── 設定: 操作タブ / キー・マウスラベル ──
     controls_title: "操作割り当て (キーボード ＆ マウス)",

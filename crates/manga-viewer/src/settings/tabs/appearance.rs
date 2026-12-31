@@ -2,7 +2,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use manga_core::{parse_hex_color, Language, ReaderBackground, ThemeMode, WindowMaterial};
 
-use super::super::ui_helpers::{section_header, settings_group_card};
+use super::super::ui_helpers::{group_divider, section_header, settings_group_card};
 use super::super::SettingsModal;
 use crate::i18n;
 use crate::platform::windows::is_mica_supported;
@@ -14,6 +14,7 @@ impl SettingsModal {
     pub(in crate::settings) fn render_appearance(&self, theme: ThemeTokens, cx: &Context<Self>) -> AnyElement {
         let ent = cx.entity().clone();
         let ent_auto = ent.clone();
+        let ent_fsr = ent.clone();
 
         let s = i18n::t();
         let theme_cards = [
@@ -669,6 +670,52 @@ impl SettingsModal {
                                             ent_auto.update(cx, |this, cx| {
                                                 this.draft.auto_left_second_page =
                                                     !this.draft.auto_left_second_page;
+                                                this.commit_draft(cx);
+                                                cx.notify();
+                                            });
+                                        },
+                                    )),
+                            )
+                            .child(group_divider(theme))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(16.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text)
+                                                    .child(s.appearance_fsr_upscale_title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(theme.text_secondary)
+                                                    .child(s.appearance_fsr_upscale_desc),
+                                            ),
+                                    )
+                                    .child(toggle_switch(
+                                        "toggle-fsr-upscale",
+                                        self.draft.enable_fsr_upscale,
+                                        theme,
+                                        move |_, cx| {
+                                            ent_fsr.update(cx, |this, cx| {
+                                                this.draft.enable_fsr_upscale =
+                                                    !this.draft.enable_fsr_upscale;
                                                 this.commit_draft(cx);
                                                 cx.notify();
                                             });

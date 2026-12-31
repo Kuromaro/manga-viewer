@@ -169,6 +169,8 @@ pub struct Strings {
     pub appearance_reading_desc: &'static str,
     pub appearance_auto_left_title: &'static str,
     pub appearance_auto_left_desc: &'static str,
+    pub appearance_fsr_upscale_title: &'static str,
+    pub appearance_fsr_upscale_desc: &'static str,
 
     // ── 設定: 操作タブ / キー・マウスラベル ──
     pub controls_title: &'static str,

@@ -7,6 +7,37 @@ use crate::i18n;
 use crate::image_util::VisualFrame;
 
 impl ReaderView {
+    /// 静止画が拡大表示かつ FSR 設定有効時のみ、固定 2 枠の GPU FSR 1.0 EASU へ通して返す。
+    /// 縮小・等倍・無効・GPU 失敗時は元の `CpuImage` をそのまま返す。
+    fn resolve_static_frame(
+        &mut self,
+        page_idx: usize,
+        frame: &VisualFrame,
+        logical_w: f32,
+        logical_h: f32,
+    ) -> (VisualFrame, bool) {
+        if !self.fsr_upscale_enabled {
+            return (frame.clone(), false);
+        }
+        let dst_w = (logical_w * self.stage_scale_factor).round().max(0.0) as u32;
+        let dst_h = (logical_h * self.stage_scale_factor).round().max(0.0) as u32;
+        if let VisualFrame::CpuImage(render_img) = frame {
+            let sz = render_img.size(0);
+            let (src_w, src_h) = (sz.width.0.max(0) as u32, sz.height.0.max(0) as u32);
+            if crate::media::fsr_upscaler::should_upscale_for_display(src_w, src_h, dst_w, dst_h) {
+                if let Some(bytes) = render_img.as_bytes(0) {
+                    if let Some(gpu_frame) = self
+                        .fsr_upscaler
+                        .get_or_upscale_bgra(page_idx, bytes, src_w, src_h, dst_w, dst_h)
+                    {
+                        return (gpu_frame, true);
+                    }
+                }
+            }
+        }
+        (frame.clone(), false)
+    }
+
     pub(super) fn resolve_page_dimension(
         &self,
         page_idx: usize,
@@ -60,7 +91,15 @@ impl ReaderView {
                 .resolve_page_dimension(page_idx, &frame)
                 .and_then(|d| fit_size_in_stage(d.width as f32, d.height as f32, stage_w, stage_h));
             match fitted {
-                Some((w, h)) => frame.render_sized(w, h, ObjectFit::Contain),
+                Some((w, h)) => {
+                    let (resolved, upscaled) = self.resolve_static_frame(page_idx, &frame, w, h);
+                    let fit = if upscaled {
+                        ObjectFit::Fill
+                    } else {
+                        ObjectFit::Contain
+                    };
+                    resolved.render_sized(w, h, fit)
+                }
                 None => frame.render_full(ObjectFit::Contain),
             }
         } else if self.animated_page_idx == Some(page_idx) {
@@ -102,7 +141,8 @@ impl ReaderView {
         }
 
         if let Some(frame) = self.page_cache.get(&page_idx).cloned() {
-            frame.render_sized(w, h, ObjectFit::Fill)
+            let (resolved, _) = self.resolve_static_frame(page_idx, &frame, w, h);
+            resolved.render_sized(w, h, ObjectFit::Fill)
         } else {
             self.render_loading_or_video_msg(page_idx, false)
         }
@@ -149,6 +189,13 @@ impl ReaderView {
                 let scaled_w = dim_opt
                     .map(|d| ((d.width as f32 / d.height.max(1) as f32) * fh).round().min(fw))
                     .unwrap_or(fw);
+                let (resolved, upscaled) =
+                    self.resolve_static_frame(page_idx, &frame, scaled_w, fh);
+                let fit = if upscaled {
+                    ObjectFit::Fill
+                } else {
+                    ObjectFit::Contain
+                };
                 return div()
                     .w(px(fw))
                     .h(px(fh))
@@ -158,7 +205,7 @@ impl ReaderView {
                     .justify_end()
                     .overflow_hidden()
                     .flex_shrink_0()
-                    .child(frame.render_sized(scaled_w, fh, ObjectFit::Contain))
+                    .child(resolved.render_sized(scaled_w, fh, fit))
                     .into_any_element();
             }
 
@@ -166,7 +213,13 @@ impl ReaderView {
                 if let Some((w, h)) =
                     fit_size_in_half_stage(dim.width as f32, dim.height as f32, stage_w, stage_h)
                 {
-                    return frame.render_sized(w, h, ObjectFit::Contain);
+                    let (resolved, upscaled) = self.resolve_static_frame(page_idx, &frame, w, h);
+                    let fit = if upscaled {
+                        ObjectFit::Fill
+                    } else {
+                        ObjectFit::Contain
+                    };
+                    return resolved.render_sized(w, h, fit);
                 }
             }
             frame.render_full(ObjectFit::Contain)

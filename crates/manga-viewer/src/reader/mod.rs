@@ -805,6 +805,9 @@ pub struct ReaderView {
 
     page_cache: HashMap<usize, VisualFrame>,
     page_cache_phys_size: HashMap<usize, Option<(u32, u32)>>,
+    fsr_upscaler: crate::media::fsr_upscaler::FsrEasuUpscaler,
+    fsr_upscale_enabled: bool,
+    stage_scale_factor: f32,
     stage_phys_size: (u32, u32),
     resize_debounce_gen: Arc<AtomicU64>,
     loading_pages: HashSet<usize>,
@@ -1459,6 +1462,9 @@ impl ReaderView {
             current_spread_idx: 0,
             page_cache: HashMap::new(),
             page_cache_phys_size: HashMap::new(),
+            fsr_upscaler: crate::media::fsr_upscaler::FsrEasuUpscaler::new(),
+            fsr_upscale_enabled: true,
+            stage_scale_factor: 1.0,
             stage_phys_size: (0, 0),
             resize_debounce_gen,
             loading_pages: HashSet::new(),
@@ -1710,6 +1716,7 @@ impl ReaderView {
     }
 
     pub(super) fn recover_stale_gpu_frames_if_needed(&mut self) {
+        self.fsr_upscaler.invalidate_if_stale();
         let stale_pages: Vec<usize> = self
             .page_cache
             .iter()
@@ -1865,6 +1872,7 @@ impl ReaderView {
             frame.retire(&self.gc);
         }
         self.page_cache_phys_size.clear();
+        self.fsr_upscaler.clear();
         self.report_page_cache_perf();
         self.loading_pages.clear();
         self.page_errors.clear();
@@ -2632,6 +2640,8 @@ impl Render for ReaderView {
         let stage_w = f32::from(win_w);
         let stage_h = f32::from(win_h);
         let scale_factor = window.scale_factor();
+        self.stage_scale_factor = scale_factor;
+        self.fsr_upscale_enabled = self.config_manager.lock().config().enable_fsr_upscale;
         let phys_w = (stage_w * scale_factor).round().max(0.0) as u32;
         let phys_h = (stage_h * scale_factor).round().max(0.0) as u32;
         self.update_stage_phys_size((phys_w, phys_h), cx);

@@ -295,6 +295,9 @@ pub struct AppConfig {
     pub reader_background_custom: String,
     /// 2ページ目が本文の場合に左側単独で開始するか（袖・見返し自動判別 / 見開き左右ズレ自動防止）
     pub auto_left_second_page: bool,
+    /// 低解像度静止画の拡大表示時に GPU FSR 1.0 EASU 補間を有効にするか（既定: `true`）
+    #[serde(default = "default_true")]
+    pub enable_fsr_upscale: bool,
     /// 自動キーワード抽出から除外するNGワード
     pub ng_keywords: Vec<String>,
     /// 本棚の検索履歴（最大20件）
@@ -492,6 +495,7 @@ impl Default for AppConfig {
             search_history: Vec::new(),
             search_bookmarks: Vec::new(),
             check_updates_on_startup: true,
+            enable_fsr_upscale: true,
             skipped_update_version: None,
             last_update_check_epoch: None,
             last_update_etag: None,

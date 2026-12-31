@@ -420,6 +420,7 @@ impl SettingsModal {
             cfg.reader_background = self.draft.reader_background;
             cfg.reader_background_custom = self.draft.reader_background_custom.clone();
             cfg.auto_left_second_page = self.draft.auto_left_second_page;
+            cfg.enable_fsr_upscale = self.draft.enable_fsr_upscale;
             cfg.key_bindings = self.draft.key_bindings.clone();
             cfg.mouse_bindings = self.draft.mouse_bindings.clone();
             cfg.ng_keywords = self.draft.ng_keywords.clone();
