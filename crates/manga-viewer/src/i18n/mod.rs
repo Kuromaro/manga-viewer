@@ -275,6 +275,7 @@ pub struct Strings {
     pub update_channel_portable: &'static str,
     pub update_channel_dev_note: &'static str,
     pub update_status_idle: &'static str,
+    pub update_status_idle_checked: &'static str,
     pub update_status_checking: &'static str,
     pub update_status_up_to_date: &'static str,
     pub update_btn_check: &'static str,

@@ -598,7 +598,12 @@ impl SettingsModal {
         let (status_icon, status_text, status_color) = match &self.update_state {
             UpdateState::Idle => (
                 icon(IconName::Info, px(15.), theme.text_muted).into_any_element(),
-                s.update_status_idle.to_string(),
+                if self.draft.last_update_check_epoch.is_some() {
+                    s.update_status_idle_checked
+                } else {
+                    s.update_status_idle
+                }
+                .to_string(),
                 Hsla::from(theme.text_secondary),
             ),
             UpdateState::Checking => (

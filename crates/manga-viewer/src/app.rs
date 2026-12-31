@@ -6,8 +6,8 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use manga_core::{
-    should_auto_check, should_notify_update, ConfigManager, SupportedFormat, ThemeMode,
-    UpdateVersion, WindowMaterial, WindowState,
+    should_notify_update, ConfigManager, SupportedFormat, ThemeMode, UpdateVersion,
+    WindowMaterial, WindowState,
 };
 use parking_lot::Mutex;
 
@@ -401,16 +401,9 @@ impl MangaApp {
             _subscriptions: vec![reader_sub],
         };
 
-        // 起動時：古い更新一時ファイル掃除 & 24時間間隔のバックグラウンド更新チェック
+        // 起動時：古い更新一時ファイル掃除 & 設定が ON なら起動ごとに 1 回だけ更新確認
         if app.hooks.enable_startup_update_check {
-            let (auto_enabled, last_epoch) = {
-                let mgr = app.config_manager.lock();
-                (
-                    mgr.config().check_updates_on_startup,
-                    mgr.config().last_update_check_epoch,
-                )
-            };
-            let should_check = auto_enabled && should_auto_check(last_epoch, now_unix_epoch());
+            let should_check = app.config_manager.lock().config().check_updates_on_startup;
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .spawn(async move { cleanup_stale_update_temp_dir() })
