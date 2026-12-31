@@ -123,8 +123,9 @@ pub(super) fn is_cached_frame_fresh_for_box(
     if let (Some(orig), Some(actual)) = (orig_dim, cached.dimensions()) {
         if orig.width > 0 && orig.height > 0 {
             let expected = expected_fitted_dimensions(orig, desired_box);
-            // 期待寸法以上の解像度で保持済みなら、縮小方向のためだけの再デコードを回避する
-            return actual.0 >= expected.0 && actual.1 >= expected.1;
+            // 縮小方向でも GPUI 側でのバイリニア縮小によるモアレを防ぐため、
+            // 期待寸法と一致する場合のみキャッシュを再利用する
+            return actual == expected;
         }
     }
     false
@@ -3401,16 +3402,17 @@ mod tests {
             Some((1920, 2160)),
         ));
 
-        // フル幅や元解像度で保持済みのフレームは、縮小方向の desired_box が来ても再デコードしないこと
+        // フル幅や元解像度で保持済みのフレームも、縮小方向の desired_box では
+        // Mitchell 縮小をやり直してモアレを防ぐため再デコード対象になること
         let full_orig = dummy_visual(4000, 6000);
-        assert!(super::is_cached_frame_fresh_for_box(
+        assert!(!super::is_cached_frame_fresh_for_box(
             &full_orig,
             None,
             Some(orig),
             Some((1280, 1440)),
         ));
         let wide_fitted = dummy_visual(1440, 2160);
-        assert!(super::is_cached_frame_fresh_for_box(
+        assert!(!super::is_cached_frame_fresh_for_box(
             &wide_fitted,
             Some((2560, 2160)),
             Some(orig),
