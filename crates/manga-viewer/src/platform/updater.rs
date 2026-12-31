@@ -1,6 +1,3 @@
-#[path = "../../../common_winhttp.rs"]
-mod common_winhttp;
-
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,11 +5,19 @@ use manga_core::{
     parse_github_release_json, ReleaseInfo, UpdateChannelKind, GITHUB_LATEST_RELEASE_API_URL,
 };
 
+use super::winhttp;
+
 /// 現在のアプリ実行ファイルバージョン文字列（`Cargo.toml` 由来）
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// アップデーター実行ファイル名
-pub const UPDATER_EXE_NAME: &str = "manga-updater.exe";
+/// 自己マルチコールでアップデーターモードへ入るための専用起動引数フラグ
+pub const UPDATER_CLI_FLAG: &str = "--manga-viewer-run-updater";
+
+/// 一時コピーしたアップデーター実行ファイル名
+pub const TEMP_UPDATER_EXE_NAME: &str = "manga-viewer-updater.exe";
+
+/// `v2.19.0` 以前で同梱されていた旧アップデーター実行ファイル名（移行時に自動削除）
+const LEGACY_UPDATER_EXE_NAME: &str = "manga-updater.exe";
 
 const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -98,11 +103,21 @@ pub fn update_temp_root() -> PathBuf {
     std::env::temp_dir().join("MangaViewerUpdate")
 }
 
-/// 過去の更新作業で残った一時ファイル（コピー済み `manga-updater.exe` 含む）を安全に削除する
+/// 過去の更新作業で残った一時ファイルおよび `v2.19.0` の旧 `manga-updater.exe` を安全に削除する
 pub fn cleanup_stale_update_temp_dir() {
     let root = update_temp_root();
     if root.exists() {
         let _ = std::fs::remove_dir_all(&root);
+    }
+    if !is_dev_build() {
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                let legacy = exe_dir.join(LEGACY_UPDATER_EXE_NAME);
+                if legacy.is_file() {
+                    let _ = std::fs::remove_file(legacy);
+                }
+            }
+        }
     }
 }
 
@@ -114,11 +129,11 @@ pub fn fetch_latest_release(etag: Option<&str>) -> Result<ReleaseCheckResult, St
         headers.push_str(&format!("If-None-Match: {tag}\r\n"));
     }
     let ua = format!("MangaViewer/{CURRENT_APP_VERSION}");
-    let resp = common_winhttp::open_https_get(&ua, GITHUB_LATEST_RELEASE_API_URL, &headers)?;
+    let resp = winhttp::open_https_get(&ua, GITHUB_LATEST_RELEASE_API_URL, &headers)?;
     match resp.status {
         304 => Ok(ReleaseCheckResult::NotModified),
         200 => {
-            let bytes = common_winhttp::read_response_to_vec(&resp, MAX_JSON_RESPONSE_BYTES)?;
+            let bytes = winhttp::read_response_to_vec(&resp, MAX_JSON_RESPONSE_BYTES)?;
             let body = String::from_utf8(bytes)
                 .map_err(|e| format!("Invalid UTF-8 in release response: {e}"))?;
             let release = parse_github_release_json(&body)?;
@@ -135,8 +150,10 @@ pub fn fetch_latest_release(etag: Option<&str>) -> Result<ReleaseCheckResult, St
     }
 }
 
-pub use common_winhttp::open_url_in_browser;
+pub use winhttp::open_url_in_browser;
 
+/// `%TEMP%\MangaViewerUpdate\<tag>\` に `manifest.json` と自身の `manga-viewer.exe` コピーを配置し、
+/// `--manga-viewer-run-updater <manifest.json>` で自己マルチコール起動する。
 #[cfg(windows)]
 pub fn launch_updater_for_release(
     release: &ReleaseInfo,
@@ -173,13 +190,6 @@ pub fn launch_updater_for_release(
         );
     }
 
-    let updater_src = exe_dir.join(UPDATER_EXE_NAME);
-    if !updater_src.is_file() {
-        return Err(format!(
-            "Updater helper not found ({UPDATER_EXE_NAME}). Please update manually from the release page."
-        ));
-    }
-
     let safe_tag = sanitize_release_tag_dir(&release.tag_name)?;
     let work_dir = update_temp_root().join(safe_tag);
     if work_dir.exists() {
@@ -197,7 +207,7 @@ pub fn launch_updater_for_release(
         asset_size: asset.size,
         checksums_url: checksum_asset.download_url.clone(),
         html_url: release.html_url.clone(),
-        target_exe: exe_path,
+        target_exe: exe_path.clone(),
         parent_pid: std::process::id(),
         work_dir: work_dir.clone(),
         is_dark,
@@ -211,15 +221,15 @@ pub fn launch_updater_for_release(
     fs::write(&manifest_path, json)
         .map_err(|e| format!("Failed to write update manifest: {e}"))?;
 
-    let updater_copy = work_dir.join(UPDATER_EXE_NAME);
-    fs::copy(&updater_src, &updater_copy)
-        .map_err(|e| format!("Failed to copy updater helper to temp dir: {e}"))?;
+    let updater_copy = work_dir.join(TEMP_UPDATER_EXE_NAME);
+    fs::copy(&exe_path, &updater_copy)
+        .map_err(|e| format!("Failed to copy executable to temp dir: {e}"))?;
 
     Command::new(&updater_copy)
-        .arg("--manifest")
+        .arg(UPDATER_CLI_FLAG)
         .arg(&manifest_path)
         .spawn()
-        .map_err(|e| format!("Failed to launch updater helper: {e}"))?;
+        .map_err(|e| format!("Failed to launch updater window: {e}"))?;
 
     Ok(())
 }

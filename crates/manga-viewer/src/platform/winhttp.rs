@@ -1,4 +1,4 @@
-//! `manga-viewer` と `manga-updater` で共有する Windows 標準 WinHTTP ヘルパーモジュール。
+//! Windows 標準 WinHTTP ヘルパーモジュール（アップデート確認・ダウンロード・ブラウザ起動）。
 
 #[cfg(not(windows))]
 use std::path::Path;
@@ -130,7 +130,6 @@ mod win_impl {
 
     pub struct HttpResponse {
         pub status: u32,
-        #[allow(dead_code)]
         pub etag: Option<String>,
         pub content_length: Option<u64>,
         // Drop 順を request -> connect -> session にする（WinHTTP 推奨の解放順）
@@ -255,7 +254,6 @@ mod win_impl {
         Err("Too many redirects while contacting update server".to_string())
     }
 
-    #[allow(dead_code)]
     pub fn read_response_to_vec(resp: &HttpResponse, max_bytes: usize) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         loop {
@@ -291,7 +289,6 @@ mod win_impl {
         Ok(out)
     }
 
-    #[allow(dead_code)]
     pub fn download_to_file(
         user_agent: &str,
         url: &str,
@@ -435,7 +432,4 @@ mod win_impl {
     }
 }
 
-#[allow(unused_imports)]
-pub use win_impl::{
-    download_to_file, open_https_get, open_url_in_browser, read_response_to_vec, HttpResponse,
-};
+pub use win_impl::{download_to_file, open_https_get, open_url_in_browser, read_response_to_vec};

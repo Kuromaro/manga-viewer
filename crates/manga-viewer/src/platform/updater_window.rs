@@ -1,10 +1,5 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
-mod http;
-mod worker;
-
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,63 +9,13 @@ use gpui::*;
 use gpui_platform::application;
 use manga_core::UpdateManifest;
 
-use crate::http::open_url_in_browser;
-use crate::worker::{relaunch_main_app, run_update_sequence, WorkerEvent};
+use super::updater::UPDATER_CLI_FLAG;
+use super::updater_worker::{relaunch_main_app, run_update_sequence, WorkerEvent};
+use super::winhttp::open_url_in_browser;
+use crate::ui::theme::ThemeTokens;
 
 const WINDOW_WIDTH_PX: f32 = 460.0;
 const WINDOW_HEIGHT_PX: f32 = 200.0;
-
-#[derive(Clone, Copy)]
-struct Palette {
-    bg: Rgba,
-    surface: Rgba,
-    border: Rgba,
-    border_hover: Rgba,
-    text: Rgba,
-    text_secondary: Rgba,
-    accent: Rgba,
-    accent_hover: Rgba,
-    accent_subtle: Hsla,
-    accent_text: Rgba,
-    danger: Rgba,
-    track: Rgba,
-}
-
-impl Palette {
-    fn from_dark(is_dark: bool) -> Self {
-        if is_dark {
-            Self {
-                bg: rgb(0x0f1013),
-                surface: rgb(0x1b1d23),
-                border: rgb(0x2b2e36),
-                border_hover: rgb(0x3f4451),
-                text: rgb(0xf4f4f7),
-                text_secondary: rgb(0x9ba1ad),
-                accent: rgb(0x3b82f6),
-                accent_hover: rgb(0x60a5fa),
-                accent_subtle: rgba(0x3b82f626).into(),
-                accent_text: rgb(0xffffff),
-                danger: rgb(0xef4444),
-                track: rgb(0x23262e),
-            }
-        } else {
-            Self {
-                bg: rgb(0xf8fafc),
-                surface: rgb(0xffffff),
-                border: rgb(0xcbd5e1),
-                border_hover: rgb(0x94a3b8),
-                text: rgb(0x0f172a),
-                text_secondary: rgb(0x475569),
-                accent: rgb(0x2563eb),
-                accent_hover: rgb(0x3b82f6),
-                accent_subtle: rgba(0x2563eb1f).into(),
-                accent_text: rgb(0xffffff),
-                danger: rgb(0xdc2626),
-                track: rgb(0xe2e8f0),
-            }
-        }
-    }
-}
 
 #[derive(Clone)]
 enum Phase {
@@ -89,29 +34,43 @@ enum Phase {
 
 struct UpdaterApp {
     manifest: UpdateManifest,
-    palette: Palette,
+    theme: ThemeTokens,
     phase: Phase,
     // on_window_should_close と再試行時のワーカースレッドで同一の Arc を共有し、再試行後も確実にキャンセルできるようにする
     cancel_flag: Arc<AtomicBool>,
+    // 適用中（ファイル差し替え・インストーラー実行中）はウィンドウ終了による中断を防ぐ
+    is_applying: Arc<AtomicBool>,
+    worker_running: bool,
     indeterminate_tick: f32,
     indeterminate_timer_running: bool,
 }
 
 impl UpdaterApp {
     fn new(manifest: UpdateManifest, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let palette = Palette::from_dark(manifest.is_dark);
+        let theme = if manifest.is_dark {
+            ThemeTokens::dark()
+        } else {
+            ThemeTokens::light()
+        };
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let is_applying = Arc::new(AtomicBool::new(false));
         let close_flag = Arc::clone(&cancel_flag);
+        let close_applying = Arc::clone(&is_applying);
         window.on_window_should_close(cx, move |_, _| {
+            if close_applying.load(Ordering::SeqCst) {
+                return false;
+            }
             close_flag.store(true, Ordering::SeqCst);
             true
         });
 
         let mut app = Self {
             manifest,
-            palette,
+            theme,
             phase: Phase::WaitingForExit,
             cancel_flag,
+            is_applying,
+            worker_running: false,
             indeterminate_tick: 0.0,
             indeterminate_timer_running: false,
         };
@@ -133,8 +92,7 @@ impl UpdaterApp {
                     .update(cx, |app, cx| {
                         let is_indeterminate = matches!(
                             app.phase,
-                            Phase::WaitingForExit
-                                | Phase::Downloading { total: None, .. }
+                            Phase::WaitingForExit | Phase::Downloading { total: None, .. }
                         );
                         if is_indeterminate {
                             app.indeterminate_tick = (app.indeterminate_tick + 0.025) % 1.0;
@@ -155,6 +113,12 @@ impl UpdaterApp {
     }
 
     fn start_worker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 旧ワーカー終了後（Cancelled / Failed 後）のみ呼び出すことで cancel_flag の再利用競合を防ぐ
+        if self.worker_running {
+            return;
+        }
+        self.worker_running = true;
+        self.is_applying.store(false, Ordering::SeqCst);
         self.cancel_flag.store(false, Ordering::SeqCst);
         let cancel_flag = Arc::clone(&self.cancel_flag);
         self.phase = Phase::WaitingForExit;
@@ -169,6 +133,10 @@ impl UpdaterApp {
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(ev) = rx.recv_async().await {
                 let is_done = matches!(ev, WorkerEvent::Succeeded);
+                let is_terminal = matches!(
+                    ev,
+                    WorkerEvent::Succeeded | WorkerEvent::Cancelled | WorkerEvent::Failed(_)
+                );
                 let ok = this
                     .update_in(cx, |app, window, cx| {
                         let needs_indeterminate = matches!(
@@ -176,6 +144,11 @@ impl UpdaterApp {
                             WorkerEvent::WaitingForExit
                                 | WorkerEvent::Downloading { total: None, .. }
                         );
+                        app.is_applying
+                            .store(matches!(ev, WorkerEvent::Applying), Ordering::SeqCst);
+                        if is_terminal {
+                            app.worker_running = false;
+                        }
                         app.phase = match ev {
                             WorkerEvent::WaitingForExit => Phase::WaitingForExit,
                             WorkerEvent::Downloading {
@@ -219,7 +192,12 @@ impl UpdaterApp {
         }
     }
 
-    fn format_progress_meta(&self, downloaded: u64, total: Option<u64>, speed_bps: f64) -> (String, String) {
+    fn format_progress_meta(
+        &self,
+        downloaded: u64,
+        total: Option<u64>,
+        speed_bps: f64,
+    ) -> (String, String) {
         let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
         let left = match total.filter(|&t| t > 0) {
             Some(t) => format!("{dl_mb:.1} / {:.1} MB", t as f64 / (1024.0 * 1024.0)),
@@ -249,41 +227,35 @@ impl UpdaterApp {
     }
 }
 
-fn button(
+fn updater_button(
     id: &'static str,
     label: String,
     primary: bool,
     ghost: bool,
-    palette: Palette,
+    theme: ThemeTokens,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let (bg, bg_hover, border, fg) = if primary {
         (
-            palette.accent,
-            palette.accent_hover,
-            palette.accent,
-            palette.accent_text,
+            Hsla::from(theme.accent),
+            Hsla::from(theme.accent_hover),
+            Hsla::from(theme.accent),
+            Hsla::from(theme.accent_text),
         )
     } else if ghost {
         (
-            rgb(0x000000),
-            palette.surface,
-            rgb(0x000000),
-            palette.text_secondary,
+            hsla(0., 0., 0., 0.),
+            Hsla::from(theme.surface_hover),
+            hsla(0., 0., 0., 0.),
+            Hsla::from(theme.text_secondary),
         )
     } else {
         (
-            palette.surface,
-            palette.border,
-            palette.border,
-            palette.text,
+            Hsla::from(theme.surface),
+            Hsla::from(theme.surface_hover),
+            Hsla::from(theme.border),
+            Hsla::from(theme.text),
         )
-    };
-    let bg_hsla: Hsla = if ghost { hsla(0., 0., 0., 0.) } else { bg.into() };
-    let border_hsla: Hsla = if ghost {
-        hsla(0., 0., 0., 0.)
-    } else {
-        border.into()
     };
 
     div()
@@ -291,14 +263,14 @@ fn button(
         .px(px(12.))
         .py(px(6.))
         .rounded(px(6.))
-        .bg(bg_hsla)
+        .bg(bg)
         .border_1()
-        .border_color(border_hsla)
+        .border_color(border)
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .cursor_pointer()
-        .hover(move |s| s.bg(bg_hover).border_color(palette.border_hover))
+        .hover(move |s| s.bg(bg_hover).border_color(theme.border_hover))
         .on_click(on_click)
         .child(label)
         .into_any_element()
@@ -306,12 +278,15 @@ fn button(
 
 impl Render for UpdaterApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
+        let th = self.theme;
         let (status_text, status_color, left_meta, right_meta, bar_state) = match &self.phase {
             Phase::WaitingForExit => (
-                self.t("Manga Viewer の終了を待機しています...", "Waiting for Manga Viewer to close...")
-                    .to_string(),
-                p.text,
+                self.t(
+                    "Manga Viewer の終了を待機しています...",
+                    "Waiting for Manga Viewer to close...",
+                )
+                .to_string(),
+                th.text,
                 String::new(),
                 String::new(),
                 Some(None::<f32>),
@@ -326,65 +301,71 @@ impl Render for UpdaterApp {
                     .filter(|&t| t > 0)
                     .map(|t| (*downloaded as f32 / t as f32).clamp(0.0, 1.0));
                 (
-                    self.t("アップデートをダウンロードしています...", "Downloading update...")
-                        .to_string(),
-                    p.text,
+                    self.t(
+                        "アップデートをダウンロードしています...",
+                        "Downloading update...",
+                    )
+                    .to_string(),
+                    th.text,
                     left,
                     right,
                     Some(ratio),
                 )
             }
             Phase::Verifying => (
-                self.t("SHA-256 チェックサムを検証しています...", "Verifying SHA-256 checksum...")
-                    .to_string(),
-                p.text,
+                self.t(
+                    "SHA-256 チェックサムを検証しています...",
+                    "Verifying SHA-256 checksum...",
+                )
+                .to_string(),
+                th.text,
                 String::new(),
                 "100%".to_string(),
                 Some(Some(1.0)),
             ),
             Phase::Applying => (
-                self.t("更新を適用して再起動しています...", "Applying update and restarting...")
-                    .to_string(),
-                p.accent,
+                self.t(
+                    "更新を適用して再起動しています...",
+                    "Applying update and restarting...",
+                )
+                .to_string(),
+                th.accent,
                 String::new(),
                 String::new(),
                 Some(Some(1.0)),
             ),
             Phase::Succeeded => (
                 self.t("更新が完了しました", "Update complete").to_string(),
-                p.accent,
+                th.accent,
                 String::new(),
                 String::new(),
                 Some(Some(1.0)),
             ),
             Phase::Cancelled => (
-                self.t("更新がキャンセルされました", "Update cancelled").to_string(),
-                p.text,
+                self.t("更新がキャンセルされました", "Update cancelled")
+                    .to_string(),
+                th.text,
                 String::new(),
                 String::new(),
                 None,
             ),
             Phase::Failed(err) => (
                 format!("{}: {err}", self.t("更新に失敗しました", "Update failed")),
-                p.danger,
+                th.danger,
                 String::new(),
                 String::new(),
                 None,
             ),
         };
 
-        let is_cancellable = matches!(self.phase, Phase::WaitingForExit | Phase::Downloading { .. });
+        let is_cancellable =
+            matches!(self.phase, Phase::WaitingForExit | Phase::Downloading { .. });
         let is_error_or_cancelled = matches!(self.phase, Phase::Cancelled | Phase::Failed(_));
 
         let bar_element = bar_state.map(|ratio_opt| {
             let inner = match ratio_opt {
-                Some(r) => div()
-                    .h_full()
-                    .w(relative(r))
-                    .rounded_full()
-                    .bg(p.accent),
+                Some(r) => div().h_full().w(relative(r)).rounded_full().bg(th.accent),
                 None => {
-                    // 不確定バー: 滑らかに往復移動させる
                     let pos = if self.indeterminate_tick <= 0.5 {
                         self.indeterminate_tick * 2.0
                     } else {
@@ -398,7 +379,7 @@ impl Render for UpdaterApp {
                         .h_full()
                         .w(px(110.))
                         .rounded_full()
-                        .bg(p.accent)
+                        .bg(th.accent)
                 }
             };
             div()
@@ -406,7 +387,7 @@ impl Render for UpdaterApp {
                 .w_full()
                 .h(px(6.))
                 .rounded_full()
-                .bg(p.track)
+                .bg(th.bg_tertiary)
                 .overflow_hidden()
                 .child(inner)
         });
@@ -417,12 +398,12 @@ impl Render for UpdaterApp {
         let target_exe = self.manifest.target_exe.clone();
 
         let actions = if is_cancellable {
-            div().flex().justify_end().child(button(
+            div().flex().justify_end().child(updater_button(
                 "btn-cancel",
                 self.t("キャンセル", "Cancel").to_string(),
                 false,
                 false,
-                p,
+                th,
                 move |_, _, cx| {
                     ent_cancel.update(cx, |app, cx| {
                         app.cancel_flag.store(true, Ordering::SeqCst);
@@ -436,34 +417,36 @@ impl Render for UpdaterApp {
                 .items_center()
                 .justify_end()
                 .gap(px(8.))
-                .child(button(
+                .child(updater_button(
                     "btn-relaunch",
-                    self.t("Manga Viewer を起動", "Launch Manga Viewer").to_string(),
+                    self.t("Manga Viewer を起動", "Launch Manga Viewer")
+                        .to_string(),
                     false,
                     true,
-                    p,
+                    th,
                     move |_, window, cx| {
                         let _ = relaunch_main_app(&target_exe);
                         window.remove_window();
                         cx.quit();
                     },
                 ))
-                .child(button(
+                .child(updater_button(
                     "btn-open-release",
-                    self.t("リリースページを開く", "Open Release Page").to_string(),
+                    self.t("リリースページを開く", "Open Release Page")
+                        .to_string(),
                     false,
                     false,
-                    p,
+                    th,
                     move |_, _, _| {
                         let _ = open_url_in_browser(&html_url);
                     },
                 ))
-                .child(button(
+                .child(updater_button(
                     "btn-retry",
                     self.t("再試行", "Retry").to_string(),
                     true,
                     false,
-                    p,
+                    th,
                     move |_, window, cx| {
                         ent_retry.update(cx, |app, cx| {
                             app.start_worker(window, cx);
@@ -479,8 +462,8 @@ impl Render for UpdaterApp {
             .id("updater-root")
             .size_full()
             .p(px(20.))
-            .bg(p.bg)
-            .text_color(p.text)
+            .bg(th.bg)
+            .text_color(th.text)
             .flex()
             .flex_col()
             .justify_between()
@@ -505,10 +488,10 @@ impl Render for UpdaterApp {
                                     .px(px(7.))
                                     .py(px(2.))
                                     .rounded_full()
-                                    .bg(p.accent_subtle)
+                                    .bg(th.accent_subtle)
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.accent)
+                                    .text_color(th.accent)
                                     .child(format!("v{}", self.manifest.version)),
                             ),
                     )
@@ -528,7 +511,7 @@ impl Render for UpdaterApp {
                                 .items_center()
                                 .justify_between()
                                 .text_xs()
-                                .text_color(p.text_secondary)
+                                .text_color(th.text_secondary)
                                 .child(left_meta)
                                 .child(right_meta),
                         )
@@ -538,58 +521,65 @@ impl Render for UpdaterApp {
     }
 }
 
-fn parse_manifest_arg() -> Result<PathBuf, String> {
-    let mut args = std::env::args_os().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--manifest" {
-            let path = args
-                .next()
-                .ok_or_else(|| "Missing path after --manifest".to_string())?;
-            return Ok(PathBuf::from(path));
-        }
-    }
-    Err("Usage: manga-updater.exe --manifest <path-to-manifest.json>".to_string())
+/// 起動引数からアップデーター実行モード（第1引数 `--manga-viewer-run-updater` + 第2引数 `<manifest.json>`）を検出する。
+pub fn parse_updater_manifest_arg() -> Option<PathBuf> {
+    parse_updater_manifest_from_args(std::env::args_os().skip(1))
 }
 
-fn load_manifest() -> Result<UpdateManifest, String> {
-    let path = parse_manifest_arg()?;
-    let raw = fs::read_to_string(&path)
+fn parse_updater_manifest_from_args<I>(mut args: I) -> Option<PathBuf>
+where
+    I: Iterator<Item = std::ffi::OsString>,
+{
+    let flag = args.next()?;
+    if flag != UPDATER_CLI_FLAG {
+        return None;
+    }
+    args.next().map(PathBuf::from)
+}
+
+fn load_manifest(path: &Path) -> Result<UpdateManifest, String> {
+    let raw = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read manifest {}: {e}", path.display()))?;
-    let manifest: UpdateManifest = serde_json::from_str(&raw)
-        .map_err(|e| format!("Failed to parse manifest JSON: {e}"))?;
+    let manifest: UpdateManifest =
+        serde_json::from_str(&raw).map_err(|e| format!("Failed to parse manifest JSON: {e}"))?;
     manifest.validate()?;
     Ok(manifest)
 }
 
-fn main() {
-    let manifest = match load_manifest() {
+fn show_error_dialog(message: &str) {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+        let title: Vec<u16> = OsStr::new("Manga Viewer Updater")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let body: Vec<u16> = OsStr::new(message)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(body.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    eprintln!("{message}");
+}
+
+/// 自己マルチコール起動時のアップデーター専用 GPUI ミニウィンドウを実行する。
+pub fn run_updater_app(manifest_path: PathBuf) {
+    let manifest = match load_manifest(&manifest_path) {
         Ok(m) => m,
         Err(err) => {
-            #[cfg(windows)]
-            {
-                use std::ffi::OsStr;
-                use std::os::windows::ffi::OsStrExt;
-                use windows::core::PCWSTR;
-                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-
-                let title: Vec<u16> = OsStr::new("Manga Viewer Updater")
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let body: Vec<u16> = OsStr::new(&err)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                unsafe {
-                    MessageBoxW(
-                        None,
-                        PCWSTR(body.as_ptr()),
-                        PCWSTR(title.as_ptr()),
-                        MB_OK | MB_ICONERROR,
-                    );
-                }
-            }
-            eprintln!("{err}");
+            show_error_dialog(&err);
             return;
         }
     };
@@ -621,4 +611,40 @@ fn main() {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::{parse_updater_manifest_from_args, UPDATER_CLI_FLAG};
+
+    #[test]
+    fn parses_updater_flag_only_when_first_arg() {
+        let valid = vec![
+            OsString::from(UPDATER_CLI_FLAG),
+            OsString::from(r"C:\Temp\manifest.json"),
+        ];
+        assert_eq!(
+            parse_updater_manifest_from_args(valid.into_iter()),
+            Some(PathBuf::from(r"C:\Temp\manifest.json"))
+        );
+
+        let missing_path = vec![OsString::from(UPDATER_CLI_FLAG)];
+        assert_eq!(
+            parse_updater_manifest_from_args(missing_path.into_iter()),
+            None
+        );
+
+        let second_arg_ignored = vec![
+            OsString::from(r"C:\Manga\Book.zip"),
+            OsString::from(UPDATER_CLI_FLAG),
+            OsString::from(r"C:\Temp\manifest.json"),
+        ];
+        assert_eq!(
+            parse_updater_manifest_from_args(second_arg_ignored.into_iter()),
+            None
+        );
+    }
 }

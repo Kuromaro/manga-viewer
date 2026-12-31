@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [v2.19.1] - 2026-12-31
+
+### ♻️ リファクタリング・配布構成の簡素化
+- **アップデーターを自己マルチコール方式（単一 `.exe` 構成）へ転換**:
+  - 別バイナリ `crates/manga-updater`（`manga-updater.exe`）および `crates/common_winhttp.rs` を廃止し、`manga-viewer` 内の通常モジュール（`platform/winhttp.rs` / `updater_worker.rs` / `updater_window.rs`）へ統合しました。
+  - 更新時は実行中の `manga-viewer.exe` 自身を `%TEMP%\MangaViewerUpdate\<tag>\manga-viewer-updater.exe` へコピーし、`--manga-viewer-run-updater <manifest.json>` で起動します（`SingleInstanceGuard`・設定・`perf-log` 初期化前に分岐するため既存インスタンスと競合しません）。
+  - ポータブル版の単一 `.exe` 構成へ戻り、`manga-updater.exe` の誤単独起動を構造的に解消しました。
+  - `v2.19.0` からの移行互換性として、インストーラー版は `installer/manga-viewer.iss` の `[InstallDelete]`、ポータブル版は起動時のクリーンアップ処理で残存する旧 `manga-updater.exe` を自動削除します。
+
+### 🧪 テスト
+- `manga-core` 203 件（単体 198 / 統合 1 / doc 4）、`manga-viewer` 単体 115 件・E2E 全 18 件の通過、および `cargo clippy --workspace --all-targets` 警告 0 件を確認しました。
+
 ## [v2.19.0] - 2026-12-31
 
 ### ✨ 新機能 (`manga-core` `v7.3.0`)

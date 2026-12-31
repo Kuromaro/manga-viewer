@@ -2,7 +2,6 @@
 members = [
     "crates/manga-core",
     "crates/manga-viewer",
-    "crates/manga-updater",
 ]
 default-members = ["crates/manga-viewer"]
 resolver = "2"

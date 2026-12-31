@@ -10,13 +10,14 @@ use manga_core::{
     MAX_UPDATE_ASSET_BYTES,
 };
 
-use crate::http::download_to_file;
+use super::updater::CURRENT_APP_VERSION;
+use super::winhttp::download_to_file;
 
 const WAIT_PARENT_TIMEOUT_MS: u32 = 30_000;
 
-/// ワーカースレッドから GPUI ウィンドウへ送信する状態イベント
+/// ワーカースレッドからアップデーター GPUI ウィンドウへ送信する状態イベント
 #[derive(Debug, Clone)]
-pub enum WorkerEvent {
+pub(super) enum WorkerEvent {
     WaitingForExit,
     Downloading {
         downloaded: u64,
@@ -60,7 +61,9 @@ fn wait_for_process_exit(
             break Err("Failed while waiting for Manga Viewer to exit".to_string());
         }
         if start.elapsed() >= timeout {
-            break Err(format!("Timed out waiting for Manga Viewer (PID {pid}) to exit"));
+            break Err(format!(
+                "Timed out waiting for Manga Viewer (PID {pid}) to exit"
+            ));
         }
     };
     unsafe {
@@ -79,21 +82,20 @@ fn wait_for_process_exit(
 }
 
 /// 元の `manga-viewer.exe` を起動する
-pub fn relaunch_main_app(target_exe: &Path) -> Result<(), String> {
+pub(super) fn relaunch_main_app(target_exe: &Path) -> Result<(), String> {
     Command::new(target_exe)
         .spawn()
         .map_err(|e| format!("Failed to relaunch {}: {e}", target_exe.display()))?;
     Ok(())
 }
 
-/// エラーログをワークディレクトリに保存する
 fn write_error_log(work_dir: &Path, message: &str) {
     let _ = fs::create_dir_all(work_dir);
     let _ = fs::write(work_dir.join("update-error.log"), message);
 }
 
 /// マニフェストに従って待機・ダウンロード・検証・適用・再起動を実行する
-pub fn run_update_sequence(
+pub(super) fn run_update_sequence(
     manifest: &UpdateManifest,
     cancel_flag: &AtomicBool,
     tx: &flume::Sender<WorkerEvent>,
@@ -129,6 +131,8 @@ pub fn run_update_sequence(
         return;
     }
 
+    let user_agent = format!("MangaViewerUpdater/{CURRENT_APP_VERSION}");
+
     // 2. SHA256SUMS.txt 取得
     let initial_total = (manifest.asset_size > 0).then_some(manifest.asset_size);
     emit(WorkerEvent::Downloading {
@@ -138,6 +142,7 @@ pub fn run_update_sequence(
     });
     let sums_path = manifest.work_dir.join("SHA256SUMS.txt");
     if let Err(err) = download_to_file(
+        &user_agent,
         &manifest.checksums_url,
         &sums_path,
         MAX_CHECKSUMS_BYTES,
@@ -178,6 +183,7 @@ pub fn run_update_sequence(
     let mut ema_speed: f64 = 0.0;
 
     let dl_res = download_to_file(
+        &user_agent,
         &manifest.asset_url,
         &asset_path,
         MAX_UPDATE_ASSET_BYTES,

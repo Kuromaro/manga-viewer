@@ -78,9 +78,12 @@ japanese.TitleFontName=Yu Gothic UI
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+; v2.19.0 以前で同梱していた旧アップデーター実行ファイルを上書き時に削除する
+Type: files; Name: "{app}\manga-updater.exe"
+
 [Files]
 Source: "{#StageDir}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\manga-updater.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\.installed"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.en.md"; DestDir: "{app}"; Flags: ignoreversion

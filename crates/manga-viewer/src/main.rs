@@ -26,6 +26,14 @@ static GLOBAL_ALLOC: manga_viewer::platform::perf_log::TrackingAllocator =
     manga_viewer::platform::perf_log::TrackingAllocator;
 
 fn main() {
+    // 自己マルチコール起動時は SingleInstanceGuard・設定・perf-log を一切初期化せずアップデーター UI のみ実行する
+    if let Some(manifest_path) =
+        manga_viewer::platform::updater_window::parse_updater_manifest_arg()
+    {
+        manga_viewer::platform::updater_window::run_updater_app(manifest_path);
+        return;
+    }
+
     let _perf_log = manga_viewer::platform::perf_log::init();
     let initial_arg = std::env::args_os().nth(1).map(PathBuf::from);
     let _single_instance = match SingleInstanceGuard::try_acquire(initial_arg.as_ref()) {

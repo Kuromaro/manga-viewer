@@ -3406,21 +3406,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "manga-updater"
-version = "0.1.0"
-dependencies = [
- "embed-resource",
- "flume 0.11.1",
- "gpui",
- "gpui_platform",
- "manga-core",
- "serde_json",
- "windows 0.62.2",
-]
-
-[[package]]
 name = "manga-viewer"
-version = "2.19.0"
+version = "2.19.1"
 dependencies = [
  "embed-resource",
  "fast_image_resize",

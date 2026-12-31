@@ -1,6 +1,9 @@
 pub mod hooks;
 pub mod perf_log;
 pub mod updater;
+pub mod updater_window;
+mod updater_worker;
+mod winhttp;
 
 #[cfg(windows)]
 pub mod windows;
