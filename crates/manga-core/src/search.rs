@@ -459,24 +459,32 @@ pub fn extract_categorized_keywords(
     result
 }
 
-/// 事前パース済み検索トークン（AND / NOT）
+/// 事前パース済み検索トークン（AND / OR / NOT）
+///
+/// 優先順位: `OR` / `|` はスペース区切り `AND` より強く結合する。
+/// 例: `A OR B C -D` → `(A OR B) AND C AND NOT D`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSearchTokens {
-    /// すべて含まれる必要がある検索語（小文字化済み）
-    pub include: Vec<String>,
+    /// すべて満たす必要がある OR グループ群（各グループ内はいずれか 1 つを含めば一致、小文字化済み）
+    pub include_groups: Vec<Vec<String>>,
     /// 1つでも含まれると除外される検索語（小文字化済み）
     pub exclude: Vec<String>,
 }
 
-/// 検索クエリ文字列をスペース区切り AND / `-ワード` NOT / `"フレーズ"` トークンへ分解する
+/// 検索クエリ文字列をスペース区切り AND / `OR`・`|` / `-ワード` NOT / `"フレーズ"` トークンへ分解する
+///
+/// 大文字 `OR` と `|` を OR 演算子として扱い、小文字 `or` および引用符内の `OR` / `|` は通常語として扱う。
+/// OR は AND より優先度が高い（例: `A OR B C` → `(A OR B) AND C`）。
 pub fn parse_search_tokens(raw_query: &str) -> Option<ParsedSearchTokens> {
-    let q = raw_query.trim().to_lowercase();
+    let q = raw_query.trim();
     if q.is_empty() {
         return None;
     }
 
-    let mut include = Vec::new();
-    let mut exclude = Vec::new();
+    let mut include_groups: Vec<Vec<String>> = Vec::new();
+    let mut exclude: Vec<String> = Vec::new();
+    let mut pending_or = false;
+
     let chars: Vec<char> = q.chars().collect();
     let len = chars.len();
     let mut i = 0;
@@ -489,14 +497,29 @@ pub fn parse_search_tokens(raw_query: &str) -> Option<ParsedSearchTokens> {
             break;
         }
 
+        if chars[i] == '|' {
+            if !include_groups.is_empty() {
+                pending_or = true;
+            }
+            i += 1;
+            continue;
+        }
+
         let mut is_neg = false;
-        if chars[i] == '-' && i + 1 < len && !chars[i + 1].is_whitespace() && chars[i + 1] != '\u{3000}' {
+        if chars[i] == '-'
+            && i + 1 < len
+            && !chars[i + 1].is_whitespace()
+            && chars[i + 1] != '\u{3000}'
+            && chars[i + 1] != '|'
+        {
             is_neg = true;
             i += 1;
         }
 
+        let mut is_quoted = false;
         let mut token = String::new();
         if i < len && chars[i] == '"' {
+            is_quoted = true;
             i += 1;
             while i < len && chars[i] != '"' {
                 token.push(chars[i]);
@@ -506,7 +529,11 @@ pub fn parse_search_tokens(raw_query: &str) -> Option<ParsedSearchTokens> {
                 i += 1;
             }
         } else {
-            while i < len && !chars[i].is_whitespace() && chars[i] != '\u{3000}' {
+            while i < len
+                && !chars[i].is_whitespace()
+                && chars[i] != '\u{3000}'
+                && chars[i] != '|'
+            {
                 token.push(chars[i]);
                 i += 1;
             }
@@ -515,17 +542,36 @@ pub fn parse_search_tokens(raw_query: &str) -> Option<ParsedSearchTokens> {
         if token.is_empty() {
             continue;
         }
+        if !is_neg && !is_quoted && token == "OR" {
+            if !include_groups.is_empty() {
+                pending_or = true;
+            }
+            continue;
+        }
+
+        let lower = token.to_lowercase();
         if is_neg {
-            exclude.push(token);
+            exclude.push(lower);
+            pending_or = false;
+        } else if pending_or {
+            if let Some(last) = include_groups.last_mut() {
+                last.push(lower);
+            } else {
+                include_groups.push(vec![lower]);
+            }
+            pending_or = false;
         } else {
-            include.push(token);
+            include_groups.push(vec![lower]);
         }
     }
 
-    if include.is_empty() && exclude.is_empty() {
+    if include_groups.is_empty() && exclude.is_empty() {
         None
     } else {
-        Some(ParsedSearchTokens { include, exclude })
+        Some(ParsedSearchTokens {
+            include_groups,
+            exclude,
+        })
     }
 }
 
@@ -538,8 +584,8 @@ pub fn matches_search_tokens(book: &MangaBookItem, tokens: &ParsedSearchTokens) 
             return false;
         }
     }
-    for inc in &tokens.include {
-        if !file_lower.contains(inc) {
+    for group in &tokens.include_groups {
+        if !group.iter().any(|inc| file_lower.contains(inc)) {
             return false;
         }
     }
@@ -912,6 +958,57 @@ mod tests {
             &dummy_book("[作者A] テスト 作品 (除外).zip"),
             &tokens
         ));
+    }
+
+    #[test]
+    fn test_search_tokens_or_and_precedence() {
+        // OR は AND より優先度が高い: (作者A OR 作者B) AND 作品 -除外
+        let tokens = parse_search_tokens("作者A OR 作者B 作品 -除外").unwrap();
+        assert_eq!(
+            tokens.include_groups,
+            vec![
+                vec!["作者a".to_string(), "作者b".to_string()],
+                vec!["作品".to_string()],
+            ]
+        );
+        assert_eq!(tokens.exclude, vec!["除外".to_string()]);
+        assert!(matches_search_tokens(&dummy_book("[作者A] 作品1.zip"), &tokens));
+        assert!(matches_search_tokens(&dummy_book("[作者B] 作品2.zip"), &tokens));
+        assert!(!matches_search_tokens(&dummy_book("[作者C] 作品1.zip"), &tokens));
+        assert!(!matches_search_tokens(&dummy_book("[作者A] 別物.zip"), &tokens));
+        assert!(!matches_search_tokens(
+            &dummy_book("[作者A] 作品1 (除外).zip"),
+            &tokens
+        ));
+
+        // パイプ記法（スペースあり・なし両方）と 3 語以上の OR 連鎖
+        let pipe = parse_search_tokens("foo|bar | baz").unwrap();
+        assert_eq!(
+            pipe.include_groups,
+            vec![vec!["foo".to_string(), "bar".to_string(), "baz".to_string()]]
+        );
+        assert!(matches_search_tokens(&dummy_book("BAR.zip"), &pipe));
+        assert!(!matches_search_tokens(&dummy_book("qux.zip"), &pipe));
+
+        // 小文字 or および引用符内 OR / | は通常語として扱う
+        let literal_or = parse_search_tokens(r#"or "A OR B" "x|y""#).unwrap();
+        assert_eq!(
+            literal_or.include_groups,
+            vec![
+                vec!["or".to_string()],
+                vec!["a or b".to_string()],
+                vec!["x|y".to_string()],
+            ]
+        );
+
+        // 先頭・末尾・連続の OR / | は無視する
+        assert!(parse_search_tokens("OR").is_none());
+        assert!(parse_search_tokens("| ||").is_none());
+        let edge = parse_search_tokens("OR alpha || OR beta |").unwrap();
+        assert_eq!(
+            edge.include_groups,
+            vec![vec!["alpha".to_string(), "beta".to_string()]]
+        );
     }
 
     #[test]

@@ -271,7 +271,7 @@ pub const STRINGS: Strings = Strings {
     shelf_view_spread_short: "見開き",
     shelf_favorites: "お気に入り",
     shelf_search_history: "検索履歴",
-    shelf_search_placeholder: "検索 (スペースAND / -除外)",
+    shelf_search_placeholder: "検索 (AND / OR / -除外)",
     shelf_status_initial: "フォルダを開くかドラッグ＆ドロップしてください",
     shelf_status_folder_missing_prefix: "フォルダが存在しません",
     shelf_status_scanning_prefix: "スキャン中",

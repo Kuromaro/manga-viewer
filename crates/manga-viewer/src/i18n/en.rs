@@ -271,7 +271,7 @@ pub const STRINGS: Strings = Strings {
     shelf_view_spread_short: "Spread",
     shelf_favorites: "Favorites",
     shelf_search_history: "Search History",
-    shelf_search_placeholder: "Search (space AND / -exclude)",
+    shelf_search_placeholder: "Search (AND / OR / -exclude)",
     shelf_status_initial: "Open a folder or drag & drop books",
     shelf_status_folder_missing_prefix: "Folder not found",
     shelf_status_scanning_prefix: "Scanning",

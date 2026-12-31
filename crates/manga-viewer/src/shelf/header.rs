@@ -7,9 +7,7 @@ use manga_core::{normalize_folder_path, AppConfig, RecentFolderEntry, SortOrder,
 use super::{ShelfEvent, ShelfView};
 use crate::i18n;
 use crate::shelf::dialogs::format_smart_path;
-use crate::ui::components::{
-    count_pill_badge, format_thousands, kbd_hint, tooltip_view,
-};
+use crate::ui::components::{count_pill_badge, format_thousands, tooltip_view};
 use crate::ui::icon::{icon, spinning_icon, IconName};
 use crate::ui::scrollbar::{
     render_vertical_scrollbar, ScrollbarProps, COMPACT_MIN_THUMB_HEIGHT_PX, COMPACT_TRACK_PAD_Y_PX,
@@ -322,7 +320,6 @@ impl ShelfView {
                             )
                             .child(icon(IconName::Search, px(14.), theme.text_muted))
                             .child(div().flex_1().min_w_0().child(self.search_input.clone()))
-                            .when(!has_query, |el| el.child(kbd_hint("/ or Ctrl+F", theme)))
                             .when(has_query, |el| {
                                 el.when(!search_query.trim().is_empty(), |el2| {
                                     let q_clone = q_for_star.clone();

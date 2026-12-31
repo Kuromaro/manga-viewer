@@ -1335,7 +1335,9 @@ impl ShelfView {
                 }
                 let formatted_tok = if keyword.contains(' ')
                     || keyword.contains('\u{3000}')
+                    || keyword.contains('|')
                     || keyword.starts_with('-')
+                    || keyword == "OR"
                 {
                     format!("\"{}\"", keyword)
                 } else {
@@ -1349,7 +1351,10 @@ impl ShelfView {
                         } else {
                             let kw_lower = keyword.to_lowercase();
                             let already_present = parse_search_tokens(cur).is_some_and(|parsed| {
-                                parsed.include.iter().any(|t| t.to_lowercase() == kw_lower)
+                                parsed
+                                    .include_groups
+                                    .iter()
+                                    .any(|group| group.len() == 1 && group[0] == kw_lower)
                             });
                             if !already_present {
                                 let next = format!("{} {}", cur, formatted_tok);
