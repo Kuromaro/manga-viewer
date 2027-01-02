@@ -57,27 +57,6 @@ impl KeyActionField {
         Self::ShelfRefresh,
     ];
 
-    #[allow(dead_code)]
-    pub const ALL: &[Self] = &[
-        Self::ViewerNextPage,
-        Self::ViewerPrevPage,
-        Self::ViewerStepNextPage,
-        Self::ViewerNextBook,
-        Self::ViewerPrevBook,
-        Self::ViewerFirstSpread,
-        Self::ViewerLastSpread,
-        Self::ViewerCycleViewMode,
-        Self::ViewerSetCoverPage,
-        Self::ViewerToggleFullscreen,
-        Self::ViewerBackToShelf,
-        Self::ShelfFocusSearch,
-        Self::ShelfOpenBook,
-        Self::ShelfRenameBook,
-        Self::ShelfRevealInExplorer,
-        Self::ShelfDeleteBook,
-        Self::ShelfRefresh,
-    ];
-
     pub fn scope(self) -> KeyActionScope {
         match self {
             Self::ViewerNextPage
@@ -440,10 +419,6 @@ pub fn resolve_preview_cache_dir(custom_dir: Option<&Path>, default_dir: &Path) 
     }
 }
 
-pub fn is_unc_path(path: &Path) -> bool {
-    manga_core::is_unc_path(path)
-}
-
 /// サードパーティクレート一覧をパッケージ名・バージョン・ライセンス・説明で絞り込む（スペース区切り AND 対応）
 pub fn filter_third_party_licenses(query: &str) -> Vec<&'static RustCrateLicense> {
     filter_third_party_licenses_from(RUST_THIRD_PARTY_LICENSES, query)
@@ -647,7 +622,20 @@ mod tests {
         );
         assert!(filter_third_party_licenses_from(FIXTURE, "no-such-crate-xyz").is_empty());
 
-        // 本番データラッパーが空でないことのみ軽量スモーク確認
-        assert!(!filter_third_party_licenses("").is_empty());
+        // 本番ライセンス一覧の不変条件（非空・各要素空文字なし・重複なし）
+        let prod = filter_third_party_licenses("");
+        assert!(!prod.is_empty());
+        let mut seen = std::collections::HashSet::new();
+        for entry in prod {
+            assert!(!entry.name.is_empty(), "empty crate name in license list");
+            assert!(!entry.version.is_empty(), "empty version for {}", entry.name);
+            assert!(!entry.license.is_empty(), "empty license for {}", entry.name);
+            assert!(
+                seen.insert((entry.name, entry.version)),
+                "duplicate license entry: {} {}",
+                entry.name,
+                entry.version
+            );
+        }
     }
 }

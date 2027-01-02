@@ -43,6 +43,14 @@ mod win_impl {
         _pad: [f32; 4],
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct CacheKey {
+        page_idx: usize,
+        src_size: (u32, u32),
+        dst_size: (u32, u32),
+        device_generation: u64,
+    }
+
     struct SlotResources {
         device_generation: u64,
         src_size: (u32, u32),
@@ -62,8 +70,8 @@ mod win_impl {
         cb: Option<ID3D11Buffer>,
         /// 表示中のページ枠（最大 2 枠）
         slots: [Option<SlotResources>; 2],
-        /// 各枠に格納中のキャッシュキー `(page_idx, src_size, dst_size, device_gen)`
-        keys: [Option<(usize, (u32, u32), (u32, u32), u64)>; 2],
+        /// 各枠に格納中のキャッシュキー
+        keys: [Option<CacheKey>; 2],
         /// 各枠の出力フレーム
         frames: [Option<VisualFrame>; 2],
         /// 次に上書きする枠インデックス
@@ -156,7 +164,12 @@ mod win_impl {
             }
 
             let current_gen = gpui::active_device_generation();
-            let req_key = (page_idx, (src_w, src_h), (dst_w, dst_h), current_gen);
+            let req_key = CacheKey {
+                page_idx,
+                src_size: (src_w, src_h),
+                dst_size: (dst_w, dst_h),
+                device_generation: current_gen,
+            };
 
             // 既存 2 枠に一致キーがあればそのまま再利用
             for i in 0..2 {
@@ -177,7 +190,7 @@ mod win_impl {
             let slot_idx = self
                 .keys
                 .iter()
-                .position(|k| k.is_some_and(|(p, _, _, _)| p == page_idx))
+                .position(|k| k.is_some_and(|key| key.page_idx == page_idx))
                 .unwrap_or_else(|| {
                     let idx = self.next_slot % 2;
                     self.next_slot = (idx + 1) % 2;
@@ -210,6 +223,8 @@ mod win_impl {
                     gpu.create_video_ring_slots(dst_w, dst_h, VideoSharedFormat::Bgra8, 1).ok()?;
                 let shared_slot = shared_slots.pop()?;
 
+                self.keys[slot_idx] = None;
+                self.frames[slot_idx] = None;
                 self.slots[slot_idx] = Some(SlotResources {
                     device_generation: gpu.device_generation,
                     src_size: (src_w, src_h),
@@ -236,13 +251,14 @@ mod win_impl {
             let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
             let null_uav: [Option<ID3D11UnorderedAccessView>; 1] = [None];
 
+            let row_pitch = src_w.checked_mul(4)?;
             unsafe {
                 gpu.context.UpdateSubresource(
                     &slot.src_tex,
                     0,
                     None,
                     src_bgra.as_ptr() as *const _,
-                    src_w * 4,
+                    row_pitch,
                     0,
                 );
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -397,5 +413,16 @@ mod tests {
         assert!(!should_upscale_for_display(1200, 1800, 1200, 1800)); // 等倍
         assert!(should_upscale_for_display(554, 800, 1108, 1600)); // 拡大
         assert!(should_upscale_for_display(1000, 800, 1001, 800)); // 片辺のみ拡大
+    }
+
+    #[test]
+    fn upscaler_rejects_mismatched_buffer_len_and_clears_safely() {
+        let mut upscaler = super::FsrEasuUpscaler::new();
+        let short_bgra = vec![0u8; 8];
+        assert!(upscaler
+            .get_or_upscale_bgra(0, &short_bgra, 4, 4, 8, 8)
+            .is_none());
+        upscaler.clear();
+        upscaler.invalidate_if_stale();
     }
 }

@@ -313,13 +313,13 @@ fn test_solid_sevenz_cache_limit_enforced() {
         panic!("Expected ArchiveBackend::SevenZ");
     }
 
-    // MV-057: 上限超過時も ZipBombDetected で失敗せず、古いキャッシュを退避しつつページを展開できること
+    // MV-057: 上限超過時も ZipBombDetected で失敗せず、古いキャッシュを退避しつつページ内容を正確に展開できること
     let page0 = archive.extract_page_bytes(0).unwrap();
-    assert!(!page0.is_empty());
+    assert_eq!(page0, img1);
     let page1 = archive.extract_page_bytes(1).unwrap();
-    assert!(!page1.is_empty());
+    assert_eq!(page1, img2);
     let page2 = archive.extract_page_bytes(2).unwrap();
-    assert!(!page2.is_empty());
+    assert_eq!(page2, img3);
     if let ArchiveBackend::SevenZ(ref state) = archive.backend {
         let total_bytes = state.cached_bytes_total.load(Ordering::Acquire);
         let uncached_all = page0.len() + page1.len() + page2.len();
@@ -468,15 +468,11 @@ fn test_solid_sevenz_reextraction_keeps_cached_bytes_total_exact() {
     // 末尾ページを要求して先頭ページを退避させた後、Completed 完了まで待機してから再展開する
     assert_eq!(archive.extract_page_bytes(2).unwrap(), img2);
     if let ArchiveBackend::SevenZ(ref state) = archive.backend {
+        assert!(
+            state.wait_for_solid_block_completed(0, Duration::from_secs(2)),
+            "ソリッドブロックが Completed に到達するべき"
+        );
         let slot = &state.solid_block_slots[0];
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            let status = slot.state.lock().unwrap().status.clone();
-            if matches!(status, SolidBlockStatus::Completed) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
         let guard = slot.state.lock().unwrap();
         let actual_sum: usize = guard.pages.values().map(|b| b.len()).sum();
         assert_eq!(state.cached_bytes_total.load(Ordering::Acquire), actual_sum);
@@ -490,15 +486,11 @@ fn test_solid_sevenz_reextraction_keeps_cached_bytes_total_exact() {
     // 退避済みページを再要求し、残存ページを上書きしながら再展開させる
     assert_eq!(archive.extract_page_bytes(0).unwrap(), img0);
     if let ArchiveBackend::SevenZ(ref state) = archive.backend {
+        assert!(
+            state.wait_for_solid_block_completed(0, Duration::from_secs(2)),
+            "再展開後にソリッドブロックが Completed に到達するべき"
+        );
         let slot = &state.solid_block_slots[0];
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            let status = slot.state.lock().unwrap().status.clone();
-            if matches!(status, SolidBlockStatus::Completed) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
         let guard = slot.state.lock().unwrap();
         let actual_sum: usize = guard.pages.values().map(|b| b.len()).sum();
         assert_eq!(
@@ -529,4 +521,61 @@ fn test_non_solid_sevenz_reports_no_solid_blocks() {
     let archive = MangaArchive::open(&archive_path).unwrap();
     assert!(!archive.has_solid_blocks());
     assert!(archive.ugoira_metadata().is_some());
+}
+
+#[test]
+fn test_extract_single_entry_from_block_enforces_skip_limit() {
+    let dir = tempdir().unwrap();
+    let archive_path = dir.path().join("solid_skip_limit.7z");
+    let big_junk = vec![0xABu8; 128 * 1024];
+    let target_img = make_test_png(32, 32, [10, 200, 30]);
+
+    write_solid_7z(
+        &archive_path,
+        &[("00_junk.bin", &big_junk), ("01_target.png", &target_img)],
+    );
+
+    let file = File::open(&archive_path).unwrap();
+    let mut reader = BufReader::new(file);
+    let archive = Archive::read_with_memory_limit(
+        &mut reader,
+        &Password::empty(),
+        SEVENZ_MEMORY_LIMIT_KB,
+    )
+    .unwrap();
+    let target_idx = archive
+        .files
+        .iter()
+        .position(|f| f.name() == "01_target.png")
+        .unwrap();
+    let block_idx = archive.stream_map.file_block_index[target_idx].unwrap();
+
+    // スキップ上限が先頭の非対象エントリより小さければ即座に ZipBombDetected で拒否される
+    let err = extract_single_entry_from_block_with_skip_limit(
+        &archive,
+        &mut reader,
+        block_idx,
+        target_idx,
+        MAX_ENTRY_UNCOMPRESSED_SIZE,
+        16 * 1024,
+        &archive_path,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CoreError::ZipBombDetected { .. }),
+        "expected ZipBombDetected, got {err:?}"
+    );
+
+    // 十分な上限があれば正常抽出できる
+    let extracted = extract_single_entry_from_block_with_skip_limit(
+        &archive,
+        &mut reader,
+        block_idx,
+        target_idx,
+        MAX_ENTRY_UNCOMPRESSED_SIZE,
+        256 * 1024,
+        &archive_path,
+    )
+    .unwrap();
+    assert_eq!(extracted, target_img);
 }

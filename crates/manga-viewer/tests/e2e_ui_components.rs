@@ -84,6 +84,7 @@ fn confirm_modal_keyboard_navigation_and_actions(_cx: &mut TestAppContext) {
     assert_eq!(state.handle_key("tab", false), ConfirmKeyResult::FocusChanged);
     assert_eq!(state.focused_button, ConfirmButton::Confirm);
     assert_eq!(state.handle_key("enter", false), ConfirmKeyResult::Confirm);
+    assert!(!confirmed.load(Ordering::SeqCst), "handle_key 自体は on_confirm を呼ばないこと");
     assert_eq!(state.handle_key("escape", false), ConfirmKeyResult::Cancel);
     assert_eq!(state.handle_key("tab", true), ConfirmKeyResult::Ignored);
 }

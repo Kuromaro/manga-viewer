@@ -10,6 +10,12 @@ use lopdf::LoadOptions;
 
 use crate::error::{CoreError, CoreResult};
 use crate::naming::natural_compare;
+use super::pdf_common::{
+    apply_smask_and_rotation, build_indexed_color_space, decode_raw_pdf_pixels_common,
+    decompress_flate_checked, standard_color_space_channels, FlatePredictParms, PdfColorSpace,
+};
+#[cfg(test)]
+use super::pdf_common::{decode_png_predictor, resolve_indexed_indices};
 use super::{
     ArchiveImageEntry, MAX_ENTRY_UNCOMPRESSED_SIZE, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
 };
@@ -483,93 +489,29 @@ pub fn is_pdf_1bit_decode_inverted(doc: &lopdf::Document, dict: &lopdf::Dictiona
     }
 }
 
-/// PNG Predictor (10..=15) の逆変換を行う（展開サイズ上限チェック付き）
-pub(super) fn decode_png_predictor(
-    data: &[u8],
-    colors: usize,
-    bpc: usize,
-    columns: usize,
-    max_limit: u64,
-) -> Option<Vec<u8>> {
-    let bits_per_pixel = colors.checked_mul(bpc)?;
-    let bpp = bits_per_pixel.div_ceil(8).max(1);
-    let row_bytes = columns.checked_mul(bits_per_pixel)?.div_ceil(8);
-    if row_bytes == 0 {
-        return Some(Vec::new());
-    }
-    let stride = row_bytes.checked_add(1)?;
-    if !data.len().is_multiple_of(stride) {
-        return None;
-    }
-    let rows = data.len() / stride;
-    let out_len = row_bytes.checked_mul(rows)?;
-    if out_len as u64 > max_limit {
-        return None;
-    }
-    let mut out = Vec::with_capacity(out_len);
-    for r in 0..rows {
-        let filter = data[r * stride];
-        let src = &data[r * stride + 1..(r + 1) * stride];
-        let row_start = out.len();
-        out.resize(row_start + row_bytes, 0);
-        for i in 0..row_bytes {
-            let raw = src[i];
-            let left = if i >= bpp { out[row_start + i - bpp] } else { 0 };
-            let up = if r > 0 { out[row_start - row_bytes + i] } else { 0 };
-            let up_left = if r > 0 && i >= bpp {
-                out[row_start - row_bytes + i - bpp]
-            } else {
-                0
-            };
-            let val = match filter {
-                0 => raw,
-                1 => raw.wrapping_add(left),
-                2 => raw.wrapping_add(up),
-                3 => raw.wrapping_add((((left as u16) + (up as u16)) / 2) as u8),
-                4 => {
-                    let p = (left as i32) + (up as i32) - (up_left as i32);
-                    let pa = (p - left as i32).abs();
-                    let pb = (p - up as i32).abs();
-                    let pc = (p - up_left as i32).abs();
-                    let pr = if pa <= pb && pa <= pc {
-                        left
-                    } else if pb <= pc {
-                        up
-                    } else {
-                        up_left
-                    };
-                    raw.wrapping_add(pr)
-                }
-                _ => return None,
-            };
-            out[row_start + i] = val;
-        }
-    }
-    Some(out)
-}
-
-/// TIFF Predictor 2 (Horizontal Differencing, 8bit) の逆変換を行う
-pub(super) fn decode_tiff_predictor2(data: &mut [u8], colors: usize, bpc: usize, columns: usize) -> bool {
-    if bpc != 8 || colors == 0 || columns == 0 {
-        return false;
-    }
-    let row_bytes = match columns.checked_mul(colors) {
-        Some(v) if v > 0 => v,
-        _ => return false,
-    };
-    if !data.len().is_multiple_of(row_bytes) {
-        return false;
-    }
-    for row in data.chunks_exact_mut(row_bytes) {
-        for i in colors..row_bytes {
-            row[i] = row[i].wrapping_add(row[i - colors]);
-        }
-    }
-    true
-}
-
 /// PDFストリームを展開する（全フィルタ段で上限付きストリーミング展開を行い、`lopdf` の無制限展開を回避して OOM を防止）
+#[cfg(test)]
 fn decompress_pdf_stream_with_limit(
+    stream: &lopdf::Stream,
+    filters: &[String],
+    entry_name: &str,
+    max_limit: u64,
+) -> CoreResult<Vec<u8>> {
+    decompress_pdf_stream_with_limit_and_doc(None, stream, filters, entry_name, max_limit)
+}
+
+fn resolve_opt_obj<'a>(
+    doc: Option<&'a lopdf::Document>,
+    obj: &'a lopdf::Object,
+) -> Option<&'a lopdf::Object> {
+    match doc {
+        Some(d) => resolve_pdf_obj(d, obj),
+        None => Some(obj),
+    }
+}
+
+fn decompress_pdf_stream_with_limit_and_doc(
+    doc: Option<&lopdf::Document>,
     stream: &lopdf::Stream,
     filters: &[String],
     entry_name: &str,
@@ -591,10 +533,14 @@ fn decompress_pdf_stream_with_limit(
     }
 
     let parms_for_stage = |idx: usize| -> Option<&lopdf::Dictionary> {
-        let parms_obj = stream.dict.get(b"DecodeParms").ok()?;
+        let raw_parms_obj = stream.dict.get(b"DecodeParms").ok()?;
+        let parms_obj = resolve_opt_obj(doc, raw_parms_obj)?;
         match parms_obj {
             lopdf::Object::Dictionary(d) => (idx == 0).then_some(d),
-            lopdf::Object::Array(arr) => arr.get(idx).and_then(|o| o.as_dict().ok()),
+            lopdf::Object::Array(arr) => arr
+                .get(idx)
+                .and_then(|o| resolve_opt_obj(doc, o))
+                .and_then(|o| o.as_dict().ok()),
             _ => None,
         }
     };
@@ -602,7 +548,8 @@ fn decompress_pdf_stream_with_limit(
     let mut buffer = stream.content.clone();
     for (idx, filter) in filters.iter().enumerate() {
         if filter.eq_ignore_ascii_case("FlateDecode") || filter.eq_ignore_ascii_case("Fl") {
-            buffer = decode_flate_with_limit(&buffer, parms_for_stage(idx), entry_name, max_limit)?;
+            buffer =
+                decode_flate_with_limit(doc, &buffer, parms_for_stage(idx), entry_name, max_limit)?;
         } else if filter.eq_ignore_ascii_case("ASCIIHexDecode")
             || filter.eq_ignore_ascii_case("AHx")
         {
@@ -639,58 +586,25 @@ fn decompress_pdf_stream_with_limit(
 }
 
 fn decode_flate_with_limit(
+    doc: Option<&lopdf::Document>,
     input: &[u8],
     parms: Option<&lopdf::Dictionary>,
     entry_name: &str,
     max_limit: u64,
 ) -> CoreResult<Vec<u8>> {
-    use std::io::Read;
-    let mut decoder = flate2::read::ZlibDecoder::new(Cursor::new(input));
-    let mut buffer = Vec::with_capacity(input.len().min(4 * 1024 * 1024));
-    (&mut decoder)
-        .take(max_limit.saturating_add(1))
-        .read_to_end(&mut buffer)?;
-    if buffer.len() as u64 > max_limit {
-        return Err(CoreError::ZipBombDetected {
-            entry_name: entry_name.to_string(),
-            max_size: max_limit,
-        });
-    }
-
-    if let Some(parms) = parms {
-        let predictor = parms
-            .get(b"Predictor")
-            .and_then(|o| o.as_i64())
-            .unwrap_or(1);
-        let colors = parms
-            .get(b"Colors")
-            .and_then(|o| o.as_i64())
-            .unwrap_or(1)
-            .max(1) as usize;
-        let bpc = parms
-            .get(b"BitsPerComponent")
-            .and_then(|o| o.as_i64())
-            .unwrap_or(8)
-            .max(1) as usize;
-        let columns = parms
-            .get(b"Columns")
-            .and_then(|o| o.as_i64())
-            .unwrap_or(1)
-            .max(1) as usize;
-
-        if (10..=15).contains(&predictor) {
-            return decode_png_predictor(&buffer, colors, bpc, columns, max_limit)
-                .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)));
-        } else if predictor == 2 {
-            if !decode_tiff_predictor2(&mut buffer, colors, bpc, columns) {
-                return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
-            }
-        } else if predictor != 1 {
-            return Err(CoreError::NoValidImages(PathBuf::from(entry_name)));
+    let parsed_parms = parms.map(|parms| {
+        let get_i64 = |key: &[u8]| -> Option<i64> {
+            let obj = parms.get(key).ok()?;
+            resolve_opt_obj(doc, obj)?.as_i64().ok()
+        };
+        FlatePredictParms {
+            predictor: get_i64(b"Predictor").unwrap_or(1),
+            colors: get_i64(b"Colors").unwrap_or(1).max(1) as usize,
+            bpc: get_i64(b"BitsPerComponent").unwrap_or(8).max(1) as usize,
+            columns: get_i64(b"Columns").unwrap_or(1).max(1) as usize,
         }
-    }
-
-    Ok(buffer)
+    });
+    decompress_flate_checked(input, parsed_parms, entry_name, max_limit)
 }
 
 fn decode_ascii_hex_with_limit(
@@ -868,11 +782,18 @@ fn decode_run_length_with_limit(
 
 /// PDFストリームを展開する（サイズ上限チェック付き・`/Subtype /Image` 回避対応）
 fn decompress_pdf_stream(
+    doc: &lopdf::Document,
     stream: &lopdf::Stream,
     filters: &[String],
     entry_name: &str,
 ) -> CoreResult<Vec<u8>> {
-    decompress_pdf_stream_with_limit(stream, filters, entry_name, MAX_ENTRY_UNCOMPRESSED_SIZE)
+    decompress_pdf_stream_with_limit_and_doc(
+        Some(doc),
+        stream,
+        filters,
+        entry_name,
+        MAX_ENTRY_UNCOMPRESSED_SIZE,
+    )
 }
 
 /// 埋め込み JPEG/PNG バイト列の実ヘッダ寸法を検証した上でデコードする（画像爆弾 DoS 防止）
@@ -890,150 +811,54 @@ pub(super) fn decode_embedded_pdf_image_with_limits(bytes: &[u8]) -> CoreResult<
     Ok(img)
 }
 
-/// PDFの `/Indexed` カラー空間のパレット情報（RGB8 3バイト単位）
-enum PdfColorSpace {
-    Standard,
-    IndexedRgb(Vec<[u8; 3]>),
-    IndexedGray(Vec<u8>),
-}
-
-/// CMYK 4バイトを RGB8 3バイトに変換する
-#[inline]
-pub(super) fn cmyk_to_rgb(c: u8, m: u8, y: u8, k: u8) -> [u8; 3] {
-    let (c, m, y, k) = (c as u32, m as u32, y as u32, k as u32);
-    [
-        255u32.saturating_sub((c * (255 - k) / 255) + k) as u8,
-        255u32.saturating_sub((m * (255 - k) / 255) + k) as u8,
-        255u32.saturating_sub((y * (255 - k) / 255) + k) as u8,
-    ]
-}
-
-/// PDF辞書から `/ColorSpace` を解析し、`/Indexed` パレットカラーに対応する
+/// PDF辞書から `/ColorSpace` を解析し、標準チャネル数および `/Indexed` パレットカラーに対応する
 fn parse_pdf_color_space(doc: &lopdf::Document, dict: &lopdf::Dictionary) -> PdfColorSpace {
     let Ok(cs_obj) = dict.get(b"ColorSpace") else {
-        return PdfColorSpace::Standard;
+        return PdfColorSpace::Standard(None);
     };
-    let Some(lopdf::Object::Array(arr)) = resolve_pdf_obj(doc, cs_obj) else {
-        return PdfColorSpace::Standard;
+    let Some(resolved) = resolve_pdf_obj(doc, cs_obj) else {
+        return PdfColorSpace::Standard(None);
     };
-    if arr.len() < 4 {
-        return PdfColorSpace::Standard;
-    }
-    let Some(lopdf::Object::Name(cs_name)) = resolve_pdf_obj(doc, &arr[0]) else {
-        return PdfColorSpace::Standard;
-    };
-    if !cs_name.eq_ignore_ascii_case(b"Indexed") && !cs_name.eq_ignore_ascii_case(b"I") {
-        return PdfColorSpace::Standard;
-    }
-
-    let base_name = match resolve_pdf_obj(doc, &arr[1]) {
-        Some(lopdf::Object::Name(n)) => n.as_slice(),
-        Some(lopdf::Object::Array(base_arr)) => match base_arr.first().and_then(|o| resolve_pdf_obj(doc, o)) {
-            Some(lopdf::Object::Name(n)) => n.as_slice(),
-            _ => return PdfColorSpace::Standard,
-        },
-        _ => return PdfColorSpace::Standard,
-    };
-
-    let hival = match resolve_pdf_obj(doc, &arr[2]) {
-        Some(lopdf::Object::Integer(n)) if (0..=255).contains(n) => *n as usize,
-        _ => return PdfColorSpace::Standard,
-    };
-    let entry_count = hival + 1;
-
-    let lookup_bytes: Vec<u8> = match resolve_pdf_obj(doc, &arr[3]) {
-        Some(lopdf::Object::String(bytes, _)) => bytes.clone(),
-        Some(lopdf::Object::Stream(stream)) => {
-            let filters = get_pdf_stream_filters(doc, &stream.dict);
-            match decompress_pdf_stream(stream, &filters, "indexed_palette") {
-                Ok(b) => b,
-                Err(_) => return PdfColorSpace::Standard,
+    match resolved {
+        lopdf::Object::Name(name) => PdfColorSpace::Standard(standard_color_space_channels(name)),
+        lopdf::Object::Array(arr) if !arr.is_empty() => {
+            let Some(lopdf::Object::Name(cs_name)) = resolve_pdf_obj(doc, &arr[0]) else {
+                return PdfColorSpace::Standard(None);
+            };
+            if !cs_name.eq_ignore_ascii_case(b"Indexed") && !cs_name.eq_ignore_ascii_case(b"I") {
+                return PdfColorSpace::Standard(standard_color_space_channels(cs_name));
             }
-        }
-        _ => return PdfColorSpace::Standard,
-    };
-
-    if base_name.eq_ignore_ascii_case(b"DeviceRGB") || base_name.eq_ignore_ascii_case(b"RGB") {
-        let mut palette = Vec::with_capacity(entry_count);
-        for i in 0..entry_count {
-            let off = i * 3;
-            if off + 2 < lookup_bytes.len() {
-                palette.push([lookup_bytes[off], lookup_bytes[off + 1], lookup_bytes[off + 2]]);
-            } else {
-                palette.push([0, 0, 0]);
+            if arr.len() < 4 {
+                return PdfColorSpace::Standard(None);
             }
+            let base_name = match resolve_pdf_obj(doc, &arr[1]) {
+                Some(lopdf::Object::Name(n)) => n.as_slice(),
+                Some(lopdf::Object::Array(base_arr)) => {
+                    match base_arr.first().and_then(|o| resolve_pdf_obj(doc, o)) {
+                        Some(lopdf::Object::Name(n)) => n.as_slice(),
+                        _ => return PdfColorSpace::Standard(None),
+                    }
+                }
+                _ => return PdfColorSpace::Standard(None),
+            };
+            let hival = match resolve_pdf_obj(doc, &arr[2]) {
+                Some(lopdf::Object::Integer(n)) if (0..=255).contains(n) => *n as usize,
+                _ => return PdfColorSpace::Standard(None),
+            };
+            let lookup_bytes: Vec<u8> = match resolve_pdf_obj(doc, &arr[3]) {
+                Some(lopdf::Object::String(bytes, _)) => bytes.clone(),
+                Some(lopdf::Object::Stream(stream)) => {
+                    let filters = get_pdf_stream_filters(doc, &stream.dict);
+                    match decompress_pdf_stream(doc, stream, &filters, "indexed_palette") {
+                        Ok(b) => b,
+                        Err(_) => return PdfColorSpace::Standard(None),
+                    }
+                }
+                _ => return PdfColorSpace::Standard(None),
+            };
+            build_indexed_color_space(base_name, hival + 1, &lookup_bytes)
         }
-        PdfColorSpace::IndexedRgb(palette)
-    } else if base_name.eq_ignore_ascii_case(b"DeviceGray") || base_name.eq_ignore_ascii_case(b"G") {
-        let mut palette = Vec::with_capacity(entry_count);
-        for i in 0..entry_count {
-            palette.push(*lookup_bytes.get(i).unwrap_or(&0));
-        }
-        PdfColorSpace::IndexedGray(palette)
-    } else if base_name.eq_ignore_ascii_case(b"DeviceCMYK") || base_name.eq_ignore_ascii_case(b"CMYK") {
-        let mut palette = Vec::with_capacity(entry_count);
-        for i in 0..entry_count {
-            let off = i * 4;
-            if off + 3 < lookup_bytes.len() {
-                palette.push(cmyk_to_rgb(
-                    lookup_bytes[off],
-                    lookup_bytes[off + 1],
-                    lookup_bytes[off + 2],
-                    lookup_bytes[off + 3],
-                ));
-            } else {
-                palette.push([0, 0, 0]);
-            }
-        }
-        PdfColorSpace::IndexedRgb(palette)
-    } else {
-        PdfColorSpace::Standard
-    }
-}
-
-/// 1bit / 2bit / 4bit パック済みピクセルデータを行末バイト境界パディングを考慮して展開する
-pub(super) fn unpack_sub_byte_samples(
-    data: &[u8],
-    width: usize,
-    height: usize,
-    bits_per_component: u32,
-) -> Option<Vec<u8>> {
-    if !matches!(bits_per_component, 1 | 2 | 4) {
-        return None;
-    }
-    let bpc = bits_per_component as usize;
-    let row_bytes = width.saturating_mul(bpc).div_ceil(8);
-    if data.len() < row_bytes.saturating_mul(height) {
-        return None;
-    }
-    let mask = ((1u16 << bpc) - 1) as u8;
-    let samples_per_byte = 8 / bpc;
-    let mut out = Vec::with_capacity(width.saturating_mul(height));
-    for y in 0..height {
-        let row_start = y * row_bytes;
-        for x in 0..width {
-            let byte = data[row_start + (x / samples_per_byte)];
-            let shift = 8 - bpc - ((x % samples_per_byte) * bpc);
-            out.push((byte >> shift) & mask);
-        }
-    }
-    Some(out)
-}
-
-/// `/Indexed` カラー空間のインデックス配列を解決する（8bit または 1/2/4bit パック済み対応）
-pub(super) fn resolve_indexed_indices<'a>(
-    decompressed: &'a [u8],
-    unpacked_buf: &'a mut Option<Vec<u8>>,
-    w: u32,
-    h: u32,
-    bits_per_component: u32,
-    pixel_count: usize,
-) -> Option<&'a [u8]> {
-    if bits_per_component == 8 && decompressed.len() >= pixel_count {
-        Some(&decompressed[..pixel_count])
-    } else {
-        *unpacked_buf = unpack_sub_byte_samples(decompressed, w as usize, h as usize, bits_per_component);
-        unpacked_buf.as_deref()
+        _ => PdfColorSpace::Standard(None),
     }
 }
 
@@ -1046,164 +871,10 @@ fn decode_raw_pdf_pixels(
     h: u32,
     entry_name: &str,
 ) -> CoreResult<DynamicImage> {
-    let pixel_count = (w as usize).saturating_mul(h as usize);
-    let bits_per_component = get_pdf_dict_u32(doc, dict, b"BitsPerComponent").unwrap_or(8);
-
-    // 1. /Indexed パレットカラー（1/2/4/8bit）
-    match parse_pdf_color_space(doc, dict) {
-        PdfColorSpace::IndexedRgb(palette) if !palette.is_empty() => {
-            let mut unpacked = None;
-            let idxs = resolve_indexed_indices(
-                &decompressed,
-                &mut unpacked,
-                w,
-                h,
-                bits_per_component,
-                pixel_count,
-            )
-            .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
-            let mut rgb = Vec::with_capacity(pixel_count * 3);
-            for &idx in idxs {
-                let color = palette.get(idx as usize).copied().unwrap_or(palette[0]);
-                rgb.extend_from_slice(&color);
-            }
-            let buf = image::RgbImage::from_raw(w, h, rgb)
-                .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
-            return Ok(DynamicImage::ImageRgb8(buf));
-        }
-        PdfColorSpace::IndexedGray(palette) if !palette.is_empty() => {
-            let mut unpacked = None;
-            let idxs = resolve_indexed_indices(
-                &decompressed,
-                &mut unpacked,
-                w,
-                h,
-                bits_per_component,
-                pixel_count,
-            )
-            .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
-            let gray: Vec<u8> = idxs
-                .iter()
-                .map(|&idx| palette.get(idx as usize).copied().unwrap_or(palette[0]))
-                .collect();
-            let buf = image::GrayImage::from_raw(w, h, gray)
-                .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
-            return Ok(DynamicImage::ImageLuma8(buf));
-        }
-        _ => {}
-    }
-
-    // 2. 標準カラー空間（1,2,4bit Gray / RGB8 / Gray8 / CMYK8）
+    let bpc = get_pdf_dict_u32(doc, dict, b"BitsPerComponent").unwrap_or(8);
+    let color_space = parse_pdf_color_space(doc, dict);
     let inverted = is_pdf_1bit_decode_inverted(doc, dict);
-    if matches!(bits_per_component, 1 | 2 | 4) {
-        let samples = unpack_sub_byte_samples(&decompressed, w as usize, h as usize, bits_per_component)
-            .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
-        let scale: u8 = match bits_per_component {
-            1 => 255,
-            2 => 85,
-            4 => 17,
-            _ => 1,
-        };
-        let gray: Vec<u8> = samples
-            .into_iter()
-            .map(|v| {
-                let luma = v.saturating_mul(scale);
-                if inverted { 255 - luma } else { luma }
-            })
-            .collect();
-        let buf = image::GrayImage::from_raw(w, h, gray)
-            .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
-        Ok(DynamicImage::ImageLuma8(buf))
-    } else {
-        // /ColorSpace の明示指定を優先し、未指定時は CMYK(4) -> RGB(3) -> Gray(1) の順で判定する
-        let explicit_channels = dict
-            .get(b"ColorSpace")
-            .ok()
-            .and_then(|o| resolve_pdf_obj(doc, o))
-            .and_then(|obj| match obj {
-                lopdf::Object::Name(n) => Some(n.as_slice()),
-                lopdf::Object::Array(arr) => arr
-                    .first()
-                    .and_then(|o| resolve_pdf_obj(doc, o))
-                    .and_then(|o| match o {
-                        lopdf::Object::Name(n) => Some(n.as_slice()),
-                        _ => None,
-                    }),
-                _ => None,
-            })
-            .and_then(|name| {
-                if name.eq_ignore_ascii_case(b"DeviceCMYK") || name.eq_ignore_ascii_case(b"CMYK") {
-                    Some(4usize)
-                } else if name.eq_ignore_ascii_case(b"DeviceRGB")
-                    || name.eq_ignore_ascii_case(b"RGB")
-                {
-                    Some(3usize)
-                } else if name.eq_ignore_ascii_case(b"DeviceGray")
-                    || name.eq_ignore_ascii_case(b"G")
-                {
-                    Some(1usize)
-                } else {
-                    None
-                }
-            });
-
-        let channels = explicit_channels.unwrap_or_else(|| {
-            if decompressed.len() == pixel_count.saturating_mul(4) {
-                4
-            } else if decompressed.len() == pixel_count.saturating_mul(3) {
-                3
-            } else if decompressed.len() == pixel_count {
-                1
-            } else if decompressed.len() >= pixel_count.saturating_mul(4) {
-                4
-            } else if decompressed.len() >= pixel_count.saturating_mul(3) {
-                3
-            } else if decompressed.len() >= pixel_count {
-                1
-            } else {
-                0
-            }
-        });
-
-        match channels {
-            4 if decompressed.len() >= pixel_count.saturating_mul(4) => {
-                let mut rgb = Vec::with_capacity(pixel_count * 3);
-                let cmyk_slice = &decompressed[..pixel_count.saturating_mul(4)];
-                let (chunks, _) = cmyk_slice.as_chunks::<4>();
-                for chunk in chunks {
-                    let (c, m, y, k) = if inverted {
-                        (255 - chunk[0], 255 - chunk[1], 255 - chunk[2], 255 - chunk[3])
-                    } else {
-                        (chunk[0], chunk[1], chunk[2], chunk[3])
-                    };
-                    rgb.extend_from_slice(&cmyk_to_rgb(c, m, y, k));
-                }
-                let buf = image::RgbImage::from_raw(w, h, rgb)
-                    .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
-                Ok(DynamicImage::ImageRgb8(buf))
-            }
-            3 if decompressed.len() >= pixel_count.saturating_mul(3) => {
-                let mut rgb = decompressed;
-                rgb.truncate(pixel_count.saturating_mul(3));
-                let buf = image::RgbImage::from_raw(w, h, rgb)
-                    .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
-                Ok(DynamicImage::ImageRgb8(buf))
-            }
-            1 if decompressed.len() >= pixel_count => {
-                let mut gray = decompressed;
-                gray.truncate(pixel_count);
-                if inverted {
-                    for px in &mut gray {
-                        *px = 255 - *px;
-                    }
-                }
-                let buf = image::GrayImage::from_raw(w, h, gray)
-                    .ok_or_else(|| CoreError::NoValidImages(PathBuf::from(entry_name)))?;
-                Ok(DynamicImage::ImageLuma8(buf))
-            }
-            _ => Err(CoreError::NoValidImages(PathBuf::from(entry_name))),
-        }
-    }
+    decode_raw_pdf_pixels_common(&color_space, bpc, inverted, decompressed, w, h, entry_name)
 }
 
 /// `/SMask`（ソフトマスク）ストリームを抽出し、期待寸法と一致する場合に 8bit アルファ配列を返す
@@ -1224,7 +895,7 @@ fn extract_smask_luma(
         return None;
     }
     let filters = get_pdf_stream_filters(doc, &mask_stream.dict);
-    let data = decompress_pdf_stream(mask_stream, &filters, entry_name).ok()?;
+    let data = decompress_pdf_stream(doc, mask_stream, &filters, entry_name).ok()?;
     if data.starts_with(&[0xFF, 0xD8, 0xFF]) || data.starts_with(&[0x89, b'P', b'N', b'G']) {
         let img = decode_embedded_pdf_image_with_limits(&data).ok()?;
         if img.width() != expected_w || img.height() != expected_h {
@@ -1236,94 +907,21 @@ fn extract_smask_luma(
     Some(img.into_luma8().into_raw())
 }
 
-/// `/SMask` のアルファ合成と `/Rotate` 回転を `DynamicImage` に適用する
-pub(super) fn apply_smask_and_rotation(
-    mut img: DynamicImage,
-    smask: Option<Vec<u8>>,
-    rotation: u16,
-) -> DynamicImage {
-    if let Some(alpha) = smask {
-        let mut rgba = img.into_rgba8();
-        for (px, a) in rgba.pixels_mut().zip(alpha) {
-            px.0[3] = a;
-        }
-        img = DynamicImage::ImageRgba8(rgba);
-    }
-    match rotation {
-        90 => img.rotate90(),
-        180 => img.rotate180(),
-        270 => img.rotate270(),
-        _ => img,
-    }
-}
-
 /// PDFの指定された画像XObjectから画像バイナリ（JPEGまたはPNG）を抽出する（方式A）
 pub fn extract_pdf_image_bytes(
     doc: &lopdf::Document,
     info: &PdfPageImageInfo,
     entry_name: &str,
 ) -> CoreResult<Vec<u8>> {
-    let obj = doc.get_object(info.object_id)?;
-    let stream = obj.as_stream()?;
-
-    if stream.content.len() as u64 > MAX_ENTRY_UNCOMPRESSED_SIZE {
-        return Err(CoreError::ZipBombDetected {
-            entry_name: entry_name.to_string(),
-            max_size: MAX_ENTRY_UNCOMPRESSED_SIZE,
-        });
-    }
-
-    let filters = get_pdf_stream_filters(doc, &stream.dict);
-    let smask = extract_smask_luma(doc, &stream.dict, info.width, info.height, entry_name);
-
-    // 1. 単一 DCTDecode (JPEG) または生JPEGヘッダーの場合：
-    //    回転なし かつ SMask なしなら再エンコードなしでそのまま返却
-    let is_direct_jpeg = (filters.len() == 1
-        && (filters[0].eq_ignore_ascii_case("DCTDecode") || filters[0].eq_ignore_ascii_case("DCT")))
-        || (filters.is_empty() && stream.content.starts_with(&[0xFF, 0xD8, 0xFF]));
-
-    if is_direct_jpeg {
-        if info.rotation == 0 && smask.is_none() {
-            return Ok(stream.content.clone());
+    match resolve_pdf_image_source(doc, info, entry_name)? {
+        PdfImageSource::EncodedRef(bytes) => Ok(bytes.to_vec()),
+        PdfImageSource::EncodedOwned(bytes) => Ok(bytes),
+        PdfImageSource::Decoded(processed) => {
+            let mut png_bytes = Vec::new();
+            processed.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)?;
+            Ok(png_bytes)
         }
-        let img = decode_embedded_pdf_image_with_limits(&stream.content)?;
-        let processed = apply_smask_and_rotation(img, smask, info.rotation);
-        let mut out = Vec::new();
-        processed.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)?;
-        return Ok(out);
     }
-
-    // 2. FlateDecode 等の圧縮ストリームを展開（サイズ上限チェック付き）
-    let decompressed = decompress_pdf_stream(stream, &filters, entry_name)?;
-
-    // 展開後データが既に JPEG または PNG バイナリである場合（[/FlateDecode /DCTDecode] 等）
-    if decompressed.starts_with(&[0xFF, 0xD8, 0xFF])
-        || decompressed.starts_with(&[0x89, b'P', b'N', b'G'])
-    {
-        if info.rotation == 0 && smask.is_none() {
-            return Ok(decompressed);
-        }
-        let img = decode_embedded_pdf_image_with_limits(&decompressed)?;
-        let processed = apply_smask_and_rotation(img, smask, info.rotation);
-        let mut out = Vec::new();
-        processed.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)?;
-        return Ok(out);
-    }
-
-    // 3. FlateDecode 等の生ピクセルバッファから復元し、SMask・回転を適用して PNG 出力
-    let dyn_img = decode_raw_pdf_pixels(
-        doc,
-        &stream.dict,
-        decompressed,
-        info.width,
-        info.height,
-        entry_name,
-    )?;
-    let processed = apply_smask_and_rotation(dyn_img, smask, info.rotation);
-
-    let mut png_bytes = Vec::new();
-    processed.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)?;
-    Ok(png_bytes)
 }
 
 /// PDF サムネイル生成用の抽出画像（PNG 往復を避けるためデコード済み画像はそのまま返す）
@@ -1371,7 +969,7 @@ fn resolve_pdf_image_source<'a>(
         return Ok(PdfImageSource::Decoded(processed));
     }
 
-    let decompressed = decompress_pdf_stream(stream, &filters, entry_name)?;
+    let decompressed = decompress_pdf_stream(doc, stream, &filters, entry_name)?;
 
     if decompressed.starts_with(&[0xFF, 0xD8, 0xFF])
         || decompressed.starts_with(&[0x89, b'P', b'N', b'G'])
@@ -1501,308 +1099,5 @@ pub fn extract_pdf_first_image_and_count(path: &Path) -> CoreResult<(Vec<u8>, u3
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use flate2::{write::ZlibEncoder, Compression};
-    use lopdf::dictionary;
-    use std::io::Write;
-
-    #[test]
-    fn test_decompress_pdf_stream_with_limit_rejects_zip_bomb() {
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(&vec![b'A'; 4096]).unwrap();
-        let compressed = encoder.finish().unwrap();
-        let stream = lopdf::Stream::new(lopdf::dictionary! {}, compressed);
-        let filters = vec!["FlateDecode".to_string()];
-
-        let ok = decompress_pdf_stream_with_limit(&stream, &filters, "bomb_obj", 4096).unwrap();
-        assert_eq!(ok.len(), 4096);
-
-        let err =
-            decompress_pdf_stream_with_limit(&stream, &filters, "bomb_obj", 1024).unwrap_err();
-        assert!(matches!(err, CoreError::ZipBombDetected { max_size: 1024, .. }));
-    }
-
-    #[test]
-    fn test_decompress_pdf_stream_multifilter_and_unsupported_bounds() {
-        // 多段 [/FlateDecode /FlateDecode] の各段で上限チェックが効くこと
-        let mut inner = ZlibEncoder::new(Vec::new(), Compression::default());
-        inner.write_all(&vec![b'B'; 4096]).unwrap();
-        let inner_bytes = inner.finish().unwrap();
-        let mut outer = ZlibEncoder::new(Vec::new(), Compression::default());
-        outer.write_all(&inner_bytes).unwrap();
-        let outer_bytes = outer.finish().unwrap();
-        let double_stream = lopdf::Stream::new(lopdf::dictionary! {}, outer_bytes);
-        let double_filters = vec!["FlateDecode".to_string(), "FlateDecode".to_string()];
-
-        assert_eq!(
-            decompress_pdf_stream_with_limit(&double_stream, &double_filters, "double", 4096)
-                .unwrap()
-                .len(),
-            4096
-        );
-        let err = decompress_pdf_stream_with_limit(&double_stream, &double_filters, "double", 1024)
-            .unwrap_err();
-        assert!(matches!(err, CoreError::ZipBombDetected { max_size: 1024, .. }));
-
-        // RunLengthDecode での上限超過を検出できること
-        let mut rl_bytes = Vec::new();
-        for _ in 0..20 {
-            rl_bytes.push((257u16 - 100) as u8); // 100 bytes repeat
-            rl_bytes.push(b'X');
-        }
-        rl_bytes.push(128);
-        let rl_stream = lopdf::Stream::new(lopdf::dictionary! {}, rl_bytes);
-        let rl_err = decompress_pdf_stream_with_limit(
-            &rl_stream,
-            &["RunLengthDecode".to_string()],
-            "rl",
-            1024,
-        )
-        .unwrap_err();
-        assert!(matches!(rl_err, CoreError::ZipBombDetected { max_size: 1024, .. }));
-
-        // ASCIIHexDecode / ASCII85Decode の基本デコード確認
-        let hex_stream = lopdf::Stream::new(lopdf::dictionary! {}, b"48 65 6C 6C 6F>".to_vec());
-        assert_eq!(
-            decompress_pdf_stream_with_limit(
-                &hex_stream,
-                &["ASCIIHexDecode".to_string()],
-                "hex",
-                64
-            )
-            .unwrap(),
-            b"Hello"
-        );
-        let a85_stream = lopdf::Stream::new(lopdf::dictionary! {}, b"87cURD]j7BEbo80~>".to_vec());
-        assert_eq!(
-            decompress_pdf_stream_with_limit(
-                &a85_stream,
-                &["ASCII85Decode".to_string()],
-                "a85",
-                64
-            )
-            .unwrap(),
-            b"Hello world!"
-        );
-
-        // 上限付きデコーダ未対応フィルタ（LZWDecode 等）は安全に拒否されること
-        let lzw_stream = lopdf::Stream::new(lopdf::dictionary! {}, vec![0x80, 0x0B, 0x60, 0x50]);
-        let lzw_err = decompress_pdf_stream_with_limit(
-            &lzw_stream,
-            &["LZWDecode".to_string()],
-            "lzw",
-            1024,
-        )
-        .unwrap_err();
-        assert!(matches!(lzw_err, CoreError::NoValidImages(_)));
-    }
-
-    #[test]
-    fn test_image_stream_filters_strip_and_keep_targets() {
-        let make_image_obj = |data: &[u8]| {
-            lopdf::Object::Stream(lopdf::Stream::new(
-                lopdf::dictionary! {
-                    "Type" => "XObject",
-                    "Subtype" => "Image",
-                    "Width" => 10,
-                    "Height" => 10,
-                },
-                data.to_vec(),
-            ))
-        };
-
-        let mut obj_stripped = make_image_obj(b"payload-1");
-        assert!(strip_all_image_streams_filter((1, 0), &mut obj_stripped).is_some());
-        let kept_stream = obj_stripped.as_stream().unwrap();
-        assert!(kept_stream.content.is_empty());
-        assert_eq!(kept_stream.dict.get(b"Width").unwrap().as_i64().unwrap(), 10);
-
-        let mut keep_ids = HashSet::new();
-        keep_ids.insert((2, 0));
-        let _guard = KeepImageIdsGuard::set(keep_ids);
-
-        let mut target_obj = make_image_obj(b"keep-me");
-        assert!(keep_target_image_streams_filter((2, 0), &mut target_obj).is_some());
-        assert_eq!(target_obj.as_stream().unwrap().content, b"keep-me");
-
-        let mut other_obj = make_image_obj(b"drop-me");
-        assert!(keep_target_image_streams_filter((3, 0), &mut other_obj).is_some());
-        assert!(other_obj.as_stream().unwrap().content.is_empty());
-
-        // lopdf が rayon 等の別スレッドから filter_func を呼ぶケースでも対象 ID が保持されること
-        let handle = std::thread::spawn(move || {
-            let mut cross_thread_keep = make_image_obj(b"keep-cross-thread");
-            assert!(keep_target_image_streams_filter((2, 0), &mut cross_thread_keep).is_some());
-            assert_eq!(
-                cross_thread_keep.as_stream().unwrap().content,
-                b"keep-cross-thread"
-            );
-
-            let mut cross_thread_drop = make_image_obj(b"drop-cross-thread");
-            assert!(keep_target_image_streams_filter((4, 0), &mut cross_thread_drop).is_some());
-            assert!(cross_thread_drop.as_stream().unwrap().content.is_empty());
-        });
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn test_two_pass_thumbnail_load_returns_first_page_and_count() {
-        let mut doc = lopdf::Document::with_version("1.5");
-        let pages_id = doc.new_object_id();
-
-        let make_img_id = |doc: &mut lopdf::Document, payload: &[u8]| {
-            doc.add_object(lopdf::Stream::new(
-                lopdf::dictionary! {
-                    "Type" => "XObject",
-                    "Subtype" => "Image",
-                    "Width" => 1,
-                    "Height" => 1,
-                    "ColorSpace" => "DeviceRGB",
-                    "BitsPerComponent" => 8,
-                    "Filter" => "DCTDecode",
-                },
-                payload.to_vec(),
-            ))
-        };
-        let img1_id = make_img_id(&mut doc, &[0xFF, 0xD8, 0xFF, 0xD9]);
-        let img2_id = make_img_id(&mut doc, &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
-
-        let make_page_id = |doc: &mut lopdf::Document, img_id: lopdf::ObjectId| {
-            let content_id = doc.add_object(lopdf::Stream::new(lopdf::dictionary! {}, vec![]));
-            doc.add_object(lopdf::dictionary! {
-                "Type" => "Page",
-                "Parent" => pages_id,
-                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
-                "Contents" => content_id,
-                "Resources" => lopdf::dictionary! {
-                    "XObject" => lopdf::dictionary! {
-                        "Im0" => img_id,
-                    },
-                },
-            })
-        };
-        let page1_id = make_page_id(&mut doc, img1_id);
-        let page2_id = make_page_id(&mut doc, img2_id);
-
-        doc.objects.insert(
-            pages_id,
-            lopdf::Object::Dictionary(lopdf::dictionary! {
-                "Type" => "Pages",
-                "Kids" => vec![page1_id.into(), page2_id.into()],
-                "Count" => 2,
-            }),
-        );
-        let catalog_id = doc.add_object(lopdf::dictionary! {
-            "Type" => "Catalog",
-            "Pages" => pages_id,
-        });
-        doc.trailer.set("Root", catalog_id);
-
-        let mut pdf_bytes = Vec::new();
-        doc.save_to(&mut pdf_bytes).unwrap();
-
-        let (loaded_doc, first, total) =
-            load_first_page_doc_for_thumbnail(&pdf_bytes, Path::new("sample.pdf"), true).unwrap();
-        assert_eq!(total, 2);
-        assert_eq!(first.object_id, img1_id);
-        assert_eq!(
-            loaded_doc.get_object(img1_id).unwrap().as_stream().unwrap().content,
-            &[0xFF, 0xD8, 0xFF, 0xD9]
-        );
-        assert!(loaded_doc
-            .get_object(img2_id)
-            .unwrap()
-            .as_stream()
-            .unwrap()
-            .content
-            .is_empty());
-    }
-
-    #[test]
-    fn test_decode_png_predictor_rejects_overflow() {
-        assert!(decode_png_predictor(&[0], usize::MAX, 2, 1, u64::MAX).is_none());
-        assert!(decode_png_predictor(&[0], 3, 8, usize::MAX / 8, u64::MAX).is_none());
-    }
-
-    #[test]
-    fn test_extract_pdf_first_image_falls_back_when_lazy_decode_fails() {
-        // Rotate=90 の DCTDecode に不正な JPEG バイト列を入れると、
-        // pdf_lazy::try_open_lazy_pdf_first_page はヘッダ上 Some を返す一方、
-        // extract_lazy_pdf_image_* はデコード失敗 (Err) となり lopdf フォールバック分岐へ到達する。
-        let mut doc = lopdf::Document::with_version("1.5");
-        let pages_id = doc.new_object_id();
-        let img_id = doc.add_object(lopdf::Stream::new(
-            dictionary! {
-                "Type" => "XObject",
-                "Subtype" => "Image",
-                "Width" => 2,
-                "Height" => 2,
-                "ColorSpace" => "DeviceRGB",
-                "BitsPerComponent" => 8,
-                "Filter" => "DCTDecode",
-            },
-            b"not-a-valid-jpeg".to_vec(),
-        ));
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => pages_id,
-            "Rotate" => 90,
-            "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => img_id } },
-        });
-        doc.objects.insert(
-            pages_id,
-            lopdf::Object::Dictionary(dictionary! {
-                "Type" => "Pages",
-                "Kids" => vec![page_id.into()],
-                "Count" => 1,
-            }),
-        );
-        let cat_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
-        doc.trailer.set("Root", cat_id);
-
-        let mut pdf_bytes = Vec::new();
-        doc.save_to(&mut pdf_bytes).unwrap();
-
-        let (first, count) =
-            super::super::pdf_lazy::try_open_lazy_pdf_first_page(&pdf_bytes).unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(first.rotation, 90);
-        let lazy_bytes_err =
-            super::super::pdf_lazy::extract_lazy_pdf_image_bytes(&pdf_bytes, &first, "page_0001")
-                .unwrap_err();
-        assert!(!matches!(
-            lazy_bytes_err,
-            CoreError::ZipBombDetected { .. } | CoreError::ImageDimensionTooLarge { .. }
-        ));
-        let Err(lazy_thumb_err) = super::super::pdf_lazy::extract_lazy_pdf_image_for_thumbnail(
-            &pdf_bytes,
-            &first,
-            "page_0001",
-        ) else {
-            panic!("expected lazy thumbnail decode error");
-        };
-        assert!(!matches!(
-            lazy_thumb_err,
-            CoreError::ZipBombDetected { .. } | CoreError::ImageDimensionTooLarge { .. }
-        ));
-
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("bad_rotated_jpeg.pdf");
-        std::fs::write(&path, &pdf_bytes).unwrap();
-
-        // pdf_lazy 失敗後に lopdf フォールバック経路を通ってもパニックせず安全に返る
-        let res_bytes = extract_pdf_first_image_and_count(&path);
-        assert!(res_bytes.is_err());
-        let res_thumb = extract_pdf_first_image_and_count_for_thumbnail(&path);
-        assert!(res_thumb.is_err());
-    }
-
-    #[test]
-    fn test_resolve_indexed_indices_8bit_allows_trailing_padding() {
-        let data = vec![1u8, 2, 3, 4, 0, 0];
-        let mut unpacked = None;
-        let indices = resolve_indexed_indices(&data, &mut unpacked, 2, 2, 8, 4).unwrap();
-        assert_eq!(indices, &[1, 2, 3, 4]);
-    }
-}
+#[path = "pdf_tests.rs"]
+mod tests;

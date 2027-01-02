@@ -154,13 +154,23 @@ struct GhAsset {
     size: u64,
 }
 
-/// アップデート通信・ブラウザ遷移で許可する信頼ホストかどうかを検証する（HTTPS 必須）
+/// アップデート通信・ブラウザ遷移で許可する信頼ホストおよびパスかどうかを検証する（HTTPS 必須）
 pub fn is_trusted_update_url(raw_url: &str) -> bool {
     let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+    {
+        return false;
+    }
     let Some(rest) = trimmed.strip_prefix("https://") else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
@@ -171,14 +181,41 @@ pub fn is_trusted_update_url(raw_url: &str) -> bool {
             return false;
         }
     }
-    matches!(
-        host.as_str(),
-        "api.github.com"
-            | "github.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "github-releases.githubusercontent.com"
-    )
+    is_trusted_host_and_path(&host, path_and_query)
+}
+
+fn is_trusted_host_and_path(host: &str, path_and_query: &str) -> bool {
+    let path_only = path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/");
+    let path_lower = path_only.to_ascii_lowercase();
+    // ドットセグメント・空セグメント・パーセントエンコード区切り文字によるパス prefix 回避を拒否
+    if path_lower.contains("%2e") || path_lower.contains("%2f") || path_lower.contains("%5c") {
+        return false;
+    }
+    if path_lower
+        .split('/')
+        .skip(1)
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    match host {
+        "api.github.com" => {
+            path_lower == "/repos/kuromaro/manga-viewer"
+                || path_lower.starts_with("/repos/kuromaro/manga-viewer/")
+        }
+        "github.com" => {
+            path_lower == "/kuromaro/manga-viewer"
+                || path_lower.starts_with("/kuromaro/manga-viewer/")
+        }
+        // GitHub Releases の署名付き CDN リダイレクト先はパスにリポジトリ名を含まないためホスト単位で許可
+        "objects.githubusercontent.com"
+        | "release-assets.githubusercontent.com"
+        | "github-releases.githubusercontent.com" => true,
+        _ => false,
+    }
 }
 
 /// HTTPS 信頼 URL を `(host, port, path_and_query)` へ分解する
@@ -190,9 +227,17 @@ pub fn parse_trusted_https_url(raw_url: &str) -> Result<(String, u16, String), S
         .trim()
         .strip_prefix("https://")
         .ok_or_else(|| "URL must use HTTPS".to_string())?;
-    let (authority, path_part) = match rest.find('/') {
+    let (authority, raw_tail) = match rest.find(['/', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
+    };
+    let tail_no_frag = raw_tail.split('#').next().unwrap_or("");
+    let path_and_query = if tail_no_frag.is_empty() {
+        "/".to_string()
+    } else if tail_no_frag.starts_with('?') {
+        format!("/{tail_no_frag}")
+    } else {
+        tail_no_frag.to_string()
     };
     let (host, port) = match authority.split_once(':') {
         Some((h, p)) => (
@@ -201,7 +246,7 @@ pub fn parse_trusted_https_url(raw_url: &str) -> Result<(String, u16, String), S
         ),
         None => (authority.to_string(), 443),
     };
-    Ok((host, port, path_part.to_string()))
+    Ok((host, port, path_and_query))
 }
 
 /// タグ名を `%TEMP%\MangaViewerUpdate\<tag>` 配下の安全な単一ディレクトリ名へサニタイズする。
@@ -295,13 +340,12 @@ pub fn parse_sha256sums(text: &str, target_filename: &str) -> Option<String> {
     None
 }
 
-/// ファイルの SHA-256 ハッシュ（小文字 hex 64文字）を計算する
-pub fn compute_file_sha256(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+/// リーダーから SHA-256 ハッシュ（小文字 hex 64文字）を計算する
+pub fn compute_sha256_from_reader<R: io::Read>(reader: &mut R) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = io::Read::read(&mut file, &mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -314,6 +358,12 @@ pub fn compute_file_sha256(path: &Path) -> io::Result<String> {
         let _ = write!(&mut hex, "{byte:02x}");
     }
     Ok(hex)
+}
+
+/// ファイルの SHA-256 ハッシュ（小文字 hex 64文字）を計算する
+pub fn compute_file_sha256(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    compute_sha256_from_reader(&mut file)
 }
 
 /// 自動更新チェックを実行すべきタイミングか判定する（前回チェックから 24 時間以上経過、または未実施）
@@ -350,14 +400,17 @@ pub fn is_protected_portable_rel_path(rel_path: &Path) -> bool {
     let mut first = None;
     for comp in rel_path.components() {
         if let Component::Normal(s) = comp {
-            first = Some(s.to_string_lossy().to_ascii_lowercase());
+            // NTFS の末尾ドット・スペース正規化による保護回避（例: settings.toml. / cache.\foo）を防止
+            let raw = s.to_string_lossy().to_ascii_lowercase();
+            first = Some(raw.trim_end_matches(['.', ' ']).to_string());
             break;
         }
     }
     let Some(top) = first else {
         return true;
     };
-    top == "settings.toml"
+    top.is_empty()
+        || top == "settings.toml"
         || top.starts_with(".settings.toml")
         || top == "cache"
         || top == ".installed"
@@ -393,8 +446,39 @@ pub fn sanitize_zip_rel_path(entry_name: &str) -> Option<PathBuf> {
 /// 展開後に `manga-viewer.exe` の存在を検証し、展開したファイルの相対パス一覧を返す。
 pub fn extract_portable_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let file = File::open(zip_path).map_err(|e| format!("Failed to open update zip: {e}"))?;
+    extract_portable_zip_safe_from_reader(file, dest_dir)
+}
+
+/// ポータブル版 ZIP の許容最大エントリ総数（大量空ファイル作成 DoS 対策）
+pub const MAX_UPDATE_ZIP_ENTRIES: usize = 1024;
+
+/// シーク可能なリーダーからポータブル版 ZIP を安全に一時展開する（TOCTOU 対策用）。
+/// 展開後に `manga-viewer.exe` の存在を検証し、展開したファイルの相対パス一覧を返す。
+pub fn extract_portable_zip_safe_from_reader<R: io::Read + io::Seek>(
+    reader: R,
+    dest_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    extract_portable_zip_safe_from_reader_with_limit(
+        reader,
+        dest_dir,
+        MAX_UPDATE_ASSET_BYTES * 2,
+    )
+}
+
+fn extract_portable_zip_safe_from_reader_with_limit<R: io::Read + io::Seek>(
+    reader: R,
+    dest_dir: &Path,
+    max_total_bytes: u64,
+) -> Result<Vec<PathBuf>, String> {
     let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| format!("Invalid update zip archive: {e}"))?;
+        zip::ZipArchive::new(reader).map_err(|e| format!("Invalid update zip archive: {e}"))?;
+    if archive.len() > MAX_UPDATE_ZIP_ENTRIES {
+        return Err(format!(
+            "Update archive contains too many entries ({} > {})",
+            archive.len(),
+            MAX_UPDATE_ZIP_ENTRIES
+        ));
+    }
 
     if dest_dir.exists() {
         fs::remove_dir_all(dest_dir)
@@ -425,7 +509,7 @@ pub fn extract_portable_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<Vec
         total_uncompressed = total_uncompressed
             .checked_add(entry.size())
             .ok_or_else(|| "Update archive size overflow".to_string())?;
-        if total_uncompressed > MAX_UPDATE_ASSET_BYTES * 2 {
+        if total_uncompressed > max_total_bytes {
             return Err("Update archive exceeds maximum allowed extracted size".to_string());
         }
 
@@ -434,8 +518,7 @@ pub fn extract_portable_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<Vec
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create directory for {name}: {e}"))?;
         }
-        let max_total = MAX_UPDATE_ASSET_BYTES * 2;
-        let remaining = max_total.saturating_sub(total_uncompressed.saturating_sub(entry.size()));
+        let remaining = max_total_bytes.saturating_sub(total_uncompressed.saturating_sub(entry.size()));
         let mut out_file =
             File::create(&target).map_err(|e| format!("Failed to create file {name}: {e}"))?;
         let mut limited = io::Read::take(&mut entry, remaining.saturating_add(1));
@@ -509,7 +592,7 @@ impl UpdateManifest {
             return Err(format!("Untrusted release page URL: {}", self.html_url));
         }
         if self.asset_name.trim().is_empty()
-            || self.asset_name.contains(['/', '\\', '\0'])
+            || self.asset_name.contains(['/', '\\', '\0', ':'])
             || self.asset_name.contains("..")
         {
             return Err(format!("Invalid asset file name: {}", self.asset_name));
@@ -529,6 +612,106 @@ impl UpdateManifest {
         }
         Ok(())
     }
+
+    /// マニフェストの基本検証に加え、`work_dir` が `expected_temp_root` 配下にあることも検証する
+    pub fn validate_with_temp_root(&self, expected_temp_root: &Path) -> Result<(), String> {
+        self.validate()?;
+        if !is_path_strictly_within_root(&self.work_dir, expected_temp_root) {
+            return Err(format!(
+                "Manifest work_dir is outside the allowed update temp directory: {}",
+                self.work_dir.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// パス `candidate` が `root` の厳密な配下（親参照 `..`・途中シンボリックリンクなし）に収まるか検証する
+pub fn is_path_strictly_within_root(candidate: &Path, root: &Path) -> bool {
+    if candidate.as_os_str().is_empty() || root.as_os_str().is_empty() {
+        return false;
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+
+    // symlink_metadata() を用いて壊れたシンボリックリンクやルート外リパースポイントを拒否しつつ正規化する
+    fn normalize_rejecting_broken_symlink(path: &Path) -> Option<PathBuf> {
+        let mut suffix_comps = Vec::new();
+        let mut current = path;
+        loop {
+            match fs::symlink_metadata(current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        // 壊れたシンボリックリンクは canonicalize が失敗するため拒否
+                        let mut canon = fs::canonicalize(current).ok()?;
+                        for seg in suffix_comps.into_iter().rev() {
+                            canon.push(seg);
+                        }
+                        return Some(canon);
+                    }
+                    let mut canon = fs::canonicalize(current).ok()?;
+                    for seg in suffix_comps.into_iter().rev() {
+                        canon.push(seg);
+                    }
+                    return Some(canon);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let Some(name) = current.file_name() else {
+                        return Some(path.to_path_buf());
+                    };
+                    suffix_comps.push(name.to_os_string());
+                    let Some(parent) = current.parent() else {
+                        return Some(path.to_path_buf());
+                    };
+                    if parent.as_os_str().is_empty() {
+                        return Some(path.to_path_buf());
+                    }
+                    current = parent;
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    let Some(norm_root) = normalize_rejecting_broken_symlink(root) else {
+        return false;
+    };
+    let Some(norm_candidate) = normalize_rejecting_broken_symlink(candidate) else {
+        return false;
+    };
+
+    let root_comps: Vec<String> = norm_root
+        .components()
+        .filter_map(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            if matches!(c, Component::CurDir) {
+                None
+            } else if cfg!(windows) {
+                Some(s.to_ascii_lowercase())
+            } else {
+                Some(s.into_owned())
+            }
+        })
+        .collect();
+    let cand_comps: Vec<String> = norm_candidate
+        .components()
+        .filter_map(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            if matches!(c, Component::CurDir) {
+                None
+            } else if cfg!(windows) {
+                Some(s.to_ascii_lowercase())
+            } else {
+                Some(s.into_owned())
+            }
+        })
+        .collect();
+
+    cand_comps.len() > root_comps.len() && cand_comps.starts_with(&root_comps)
 }
 
 /// 一時展開ディレクトリ内の全ファイルをインストール先へバックアップ付きで差し替える。
@@ -557,9 +740,9 @@ pub fn apply_portable_files_with_rollback(
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
             }
-            if dest.exists() {
+            if dest.symlink_metadata().is_ok() {
                 let bak = build_backup_path(&dest);
-                if bak.exists() {
+                if bak.symlink_metadata().is_ok() {
                     fs::remove_file(&bak)
                         .map_err(|e| format!("Failed to remove stale backup {}: {e}", bak.display()))?;
                 }
@@ -619,266 +802,5 @@ fn collect_files_recursive(base: &Path, current: &Path, out: &mut Vec<PathBuf>) 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-    use tempfile::tempdir;
-
-    #[test]
-    fn parses_and_compares_versions() {
-        let v1 = UpdateVersion::parse("v2.18.0").unwrap();
-        let v2 = UpdateVersion::parse("2.18.1").unwrap();
-        let v3 = UpdateVersion::parse("V2.19.0-rc.1").unwrap();
-        assert_eq!(v1.to_string(), "2.18.0");
-        assert!(v2.is_newer_than(v1));
-        assert!(v3.is_newer_than(v2));
-        assert!(!v1.is_newer_than(v1));
-        assert!(UpdateVersion::parse("2.18").is_none());
-        assert!(UpdateVersion::parse("invalid").is_none());
-    }
-
-    #[test]
-    fn validates_trusted_update_urls() {
-        assert!(is_trusted_update_url(
-            "https://api.github.com/repos/Kuromaro/manga-viewer/releases/latest"
-        ));
-        assert!(is_trusted_update_url(
-            "https://github.com/Kuromaro/manga-viewer/releases/download/v2.18.0/manga-viewer-v2.18.0-windows-x64.zip"
-        ));
-        assert!(is_trusted_update_url(
-            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/abc"
-        ));
-        assert!(!is_trusted_update_url("http://github.com/Kuromaro/manga-viewer"));
-        assert!(!is_trusted_update_url("https://evil.example.com/setup.exe"));
-        assert!(!is_trusted_update_url("https://github.com@evil.example.com/x"));
-        assert!(!is_trusted_update_url("https://github.com:8443/x"));
-    }
-
-    #[test]
-    fn parses_github_release_json_and_assets() {
-        let sample = r####"{
-            "tag_name": "v2.19.0",
-            "html_url": "https://github.com/Kuromaro/manga-viewer/releases/tag/v2.19.0",
-            "draft": false,
-            "prerelease": false,
-            "body": "### Changes\n- Added self update",
-            "assets": [
-                {
-                    "name": "manga-viewer-v2.19.0-windows-x64-setup.exe",
-                    "browser_download_url": "https://github.com/Kuromaro/manga-viewer/releases/download/v2.19.0/manga-viewer-v2.19.0-windows-x64-setup.exe",
-                    "size": 1000
-                },
-                {
-                    "name": "manga-viewer-v2.19.0-windows-x64.zip",
-                    "browser_download_url": "https://github.com/Kuromaro/manga-viewer/releases/download/v2.19.0/manga-viewer-v2.19.0-windows-x64.zip",
-                    "size": 2000
-                },
-                {
-                    "name": "SHA256SUMS.txt",
-                    "browser_download_url": "https://github.com/Kuromaro/manga-viewer/releases/download/v2.19.0/SHA256SUMS.txt",
-                    "size": 214
-                },
-                {
-                    "name": "untrusted-windows-x64.zip",
-                    "browser_download_url": "https://evil.example.com/bad.zip",
-                    "size": 999
-                }
-            ]
-        }"####;
-
-        let info = parse_github_release_json(sample).unwrap();
-        assert_eq!(info.version, UpdateVersion::parse("2.19.0").unwrap());
-        assert_eq!(info.installer.as_ref().unwrap().size, 1000);
-        assert_eq!(
-            info.portable.as_ref().unwrap().name,
-            "manga-viewer-v2.19.0-windows-x64.zip"
-        );
-        assert_eq!(info.checksums.as_ref().unwrap().size, 214);
-    }
-
-    #[test]
-    fn parses_sha256sums_lines() {
-        let h1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let h2 = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
-        let text = format!(
-            "{h1}  manga-viewer-v2.19.0-windows-x64.zip\n{h2} *manga-viewer-v2.19.0-windows-x64-setup.exe\n"
-        );
-        assert_eq!(
-            parse_sha256sums(&text, "manga-viewer-v2.19.0-windows-x64.zip").as_deref(),
-            Some(h1)
-        );
-        assert_eq!(
-            parse_sha256sums(&text, "manga-viewer-v2.19.0-windows-x64-setup.exe").as_deref(),
-            Some(h2.to_ascii_lowercase().as_str())
-        );
-        assert!(parse_sha256sums(&text, "missing.zip").is_none());
-    }
-
-    #[test]
-    fn extract_portable_zip_safe_skips_protected_files_and_extracts_docs() {
-        let dir = tempdir().unwrap();
-        let zip_path = dir.path().join("update.zip");
-        let stage_dir = dir.path().join("stage");
-
-        let file = File::create(&zip_path).unwrap();
-        let mut writer = zip::ZipWriter::new(file);
-        let opts = zip::write::SimpleFileOptions::default();
-        writer.start_file("manga-viewer.exe", opts).unwrap();
-        writer.write_all(b"NEW_EXE").unwrap();
-        writer.start_file("README.md", opts).unwrap();
-        writer.write_all(b"# Updated").unwrap();
-        writer.start_file("settings.toml", opts).unwrap();
-        writer.write_all(b"SHOULD_SKIP").unwrap();
-        writer.start_file("cache/index.redb", opts).unwrap();
-        writer.write_all(b"SHOULD_SKIP").unwrap();
-        writer.start_file(".installed", opts).unwrap();
-        writer.write_all(b"SHOULD_SKIP").unwrap();
-        writer.finish().unwrap();
-
-        let extracted = extract_portable_zip_safe(&zip_path, &stage_dir).unwrap();
-        assert_eq!(extracted.len(), 2);
-        assert!(stage_dir.join("manga-viewer.exe").exists());
-        assert!(stage_dir.join("README.md").exists());
-        assert!(!stage_dir.join("settings.toml").exists());
-        assert!(!stage_dir.join("cache").exists());
-        assert!(!stage_dir.join(".installed").exists());
-    }
-
-    #[test]
-    fn extract_portable_zip_safe_rejects_traversal() {
-        let dir = tempdir().unwrap();
-        let zip_path = dir.path().join("bad.zip");
-        let stage_dir = dir.path().join("stage");
-
-        let file = File::create(&zip_path).unwrap();
-        let mut writer = zip::ZipWriter::new(file);
-        let opts = zip::write::SimpleFileOptions::default();
-        writer.start_file("../evil.exe", opts).unwrap();
-        writer.write_all(b"BAD").unwrap();
-        writer.finish().unwrap();
-
-        assert!(extract_portable_zip_safe(&zip_path, &stage_dir).is_err());
-    }
-
-    #[test]
-    fn checks_auto_update_interval_and_skip_flag() {
-        assert!(should_auto_check(None, 1_000));
-        assert!(!should_auto_check(Some(1_000), 1_000 + 3_600));
-        assert!(should_auto_check(
-            Some(1_000),
-            1_000 + AUTO_UPDATE_CHECK_INTERVAL_SECS
-        ));
-
-        let cur = UpdateVersion::parse("2.18.0").unwrap();
-        let next = UpdateVersion::parse("2.19.0").unwrap();
-        assert!(should_notify_update(next, cur, None));
-        assert!(!should_notify_update(next, cur, Some("2.19.0")));
-        assert!(!should_notify_update(next, cur, Some("v2.19.0")));
-        assert!(should_notify_update(next, cur, Some("2.18.1")));
-        assert!(!should_notify_update(cur, cur, None));
-    }
-
-    #[test]
-    fn detects_channel_from_installed_marker() {
-        let dir = tempdir().unwrap();
-        assert_eq!(
-            UpdateChannelKind::detect_from_exe_dir(dir.path()),
-            UpdateChannelKind::Portable
-        );
-        fs::write(dir.path().join(".installed"), b"").unwrap();
-        assert_eq!(
-            UpdateChannelKind::detect_from_exe_dir(dir.path()),
-            UpdateChannelKind::Installer
-        );
-    }
-
-    #[test]
-    fn manifest_round_trips_and_validates_urls() {
-        let manifest = UpdateManifest {
-            version: "2.19.0".to_string(),
-            tag_name: "v2.19.0".to_string(),
-            channel: UpdateChannelKind::Portable,
-            asset_name: "manga-viewer-v2.19.0-windows-x64.zip".to_string(),
-            asset_url: "https://github.com/Kuromaro/manga-viewer/releases/download/v2.19.0/manga-viewer-v2.19.0-windows-x64.zip".to_string(),
-            asset_size: 12_345,
-            checksums_url: "https://github.com/Kuromaro/manga-viewer/releases/download/v2.19.0/SHA256SUMS.txt".to_string(),
-            html_url: "https://github.com/Kuromaro/manga-viewer/releases/tag/v2.19.0".to_string(),
-            target_exe: PathBuf::from(r"C:\Apps\MangaViewer\manga-viewer.exe"),
-            parent_pid: 4242,
-            work_dir: PathBuf::from(r"C:\Temp\MangaViewerUpdate\v2.19.0"),
-            is_dark: true,
-            locale_ja: true,
-        };
-        let json = serde_json::to_string(&manifest).unwrap();
-        let decoded: UpdateManifest = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, manifest);
-        assert!(decoded.validate().is_ok());
-
-        let mut bad = manifest.clone();
-        bad.asset_url = "http://evil.example.com/bad.zip".to_string();
-        assert!(bad.validate().is_err());
-
-        let mut bad_exe = manifest;
-        bad_exe.target_exe = PathBuf::from(r"C:\Windows\System32\cmd.exe");
-        assert!(bad_exe.validate().is_err());
-
-        assert_eq!(sanitize_release_tag_dir("v2.19.0").unwrap(), "v2.19.0");
-        assert!(sanitize_release_tag_dir("..").is_err());
-        assert!(sanitize_release_tag_dir(".").is_err());
-        assert!(sanitize_release_tag_dir("v1..2").is_err());
-        assert!(sanitize_release_tag_dir("///").is_err());
-    }
-
-    #[test]
-    fn apply_portable_files_updates_exe_and_docs_while_preserving_user_data() {
-        let stage = tempdir().unwrap();
-        let install = tempdir().unwrap();
-
-        fs::write(install.path().join("manga-viewer.exe"), b"OLD_EXE").unwrap();
-        fs::write(install.path().join("manga-updater.exe"), b"OLD_UPDATER").unwrap();
-        fs::write(install.path().join("README.md"), b"OLD_README").unwrap();
-        fs::write(install.path().join("settings.toml"), b"USER_SETTINGS").unwrap();
-        fs::create_dir_all(install.path().join("cache")).unwrap();
-        fs::write(install.path().join("cache/data.redb"), b"USER_CACHE").unwrap();
-
-        fs::write(stage.path().join("manga-viewer.exe"), b"NEW_EXE").unwrap();
-        fs::write(stage.path().join("manga-updater.exe"), b"NEW_UPDATER").unwrap();
-        fs::write(stage.path().join("README.md"), b"NEW_README").unwrap();
-        fs::write(stage.path().join("CHANGELOG.md"), b"NEW_CHANGELOG").unwrap();
-        fs::write(stage.path().join("settings.toml"), b"OVERWRITE_ATTEMPT").unwrap();
-        fs::create_dir_all(stage.path().join("cache")).unwrap();
-        fs::write(stage.path().join("cache/data.redb"), b"OVERWRITE_ATTEMPT").unwrap();
-
-        let updated = apply_portable_files_with_rollback(stage.path(), install.path()).unwrap();
-        assert_eq!(updated.len(), 4);
-        assert_eq!(fs::read(install.path().join("manga-viewer.exe")).unwrap(), b"NEW_EXE");
-        assert_eq!(fs::read(install.path().join("manga-updater.exe")).unwrap(), b"NEW_UPDATER");
-        assert_eq!(fs::read(install.path().join("README.md")).unwrap(), b"NEW_README");
-        assert_eq!(fs::read(install.path().join("CHANGELOG.md")).unwrap(), b"NEW_CHANGELOG");
-        assert_eq!(fs::read(install.path().join("settings.toml")).unwrap(), b"USER_SETTINGS");
-        assert_eq!(fs::read(install.path().join("cache/data.redb")).unwrap(), b"USER_CACHE");
-        assert!(!install.path().join("manga-viewer.exe.update_bak").exists());
-    }
-
-    #[test]
-    fn apply_portable_files_rolls_back_when_copy_fails() {
-        let stage = tempdir().unwrap();
-        let install = tempdir().unwrap();
-
-        // 正常に置換されるファイル
-        fs::write(install.path().join("manga-viewer.exe"), b"OLD_EXE").unwrap();
-        fs::write(stage.path().join("manga-viewer.exe"), b"NEW_EXE").unwrap();
-        // 既存ディレクトリに同名ファイルが無い場合にコピー先がディレクトリだと失敗させるための競合
-        fs::create_dir_all(stage.path().join("z_conflict/nested")).unwrap();
-        fs::write(stage.path().join("z_conflict/nested/doc.md"), b"NEW").unwrap();
-        // install 側に z_conflict をファイルとして作成し create_dir_all を失敗させる
-        fs::write(install.path().join("z_conflict"), b"BLOCKER").unwrap();
-
-        let err = apply_portable_files_with_rollback(stage.path(), install.path());
-        assert!(err.is_err());
-        // バックアップが復元され、旧ファイルが無傷で残ること
-        assert_eq!(fs::read(install.path().join("manga-viewer.exe")).unwrap(), b"OLD_EXE");
-        assert!(!install.path().join("manga-viewer.exe.update_bak").exists());
-        assert!(install.path().join("z_conflict").is_file());
-    }
-}
+#[path = "update_tests.rs"]
+mod tests;

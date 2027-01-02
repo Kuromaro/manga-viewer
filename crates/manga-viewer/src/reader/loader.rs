@@ -251,7 +251,6 @@ impl ReaderView {
                         Arc::clone(&archive),
                         ap,
                         Arc::clone(&self.video_target_box),
-                        self.gc.clone(),
                         self.animated_tx.clone(),
                     ));
                 }
@@ -285,7 +284,9 @@ impl ReaderView {
             targets.push((p, desired_box));
         }
         for offset in 1..=PREFETCH_AHEAD {
-            let p = max_p + offset;
+            let Some(p) = max_p.checked_add(offset) else {
+                break;
+            };
             if p < self.total_pages {
                 let desired_box = self.target_box_for_page(p);
                 let est = estimate_page_bytes(p, desired_box);

@@ -2,7 +2,7 @@ pub const APP_NAME: &str = "Manga Viewer";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CORE_VERSION: &str = manga_core::CORE_VERSION;
 pub const LICENSE_SUMMARY: &str = "MIT OR Apache-2.0";
-pub const COPYRIGHT: &str = "Copyright (c) 2026 Kuromaro";
+pub const COPYRIGHT: &str = "Copyright (c) 2026-2027 Kuromaro";
 pub const TECH_STACK: &str = "Rust / GPUI 0.3.0 (fork: 46ee1ede, DirectX 11) / manga-core";
 
 pub const LICENSE_MIT_TEXT: &str = include_str!("../../../../LICENSE-MIT");

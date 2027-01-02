@@ -3,6 +3,7 @@ mod batch_rename;
 mod card;
 pub mod dialogs;
 mod header;
+mod naming;
 pub mod thumbnail_worker;
 mod thumbnails;
 pub use thumbnails::ThumbnailProgressSnapshot;
@@ -567,6 +568,36 @@ impl ShelfView {
     #[doc(hidden)]
     pub fn drop_modal_file_count(&self) -> usize {
         self.drop_modal.as_ref().map_or(0, |m| m.dropped_files.len())
+    }
+
+    #[doc(hidden)]
+    pub fn is_batch_rename_modal_open(&self) -> bool {
+        self.batch_rename_modal.is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn batch_rename_prefix_input_entity(&self) -> Option<&Entity<TextInput>> {
+        self.batch_rename_modal.as_ref().map(|m| &m.prefix_input)
+    }
+
+    #[doc(hidden)]
+    pub fn batch_rename_find_input_entity(&self) -> Option<&Entity<TextInput>> {
+        self.batch_rename_modal.as_ref().map(|m| &m.find_input)
+    }
+
+    #[doc(hidden)]
+    pub fn batch_rename_replace_input_entity(&self) -> Option<&Entity<TextInput>> {
+        self.batch_rename_modal.as_ref().map(|m| &m.replace_input)
+    }
+
+    #[doc(hidden)]
+    pub fn is_delete_modal_open(&self) -> bool {
+        self.delete_modal.is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn delete_modal_book_count(&self) -> usize {
+        self.delete_modal.as_ref().map_or(0, |m| m.books.len())
     }
 
     #[doc(hidden)]
@@ -1502,10 +1533,13 @@ impl ShelfView {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let mods = &event.keystroke.modifiers;
-        let has_cmd_mod = mods.control || mods.alt || mods.platform;
-
+    fn dispatch_modal_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        has_cmd_mod: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.pregen_modal.is_some() {
             let (moved, action) = self
                 .pregen_modal
@@ -1517,7 +1551,7 @@ impl ShelfView {
             } else if let Some(act) = action {
                 self.handle_pregen_action(act, window, cx);
             }
-            return;
+            return true;
         }
 
         if self.delete_modal.is_some() {
@@ -1540,7 +1574,7 @@ impl ShelfView {
                 }
                 ConfirmKeyResult::Ignored => {}
             }
-            return;
+            return true;
         }
 
         if self.confirm_modal.is_some() {
@@ -1566,7 +1600,7 @@ impl ShelfView {
                 }
                 ConfirmKeyResult::Ignored => {}
             }
-            return;
+            return true;
         }
 
         if self.drop_modal.is_some() {
@@ -1581,7 +1615,7 @@ impl ShelfView {
             } else if let Some(act) = action {
                 self.handle_drop_action(act, window, cx);
             }
-            return;
+            return true;
         }
 
         if self.context_menu.is_some()
@@ -1598,7 +1632,7 @@ impl ShelfView {
                 self.search_dropdown_open = false;
                 cx.notify();
             }
-            return;
+            return true;
         }
 
         if self.rename_modal.is_some() {
@@ -1607,7 +1641,7 @@ impl ShelfView {
                 .as_ref()
                 .is_some_and(|rm| rm.input.read(cx).focus_handle(cx).is_focused(window));
             if input_focused {
-                return;
+                return true;
             }
             let shift = event.keystroke.modifiers.shift;
             let cur_text = self
@@ -1643,13 +1677,24 @@ impl ShelfView {
             } else if let Some(act) = action {
                 self.handle_rename_action(act, window, cx);
             }
-            return;
+            return true;
         }
 
         if self.batch_rename_modal.is_some() {
             if event.keystroke.key.as_str() == "escape" {
                 self.close_batch_rename_modal(window, cx);
             }
+            return true;
+        }
+
+        false
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let mods = &event.keystroke.modifiers;
+        let has_cmd_mod = mods.control || mods.alt || mods.platform;
+
+        if self.dispatch_modal_key_down(event, has_cmd_mod, window, cx) {
             return;
         }
 
@@ -1812,6 +1857,18 @@ impl ShelfView {
         }
     }
 
+    fn popup_scrollbars_mut(&mut self) -> [&mut ScrollbarController; 7] {
+        [
+            &mut self.recent_scroll,
+            &mut self.search_scroll,
+            &mut self.ctx_submenu_scroll,
+            &mut self.rename_sug_scroll,
+            &mut self.batch_rename_preview_scroll,
+            &mut self.delete_list_scroll,
+            &mut self.drop_list_scroll,
+        ]
+    }
+
     fn handle_all_scrollbars_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
@@ -1829,23 +1886,9 @@ impl ShelfView {
                 changed = true;
             }
         }
-        changed |= self.recent_scroll.handle_drag_move(pointer_y, left_pressed);
-        changed |= self.search_scroll.handle_drag_move(pointer_y, left_pressed);
-        changed |= self
-            .ctx_submenu_scroll
-            .handle_drag_move(pointer_y, left_pressed);
-        changed |= self
-            .rename_sug_scroll
-            .handle_drag_move(pointer_y, left_pressed);
-        changed |= self
-            .batch_rename_preview_scroll
-            .handle_drag_move(pointer_y, left_pressed);
-        changed |= self
-            .delete_list_scroll
-            .handle_drag_move(pointer_y, left_pressed);
-        changed |= self
-            .drop_list_scroll
-            .handle_drag_move(pointer_y, left_pressed);
+        for ctrl in self.popup_scrollbars_mut() {
+            changed |= ctrl.handle_drag_move(pointer_y, left_pressed);
+        }
 
         if changed {
             cx.notify();
@@ -1853,15 +1896,10 @@ impl ShelfView {
     }
 
     fn handle_all_scrollbars_mouse_up(&mut self, cx: &mut Context<Self>) {
-        let mut changed = false;
-        changed |= self.scrollbar.end_drag();
-        changed |= self.recent_scroll.state.end_drag();
-        changed |= self.search_scroll.state.end_drag();
-        changed |= self.ctx_submenu_scroll.state.end_drag();
-        changed |= self.rename_sug_scroll.state.end_drag();
-        changed |= self.batch_rename_preview_scroll.state.end_drag();
-        changed |= self.delete_list_scroll.state.end_drag();
-        changed |= self.drop_list_scroll.state.end_drag();
+        let mut changed = self.scrollbar.end_drag();
+        for ctrl in self.popup_scrollbars_mut() {
+            changed |= ctrl.state.end_drag();
+        }
         if changed {
             cx.notify();
         }

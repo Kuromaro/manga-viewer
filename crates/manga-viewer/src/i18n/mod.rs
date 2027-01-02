@@ -710,7 +710,6 @@ pub fn fmt_loading_page(page_num: usize) -> String {
 }
 
 /// [`CoreError`] を現在のロケール向けのユーザー表示文字列へ変換する
-#[allow(dead_code)]
 pub fn format_core_error(err: &CoreError) -> String {
     match current_locale() {
         Locale::Ja => err.to_string(),
@@ -768,7 +767,6 @@ pub fn format_core_error(err: &CoreError) -> String {
 
 /// 英語の単数形 / 複数形を返すヘルパー
 #[inline]
-#[allow(dead_code)]
 pub fn plural_en<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
     if count == 1 {
         singular

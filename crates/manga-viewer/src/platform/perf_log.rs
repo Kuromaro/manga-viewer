@@ -461,7 +461,7 @@ mod enabled {
                         break;
                     }
                     tick_count = tick_count.wrapping_add(1);
-                    if tick_count % AGG_FLUSH_EVERY_TICKS == 0 {
+                    if tick_count.is_multiple_of(AGG_FLUSH_EVERY_TICKS) {
                         flush_aggs(&bg_state);
                     }
                     write_line(&bg_state, "tick", None, "{}");
@@ -612,19 +612,27 @@ mod enabled {
 
         #[test]
         fn open_rejects_readonly_file() {
+            struct ReadonlyGuard(std::path::PathBuf);
+            impl Drop for ReadonlyGuard {
+                fn drop(&mut self) {
+                    if let Ok(meta) = std::fs::metadata(&self.0) {
+                        let mut perms = meta.permissions();
+                        #[cfg_attr(not(unix), allow(clippy::permissions_set_readonly_false))]
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(&self.0, perms);
+                    }
+                }
+            }
             let dir = tempfile::tempdir().unwrap();
             let target = dir.path().join("ro.jsonl");
             std::fs::write(&target, "x").unwrap();
             let mut perms = std::fs::metadata(&target).unwrap().permissions();
             perms.set_readonly(true);
             std::fs::set_permissions(&target, perms).unwrap();
+            let _guard = ReadonlyGuard(target.clone());
 
             let err = open_writable_log_file(&target).unwrap_err();
             assert!(err.contains("読み取り専用"), "err={err}");
-
-            let mut perms = std::fs::metadata(&target).unwrap().permissions();
-            perms.set_readonly(false);
-            let _ = std::fs::set_permissions(&target, perms);
         }
 
         #[test]

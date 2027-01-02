@@ -3,25 +3,26 @@
 
 pub mod animated;
 pub mod epub;
+mod format;
+mod image_decode;
 pub mod pdf;
+mod pdf_common;
 mod pdf_lazy;
+mod range;
 pub mod sevenz;
 pub mod single_video;
+mod thumbnail;
 pub mod zip;
 
-use std::cell::RefCell;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
-use fast_image_resize::images::ImageRef;
-use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageDecoder, ImageFormat};
+#[cfg(test)]
+use image::{DynamicImage, GenericImageView, ImageFormat};
 use memmap2::Mmap;
-use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 use crate::layout::ImageDimension;
@@ -30,15 +31,21 @@ pub use animated::{
     decode_animated_frames_streaming, detect_animated_image_format,
     is_animated_image_candidate_entry, probe_animated_image_from_prefix, AnimatedImageFormat,
 };
+pub use format::{
+    is_valid_image_entry, is_video_entry, ArchiveImageEntry, FastInspectResult, MediaType,
+    PageProbeResult, SupportedFormat, UgoiraFrame, UgoiraMetadata,
+};
+pub(crate) use format::{
+    is_macos_system_entry, is_valid_static_image_entry, normalize_zip_entry_path,
+    percent_decode_path,
+};
+pub(crate) use image_decode::build_image_decode_limits;
+use image_decode::decode_bytes_with_timing;
+#[cfg(test)]
+use image_decode::detect_image_format_label;
+pub use image_decode::{get_image_dimension_from_bytes, PageDecodeTiming};
+pub use range::{ByteRangeSpec, MediaRangeResult, VideoPreviewRangeResult, resolve_byte_range};
 pub use zip::read_entry_limited;
-
-thread_local! {
-    /// スレッドローカルで再利用する高速リサイザー（毎回の初期化アロケーションを排除）
-    static THUMB_RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
-}
-
-/// サムネイル JPEG エンコード品質（画質と容量・速度の最適バランス）
-const THUMBNAIL_JPEG_QUALITY: u8 = 85;
 
 /// ネットワークパスでメモリバッファへ一括読込するアーカイブサイズ上限（512MB）
 pub const MAX_NETWORK_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -54,297 +61,6 @@ pub const MAX_IMAGE_DIMENSION: u32 = 16_384;
 pub const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 /// 寸法スキャン時にアニメーション二次判定のためエントリ全体を抽出する最大サイズ（32MB）
 pub const MAX_ANIMATION_FULL_PROBE_BYTES: u64 = 32 * 1024 * 1024;
-
-/// ページ寸法およびアニメーション画像判定結果
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageProbeResult {
-    /// 0始まりのページインデックス
-    pub page_index: usize,
-    /// ヘッダから取得した画像寸法（取得成功時）
-    pub dimension: Option<ImageDimension>,
-    /// 複数フレームのアニメーション GIF / WebP かどうか
-    pub is_animated: bool,
-}
-
-/// サポート対象の電子書籍・アーカイブファイル形式
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SupportedFormat {
-    /// 標準ZIPアーカイブ (.zip)
-    Zip,
-    /// Comic Book ZIP (.cbz)
-    Cbz,
-    /// 7-Zip アーカイブ (.7z)
-    SevenZ,
-    /// Comic Book 7z (.cb7)
-    Cb7,
-    /// EPUB電子書籍 (.epub)
-    Epub,
-    /// PDFドキュメント (.pdf)
-    Pdf,
-    /// 単体MP4動画 (.mp4)
-    Mp4,
-    /// 単体M4V動画 (.m4v)
-    M4v,
-    /// 単体WebM動画 (.webm)
-    Webm,
-}
-
-impl SupportedFormat {
-    /// サポート対象の拡張子一覧（小文字・ドットなし）
-    pub const EXTENSIONS: &'static [&'static str] =
-        &["zip", "cbz", "7z", "cb7", "epub", "pdf", "mp4", "m4v", "webm"];
-
-    /// 単体動画フォーマット（.mp4, .m4v, .webm）かどうかを判定
-    pub fn is_single_video(self) -> bool {
-        matches!(self, Self::Mp4 | Self::M4v | Self::Webm)
-    }
-
-    /// 拡張子文字列（ドットあり/なし両対応、大文字小文字無視）からフォーマットを判定
-    pub fn from_extension(ext: &str) -> Option<Self> {
-        let clean = ext.trim().trim_start_matches('.');
-        if clean.eq_ignore_ascii_case("zip") {
-            Some(Self::Zip)
-        } else if clean.eq_ignore_ascii_case("cbz") {
-            Some(Self::Cbz)
-        } else if clean.eq_ignore_ascii_case("7z") {
-            Some(Self::SevenZ)
-        } else if clean.eq_ignore_ascii_case("cb7") {
-            Some(Self::Cb7)
-        } else if clean.eq_ignore_ascii_case("epub") {
-            Some(Self::Epub)
-        } else if clean.eq_ignore_ascii_case("pdf") {
-            Some(Self::Pdf)
-        } else if clean.eq_ignore_ascii_case("mp4") {
-            Some(Self::Mp4)
-        } else if clean.eq_ignore_ascii_case("m4v") {
-            Some(Self::M4v)
-        } else if clean.eq_ignore_ascii_case("webm") {
-            Some(Self::Webm)
-        } else {
-            None
-        }
-    }
-
-    /// ファイルパスからサポート対象フォーマットを判定
-    pub fn from_path(path: impl AsRef<Path>) -> Option<Self> {
-        path.as_ref()
-            .extension()
-            .and_then(|e| e.to_str())
-            .and_then(Self::from_extension)
-    }
-
-    /// 指定された拡張子がサポート対象かどうかを判定
-    pub fn is_supported_extension(ext: &str) -> bool {
-        Self::from_extension(ext).is_some()
-    }
-
-    /// 指定されたファイルパスがサポート対象の拡張子を持つか判定
-    pub fn is_supported_path(path: impl AsRef<Path>) -> bool {
-        Self::from_path(path).is_some()
-    }
-}
-
-/// 書籍アーカイブのメディア種別
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum MediaType {
-    /// 通常の静止画漫画
-    Image = 0,
-    /// 動画（WebM, MP4, M4V等）
-    Video = 1,
-    /// pixivうごイラ
-    Ugoira = 2,
-}
-
-impl MediaType {
-    /// 後方互換用エイリアス
-    #[allow(non_upper_case_globals)]
-    pub const WebM: Self = Self::Video;
-
-    /// 整数値（`u8`）から [`MediaType`] を復元する（未知の値は [`MediaType::Image`] にフォールバック）
-    pub fn from_u8(val: u8) -> Self {
-        match val {
-            1 => Self::Video,
-            2 => Self::Ugoira,
-            _ => Self::Image,
-        }
-    }
-
-    /// [`MediaType`] をキャッシュ保存用の `u8` 値へ変換する
-    pub fn to_u8(self) -> u8 {
-        self as u8
-    }
-}
-
-/// 高速サムネイル生成および目録検査結果
-#[derive(Debug, Clone)]
-pub struct FastInspectResult {
-    /// 生成されたJPEGサムネイル（静止画が抽出できた場合）
-    pub thumbnail_bytes: Option<Vec<u8>>,
-    /// 静止画の総ページ数
-    pub page_count: u32,
-    /// メディア種別
-    pub media_type: MediaType,
-    /// リサイズ直後の RGB8 から直接算出した 64-bit dHash
-    pub cover_dhash: Option<u64>,
-}
-
-/// pixivうごイラの単一フレーム定義
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UgoiraFrame {
-    /// フレーム画像ファイル名（例: "000000.jpg"）
-    pub file: String,
-    /// 表示遅延時間（ミリ秒）
-    pub delay: u64,
-    /// アーカイブ全体における0始まりのページインデックス
-    pub page_index: usize,
-}
-
-/// pixivうごイラのメタデータ
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UgoiraMetadata {
-    /// 全フレーム定義（再生順）
-    pub frames: Vec<UgoiraFrame>,
-}
-
-/// ZIPアーカイブ内の1つの画像エントリ情報
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArchiveImageEntry {
-    /// ZIP内でのパス／ファイル名
-    pub name: String,
-    /// ZipArchive 内の元のエントリインデックス
-    pub zip_index: usize,
-    /// 解凍前の非圧縮サイズ
-    pub uncompressed_size: u64,
-}
-
-/// 画像バイト列のヘッダから幅・高さを高速取得する（ピクセル全体はデコードしない）
-pub fn get_image_dimension_from_bytes(bytes: &[u8]) -> Option<ImageDimension> {
-    let reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let (width, height) = reader.into_dimensions().ok()?;
-    if width == 0 || height == 0 {
-        return None;
-    }
-    Some(ImageDimension { width, height })
-}
-
-/// HTTP Range 要求の指定（`bytes=start-end` / `bytes=start-` / `bytes=-suffix`）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ByteRangeSpec {
-    /// 先頭オフセット指定（終了省略時は末尾まで）
-    FromTo {
-        /// 開始バイト位置（0始まり）
-        start: u64,
-        /// 終了バイト位置（両端含む・省略時は末尾まで）
-        end: Option<u64>,
-    },
-    /// 末尾からのバイト数指定（`bytes=-suffix`）
-    Suffix(u64),
-}
-
-/// バイト範囲指定を `[start, end]`（両端含む）へ解決する（範囲外なら `None`）
-pub fn resolve_byte_range(spec: ByteRangeSpec, total_len: u64) -> Option<(u64, u64)> {
-    if total_len == 0 {
-        return None;
-    }
-    match spec {
-        ByteRangeSpec::Suffix(suffix) => {
-            if suffix == 0 {
-                return None;
-            }
-            let start = total_len.saturating_sub(suffix);
-            Some((start, total_len - 1))
-        }
-        ByteRangeSpec::FromTo { start, end } => {
-            if start >= total_len {
-                return None;
-            }
-            let resolved_end = match end {
-                Some(e) => e.min(total_len - 1),
-                None => total_len - 1,
-            };
-            if start > resolved_end {
-                None
-            } else {
-                Some((start, resolved_end))
-            }
-        }
-    }
-}
-
-/// 範囲読み出し結果（200 全量・206 部分・416 範囲外を統一表現）
-#[derive(Debug, Clone)]
-pub struct MediaRangeResult {
-    /// 読み出したバイト列（範囲外時は空）
-    pub data: Vec<u8>,
-    /// リソース全体のバイト長
-    pub total_len: u64,
-    /// 206 Partial Content 時の実範囲 `(start, end)`（両端含む）。200 OK 時は `None`
-    pub range: Option<(u64, u64)>,
-    /// 要求範囲が不正・範囲外（416 Range Not Satisfiable）かどうか
-    pub unsatisfiable: bool,
-}
-
-impl MediaRangeResult {
-    /// 全量レスポンス（200 OK）を構築
-    pub fn full(data: Vec<u8>) -> Self {
-        let total_len = data.len() as u64;
-        Self {
-            data,
-            total_len,
-            range: None,
-            unsatisfiable: false,
-        }
-    }
-
-    /// 部分レスポンス（206 Partial Content）を構築
-    pub fn partial(data: Vec<u8>, total_len: u64, start: u64, end: u64) -> Self {
-        Self {
-            data,
-            total_len,
-            range: Some((start, end)),
-            unsatisfiable: false,
-        }
-    }
-
-    /// 範囲外レスポンス（416 Range Not Satisfiable）を構築
-    pub fn unsatisfiable(total_len: u64) -> Self {
-        Self {
-            data: Vec::new(),
-            total_len,
-            range: None,
-            unsatisfiable: true,
-        }
-    }
-
-    /// 全量バイト列から任意の Range 指定を適用して構築
-    pub fn from_full_bytes(bytes: Vec<u8>, range: Option<ByteRangeSpec>) -> Self {
-        let total_len = bytes.len() as u64;
-        match range {
-            Some(spec) => match resolve_byte_range(spec, total_len) {
-                Some((start, end)) => Self::partial(
-                    bytes[start as usize..=end as usize].to_vec(),
-                    total_len,
-                    start,
-                    end,
-                ),
-                None => Self::unsatisfiable(total_len),
-            },
-            None => Self::full(bytes),
-        }
-    }
-}
-
-/// 動画プレビュー（`video-preview`）の範囲読み出し結果
-#[derive(Debug, Clone)]
-pub struct VideoPreviewRangeResult {
-    /// 範囲読み出しデータ
-    pub range_result: MediaRangeResult,
-    /// 先頭マジックバイトが WebM (EBML) かどうか
-    pub is_webm: bool,
-}
 
 /// ローカルではゼロコピー `Mmap`、ネットワークパスでは安全なメモリバッファを保持する共有データ型。
 ///
@@ -500,17 +216,82 @@ fn decompress_deflated_checked(
     Ok(bytes)
 }
 
-/// 画像デコード時のメモリ爆弾を防ぐための `image::Limits` を構築する
-pub(crate) fn build_image_decode_limits() -> image::Limits {
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(512 * 1024 * 1024);
-    limits
+/// アーカイブフォーマット別の内部バックエンド
+#[derive(Clone)]
+enum LopdfFallbackError {
+    ZipBombDetected {
+        entry_name: String,
+        max_size: u64,
+    },
+    ImageDimensionTooLarge {
+        actual_width: u32,
+        actual_height: u32,
+        max_dimension: u32,
+    },
+    ImagePixelsTooLarge {
+        width: u32,
+        height: u32,
+    },
 }
 
-/// アーカイブフォーマット別の内部バックエンド
-type LopdfFallback = Option<(Box<lopdf::Document>, Vec<pdf::PdfPageImageInfo>)>;
+impl LopdfFallbackError {
+    fn from_core_error(err: &CoreError) -> Option<Self> {
+        match err {
+            CoreError::ZipBombDetected {
+                entry_name,
+                max_size,
+            } => Some(Self::ZipBombDetected {
+                entry_name: entry_name.clone(),
+                max_size: *max_size,
+            }),
+            CoreError::ImageDimensionTooLarge {
+                actual_width,
+                actual_height,
+                max_dimension,
+            } => Some(Self::ImageDimensionTooLarge {
+                actual_width: *actual_width,
+                actual_height: *actual_height,
+                max_dimension: *max_dimension,
+            }),
+            CoreError::ImagePixelsTooLarge { width, height } => Some(Self::ImagePixelsTooLarge {
+                width: *width,
+                height: *height,
+            }),
+            _ => None,
+        }
+    }
+
+    fn to_core_error(&self) -> CoreError {
+        match self {
+            Self::ZipBombDetected {
+                entry_name,
+                max_size,
+            } => CoreError::ZipBombDetected {
+                entry_name: entry_name.clone(),
+                max_size: *max_size,
+            },
+            Self::ImageDimensionTooLarge {
+                actual_width,
+                actual_height,
+                max_dimension,
+            } => CoreError::ImageDimensionTooLarge {
+                actual_width: *actual_width,
+                actual_height: *actual_height,
+                max_dimension: *max_dimension,
+            },
+            Self::ImagePixelsTooLarge { width, height } => CoreError::ImagePixelsTooLarge {
+                width: *width,
+                height: *height,
+            },
+        }
+    }
+}
+
+enum LopdfFallback {
+    Loaded(Box<lopdf::Document>, Vec<pdf::PdfPageImageInfo>),
+    SecurityError(LopdfFallbackError),
+    Unavailable,
+}
 
 enum ArchiveBackend {
     Zip {
@@ -548,102 +329,8 @@ pub struct MangaArchive {
     cover_served_signal: (Mutex<bool>, Condvar),
 }
 
-/// `decode_page_timed` が返す処理時間の内訳と画像形式ラベル。
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PageDecodeTiming {
-    /// アーカイブから画像バイト列を取り出すのにかかった時間（ミリ秒）
-    pub extract_ms: f64,
-    /// 画像バイト列のデコードにかかった時間（ミリ秒）
-    pub decode_ms: f64,
-    /// 推定された画像形式ラベル（`"jpg"` / `"png"` / `"webp_vp8"` / `"webp_vp8l"` / `"pdf"` 等）
-    pub img_fmt: &'static str,
-    /// WebP デコードに使用されたバックエンド（`"wpd"` / `"fallback"`、非 WebP 時は `None`）
-    pub webp_decoder: Option<&'static str>,
-}
-
-fn detect_webp_subformat_label(bytes: &[u8]) -> &'static str {
-    // RIFF(4) + size(4) + WEBP(4) 以降にチャンクが続く
-    let mut offset = 12usize;
-    let mut steps = 0usize;
-    while offset + 8 <= bytes.len() && steps < 16 {
-        let fourcc = &bytes[offset..offset + 4];
-        let payload_len = u32::from_le_bytes([
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-        ]) as usize;
-        match fourcc {
-            b"VP8 " => return "webp_vp8",
-            b"VP8L" => return "webp_vp8l",
-            b"ANMF" => return "webp_anim",
-            _ => {
-                // RIFF チャンクは奇数バイト長の末尾に 1 バイトのパディングを持つ
-                let padded = payload_len.saturating_add(payload_len & 1);
-                match offset.checked_add(8).and_then(|o| o.checked_add(padded)) {
-                    Some(next) if next > offset => offset = next,
-                    _ => break,
-                }
-            }
-        }
-        steps += 1;
-    }
-    "webp"
-}
-
-fn detect_image_format_label(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "jpg"
-    } else if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
-        "png"
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        detect_webp_subformat_label(bytes)
-    } else if bytes.starts_with(b"GIF8") {
-        "gif"
-    } else if bytes.starts_with(b"BM") {
-        "bmp"
-    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        match &bytes[8..12] {
-            b"avif" | b"avis" => "avif",
-            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" => "heif",
-            _ => "other",
-        }
-    } else {
-        "other"
-    }
-}
-
-fn decode_bytes_with_timing(
-    bytes: &[u8],
-    timing: Option<&mut PageDecodeTiming>,
-    extract_start: Option<std::time::Instant>,
-) -> CoreResult<(DynamicImage, bool)> {
-    let is_animated = animated::detect_animated_image_format(bytes).is_some();
-    let (extract_ms, img_fmt, dec_start) = match timing {
-        Some(_) => {
-            let now = std::time::Instant::now();
-            let ex = extract_start
-                .map(|t0| now.duration_since(t0).as_secs_f64() * 1000.0)
-                .unwrap_or(0.0);
-            (ex, detect_image_format_label(bytes), Some(now))
-        }
-        None => (0.0, "", None),
-    };
-    let mut webp_decoder = None;
-    let img = MangaArchive::decode_image_bytes_checked_with_webp_decoder(
-        bytes,
-        timing.as_ref().map(|_| &mut webp_decoder),
-    )?;
-    if let (Some(t), Some(t_dec)) = (timing, dec_start) {
-        t.extract_ms = extract_ms;
-        t.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-        t.img_fmt = img_fmt;
-        t.webp_decoder = webp_decoder;
-    }
-    Ok((img, is_animated))
-}
-
 impl MangaArchive {
+    // 以下のバリアントは LopdfFallbackError と同期を保つこと
     fn is_pdf_security_error(err: &CoreError) -> bool {
         matches!(
             err,
@@ -666,17 +353,25 @@ impl MangaArchive {
             .map_err(|_| CoreError::Io(std::io::Error::other("Failed to lock lopdf fallback")))?;
         if guard.is_none() {
             let loaded = match pdf::open_pdf_archive(path.to_path_buf(), mmap) {
-                Ok((doc, pages, _entries)) => Some((Box::new(doc), pages)),
+                Ok((doc, pages, _entries)) => LopdfFallback::Loaded(Box::new(doc), pages),
                 Err(e) if Self::is_pdf_security_error(&e) => {
-                    *guard = Some(None);
+                    if let Some(sec_err) = LopdfFallbackError::from_core_error(&e) {
+                        *guard = Some(LopdfFallback::SecurityError(sec_err));
+                    } else {
+                        *guard = Some(LopdfFallback::Unavailable);
+                    }
                     return Err(e);
                 }
-                Err(_) => None,
+                Err(_) => LopdfFallback::Unavailable,
             };
             *guard = Some(loaded);
         }
-        let Some((doc, pages)) = guard.as_ref().and_then(|o| o.as_ref()) else {
-            return Err(CoreError::NoValidImages(path.to_path_buf()));
+        let (doc, pages) = match guard.as_ref() {
+            Some(LopdfFallback::Loaded(doc, pages)) => (doc, pages),
+            Some(LopdfFallback::SecurityError(sec_err)) => return Err(sec_err.to_core_error()),
+            Some(LopdfFallback::Unavailable) | None => {
+                return Err(CoreError::NoValidImages(path.to_path_buf()));
+            }
         };
         // ページ数不一致（途中に画像なしページが含まれる等）ではインデックスずれによる誤ページ返却を防止
         if pages.len() != expected_page_count {
@@ -687,6 +382,7 @@ impl MangaArchive {
             .ok_or_else(|| CoreError::NoValidImages(path.to_path_buf()))?;
         f(doc, page_info)
     }
+
     /// アーカイブファイルを開き、有効な画像エントリを収集する
     pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
         let path = path.as_ref().to_path_buf();
@@ -1191,18 +887,7 @@ impl MangaArchive {
                     });
                 }
                 if let Some(full_slice) = zip::stored_entry_slice(mmap, cached.loc) {
-                    return Ok(match range {
-                        Some(spec) => match resolve_byte_range(spec, cached.loc.uncompressed_size) {
-                            Some((start, end)) => MediaRangeResult::partial(
-                                full_slice[start as usize..=end as usize].to_vec(),
-                                cached.loc.uncompressed_size,
-                                start,
-                                end,
-                            ),
-                            None => MediaRangeResult::unsatisfiable(cached.loc.uncompressed_size),
-                        },
-                        None => MediaRangeResult::full(full_slice.to_vec()),
-                    });
+                    return Ok(MediaRangeResult::from_slice_range(full_slice, range));
                 }
                 if let Some((start, end)) = cached.deflated_span {
                     let bytes = decompress_deflated_checked(
@@ -1236,19 +921,7 @@ impl MangaArchive {
             }
             ArchiveBackend::SevenZ(state) => {
                 let arc_bytes = state.extract_page_bytes_arc(page_index, &entry.name)?;
-                let total_size = arc_bytes.len() as u64;
-                Ok(match range {
-                    Some(spec) => match resolve_byte_range(spec, total_size) {
-                        Some((start, end)) => MediaRangeResult::partial(
-                            arc_bytes[start as usize..=end as usize].to_vec(),
-                            total_size,
-                            start,
-                            end,
-                        ),
-                        None => MediaRangeResult::unsatisfiable(total_size),
-                    },
-                    None => MediaRangeResult::full(arc_bytes.as_ref().clone()),
-                })
+                Ok(MediaRangeResult::from_slice_range(arc_bytes.as_ref(), range))
             }
         }
     }
@@ -1541,266 +1214,10 @@ impl MangaArchive {
         }
     }
 
-    /// 画像寸法と総ピクセル数が安全上限以内か検証する
-    pub fn validate_image_dimensions(width: u32, height: u32) -> CoreResult<()> {
-        if width == 0 || height == 0 {
-            return Err(CoreError::ImageDimensionTooLarge {
-                actual_width: width,
-                actual_height: height,
-                max_dimension: MAX_IMAGE_DIMENSION,
-            });
-        }
-        if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
-            return Err(CoreError::ImageDimensionTooLarge {
-                actual_width: width,
-                actual_height: height,
-                max_dimension: MAX_IMAGE_DIMENSION,
-            });
-        }
-        let pixels = (width as u64).saturating_mul(height as u64);
-        if pixels > MAX_IMAGE_PIXELS {
-            return Err(CoreError::ImagePixelsTooLarge { width, height });
-        }
-        Ok(())
-    }
-
-    fn decode_webp_with_wpd(bytes: &[u8]) -> CoreResult<Option<DynamicImage>> {
-        let mut decoder = wpd::api::Decoder::new();
-        let frame_size_limit = u32::try_from(MAX_IMAGE_PIXELS).unwrap_or(u32::MAX);
-        if decoder
-            .set_options(wpd::api::Options {
-                // リーダー側で複数ワーカースレッドが並列デコードするため、
-                // 1ページデコード内の過剰なスレッド生成・オーバーサブスクライブを防ぐ
-                n_threads: 1,
-                frame_size_limit,
-                ..wpd::api::Options::default()
-            })
-            .is_err()
-        {
-            return Ok(None);
-        }
-        match decoder.open_borrowed(bytes) {
-            Ok(()) => {}
-            Err(wpd::api::Error::TooLarge) => {
-                // wpd は VP8X の 16384px 超過時に寸法を返さず Error::TooLarge を返すため、
-                // 既存の ImageDimensionTooLarge エラー型と実寸法を保持する
-                if bytes.len() >= 30
-                    && &bytes[12..16] == b"VP8X"
-                    && u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) == 10
-                {
-                    let w = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) + 1;
-                    let h = u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) + 1;
-                    Self::validate_image_dimensions(w, h)?;
-                }
-                return Err(CoreError::Image(image::ImageError::Limits(
-                    image::error::LimitError::from_kind(
-                        image::error::LimitErrorKind::DimensionError,
-                    ),
-                )));
-            }
-            Err(wpd::api::Error::NoMemory) => {
-                return Err(CoreError::ArchiveMemoryLimitExceeded(
-                    "wpd failed to allocate memory while opening WebP header".to_string(),
-                ));
-            }
-            Err(_) => return Ok(None),
-        }
-
-        let Ok(info) = decoder.info() else {
-            return Ok(None);
-        };
-        if info.width <= 0 || info.height <= 0 {
-            return Err(CoreError::ImageDimensionTooLarge {
-                actual_width: info.width.max(0) as u32,
-                actual_height: info.height.max(0) as u32,
-                max_dimension: MAX_IMAGE_DIMENSION,
-            });
-        }
-        let width = info.width as u32;
-        let height = info.height as u32;
-        Self::validate_image_dimensions(width, height)?;
-
-        // 不透明な非可逆 WebP 静止画（VP8）のみ RGB（3ch）で出力し、後段 Mitchell リサイズ時の
-        // alpha_buffer 確保・4ch 処理を省く。
-        // - VP8L（ロスレス）は wpd の next_frame_into が RGBA/BGRA 専用であり、next_frame(Rgb) では
-        //   内部 ARGB（4 B/px）+ output（3 B/px）+ rgb（3 B/px）= 10 B/px とコピー負荷が悪化するため、
-        //   4 B/px 直接デコード経路（next_frame_into）を維持する。
-        // - 透過またはアニメーション WebP は安全側で RGBA（4ch）を維持する。
-        let use_rgb =
-            !info.is_animation && !info.has_alpha && info.coding == wpd::api::Coding::Lossy;
-        if use_rgb {
-            if decoder.set_format(wpd::api::Format::Rgb).is_err() {
-                return Ok(None);
-            }
-            let row_bytes = (width as usize)
-                .checked_mul(3)
-                .ok_or(CoreError::ImagePixelsTooLarge { width, height })?;
-            let total_bytes = row_bytes
-                .checked_mul(height as usize)
-                .ok_or(CoreError::ImagePixelsTooLarge { width, height })?;
-
-            let rgb = {
-                let pic = match decoder.next_frame() {
-                    Ok(Some(pic)) => pic,
-                    Ok(None) => return Ok(None),
-                    Err(wpd::api::Error::TooLarge) => {
-                        Self::validate_image_dimensions(width, height)?;
-                        return Err(CoreError::ImagePixelsTooLarge { width, height });
-                    }
-                    Err(wpd::api::Error::NoMemory) => {
-                        return Err(CoreError::ArchiveMemoryLimitExceeded(format!(
-                            "wpd failed to allocate memory while decoding WebP ({width}x{height})"
-                        )));
-                    }
-                    Err(_) => return Ok(None),
-                };
-                if pic.width() != width as i32
-                    || pic.height() != height as i32
-                    || pic.format() != wpd::api::Format::Rgb
-                    || pic.planes() != 1
-                    || pic.rows(0) != info.height
-                    || pic.has_alpha()
-                {
-                    return Ok(None);
-                }
-
-                let mut rgb = Vec::new();
-                rgb.try_reserve_exact(total_bytes).map_err(|e| {
-                    CoreError::ArchiveMemoryLimitExceeded(format!(
-                        "WebP デコードバッファの確保に失敗しました ({width}x{height}): {e}"
-                    ))
-                })?;
-                for y in 0..info.height {
-                    let row = pic.row(0, y);
-                    let Some(src) = row.get(..row_bytes) else {
-                        return Ok(None);
-                    };
-                    rgb.extend_from_slice(src);
-                }
-                rgb
-            };
-            drop(decoder);
-
-            return Ok(image::RgbImage::from_raw(width, height, rgb).map(DynamicImage::ImageRgb8));
-        }
-
-        if decoder.set_format(wpd::api::Format::Rgba).is_err() {
-            return Ok(None);
-        }
-        let row_bytes = (width as usize)
-            .checked_mul(4)
-            .ok_or(CoreError::ImagePixelsTooLarge { width, height })?;
-        let total_bytes = row_bytes
-            .checked_mul(height as usize)
-            .ok_or(CoreError::ImagePixelsTooLarge { width, height })?;
-
-        let mut rgba = Vec::new();
-        rgba.try_reserve_exact(total_bytes).map_err(|e| {
-            CoreError::ArchiveMemoryLimitExceeded(format!(
-                "WebP デコードバッファの確保に失敗しました ({width}x{height}): {e}"
-            ))
-        })?;
-        rgba.resize(total_bytes, 0);
-
-        let (pic_w, pic_h) = match decoder.next_frame_into(&mut rgba, row_bytes) {
-            Ok(Some(pic)) => (pic.width(), pic.height()),
-            Ok(None) => return Ok(None),
-            Err(wpd::api::Error::TooLarge) => {
-                Self::validate_image_dimensions(width, height)?;
-                return Err(CoreError::ImagePixelsTooLarge { width, height });
-            }
-            Err(wpd::api::Error::NoMemory) => {
-                return Err(CoreError::ArchiveMemoryLimitExceeded(format!(
-                    "wpd failed to allocate memory while decoding WebP ({width}x{height})"
-                )));
-            }
-            Err(_) => return Ok(None),
-        };
-        drop(decoder);
-
-        if pic_w != width as i32 || pic_h != height as i32 {
-            return Ok(None);
-        }
-
-        Ok(image::RgbaImage::from_raw(width, height, rgba).map(DynamicImage::ImageRgba8))
-    }
-
-    pub(crate) fn decode_image_bytes_checked(bytes: &[u8]) -> CoreResult<DynamicImage> {
-        Self::decode_image_bytes_checked_with_webp_decoder(bytes, None)
-    }
-
-    fn decode_image_bytes_checked_with_webp_decoder(
-        bytes: &[u8],
-        webp_decoder: Option<&mut Option<&'static str>>,
-    ) -> CoreResult<DynamicImage> {
-        // WebP は高速な wpd でデコードを試みる（非対応/軽微な構文逸脱のみ image クレートへフォールバック）
-        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            if let Some(img) = Self::decode_webp_with_wpd(bytes)? {
-                if let Some(slot) = webp_decoder {
-                    *slot = Some("wpd");
-                }
-                return Ok(img);
-            }
-            if let Some(slot) = webp_decoder {
-                *slot = Some("fallback");
-            }
-        }
-
-        // JPEG は高速な zune-jpeg で 1 パスヘッダ検証＋デコードを試みる
-        if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-            let options = zune_jpeg::zune_core::options::DecoderOptions::default()
-                .set_max_width(MAX_IMAGE_DIMENSION as usize)
-                .set_max_height(MAX_IMAGE_DIMENSION as usize);
-            let mut decoder =
-                zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), options);
-            if decoder.decode_headers().is_ok() {
-                if let Some((w, h)) = decoder.dimensions() {
-                    Self::validate_image_dimensions(w as u32, h as u32)?;
-                    if let Ok(pixels) = decoder.decode() {
-                        let expected_pixels = w.saturating_mul(h);
-                        let cs = decoder.output_colorspace();
-                        match cs {
-                            Some(zune_jpeg::zune_core::colorspace::ColorSpace::RGB)
-                                if pixels.len() == expected_pixels.saturating_mul(3) =>
-                            {
-                                if let Some(buf) =
-                                    image::RgbImage::from_raw(w as u32, h as u32, pixels)
-                                {
-                                    return Ok(DynamicImage::ImageRgb8(buf));
-                                }
-                            }
-                            Some(zune_jpeg::zune_core::colorspace::ColorSpace::Luma)
-                                if pixels.len() == expected_pixels =>
-                            {
-                                if let Some(buf) =
-                                    image::GrayImage::from_raw(w as u32, h as u32, pixels)
-                                {
-                                    return Ok(DynamicImage::ImageLuma8(buf));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-        reader.limits(build_image_decode_limits());
-        let decoder = reader.into_decoder()?;
-        let (w, h) = decoder.dimensions();
-        Self::validate_image_dimensions(w, h)?;
-        let img = DynamicImage::from_decoder(decoder)?;
-        let (width, height) = img.dimensions();
-        Self::validate_image_dimensions(width, height)?;
-
-        Ok(img)
-    }
-
     /// 指定されたページをデコードして DynamicImage を生成する（セキュリティ検証付き）
     /// Stored / Deflated ZIP エントリはキャッシュ済みの配置情報でロックフリー展開・デコードし、
     /// 7z は `Arc<Vec<u8>>` からコピーゼロで、PDF は PNG 往復なしで直接デコードする。
-    pub fn decode_page(&self, page_index: usize) -> CoreResult<DynamicImage> {
+    pub fn decode_page(&self, page_index: usize) -> CoreResult<image::DynamicImage> {
         let (img, _) = self.decode_page_inner(page_index, None)?;
         Ok(img)
     }
@@ -1809,7 +1226,7 @@ impl MangaArchive {
     pub fn decode_page_with_animation_flag(
         &self,
         page_index: usize,
-    ) -> CoreResult<(DynamicImage, bool)> {
+    ) -> CoreResult<(image::DynamicImage, bool)> {
         self.decode_page_inner(page_index, None)
     }
 
@@ -1817,7 +1234,7 @@ impl MangaArchive {
     pub fn decode_page_timed(
         &self,
         page_index: usize,
-    ) -> CoreResult<(DynamicImage, PageDecodeTiming)> {
+    ) -> CoreResult<(image::DynamicImage, PageDecodeTiming)> {
         let mut timing = PageDecodeTiming::default();
         let (img, _) = self.decode_page_inner(page_index, Some(&mut timing))?;
         Ok((img, timing))
@@ -1827,7 +1244,7 @@ impl MangaArchive {
     pub fn decode_page_timed_with_animation_flag(
         &self,
         page_index: usize,
-    ) -> CoreResult<(DynamicImage, PageDecodeTiming, bool)> {
+    ) -> CoreResult<(image::DynamicImage, PageDecodeTiming, bool)> {
         let mut timing = PageDecodeTiming::default();
         let (img, is_animated) = self.decode_page_inner(page_index, Some(&mut timing))?;
         Ok((img, timing, is_animated))
@@ -1837,7 +1254,7 @@ impl MangaArchive {
         &self,
         page_index: usize,
         mut timing: Option<&mut PageDecodeTiming>,
-    ) -> CoreResult<(DynamicImage, bool)> {
+    ) -> CoreResult<(image::DynamicImage, bool)> {
         let extract_start = timing.as_ref().map(|_| std::time::Instant::now());
         let prefetched_arc = self.prefetched_page.lock().ok().and_then(|guard| {
             guard
@@ -2089,356 +1506,6 @@ impl MangaArchive {
         zip::extract_first_zip_video_fast(path)
     }
 
-    /// 生画像バイト列から JPEG サムネイルと 64-bit dHash を一括生成する（JPEG 再デコード回避）
-    pub fn encode_raw_bytes_to_jpeg_with_dhash(
-        raw_bytes: Vec<u8>,
-        max_width: u32,
-        max_height: u32,
-    ) -> CoreResult<(Vec<u8>, Option<u64>)> {
-        let reader = image::ImageReader::new(Cursor::new(&raw_bytes)).with_guessed_format()?;
-        let format = reader.format();
-
-        let (width, height) = reader.into_dimensions()?;
-        Self::validate_image_dimensions(width, height)?;
-        if format == Some(ImageFormat::Jpeg) && height <= max_height {
-            if let Ok((rgb, _, _)) = Self::decode_to_rgb8(&raw_bytes, format) {
-                let dhash = Self::compute_dhash_from_rgb8(&rgb, width, height);
-                return Ok((raw_bytes, dhash));
-            }
-        }
-
-        let (rgb_bytes, src_w, src_h) = Self::decode_to_rgb8(&raw_bytes, format)?;
-        Self::resize_rgb8_to_jpeg_and_dhash(&rgb_bytes, src_w, src_h, max_width, max_height)
-    }
-
-    /// 生画像バイト列から JPEG サムネイルを生成する共通ヘルパー
-    pub fn encode_raw_bytes_to_jpeg(
-        raw_bytes: Vec<u8>,
-        max_width: u32,
-        max_height: u32,
-    ) -> CoreResult<Vec<u8>> {
-        let (jpeg, _) = Self::encode_raw_bytes_to_jpeg_with_dhash(raw_bytes, max_width, max_height)?;
-        Ok(jpeg)
-    }
-
-    /// 任意の画像バイト列を3チャンネル RGB8 バッファへ高速デコードする
-    fn decode_to_rgb8(
-        raw_bytes: &[u8],
-        format: Option<ImageFormat>,
-    ) -> CoreResult<(Vec<u8>, u32, u32)> {
-        if format == Some(ImageFormat::Jpeg) || raw_bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-            let options = zune_jpeg::zune_core::options::DecoderOptions::default()
-                .set_max_width(MAX_IMAGE_DIMENSION as usize)
-                .set_max_height(MAX_IMAGE_DIMENSION as usize);
-            let mut decoder =
-                zune_jpeg::JpegDecoder::new_with_options(Cursor::new(raw_bytes), options);
-            if decoder.decode_headers().is_ok() {
-                if let Some((w, h)) = decoder.dimensions() {
-                    Self::validate_image_dimensions(w as u32, h as u32)?;
-                    if let Ok(pixels) = decoder.decode() {
-                        let src_w = w as u32;
-                        let src_h = h as u32;
-                        let expected_rgb_len = w.saturating_mul(h).saturating_mul(3);
-                        if pixels.len() == expected_rgb_len {
-                            return Ok((pixels, src_w, src_h));
-                        } else if pixels.len() == w.saturating_mul(h) {
-                            let mut rgb = Vec::with_capacity(expected_rgb_len);
-                            for g in pixels {
-                                rgb.extend_from_slice(&[g, g, g]);
-                            }
-                            return Ok((rgb, src_w, src_h));
-                        }
-                    }
-                }
-            }
-        }
-
-        let dim_reader = image::ImageReader::new(Cursor::new(raw_bytes)).with_guessed_format()?;
-        let (w, h) = dim_reader.into_dimensions()?;
-        Self::validate_image_dimensions(w, h)?;
-
-        let mut reader = image::ImageReader::new(Cursor::new(raw_bytes)).with_guessed_format()?;
-        reader.limits(build_image_decode_limits());
-        let img = reader.decode()?;
-        let (src_w, src_h) = img.dimensions();
-        Self::validate_image_dimensions(src_w, src_h)?;
-        let rgb_raw = Self::flatten_image_to_rgb8_on_white(img);
-        Ok((rgb_raw, src_w, src_h))
-    }
-
-    /// 透過チャンネル付き画像を白背景 (255, 255, 255) へアルファ合成した RGB8 バイト列へ変換する (MV-073)
-    fn flatten_image_to_rgb8_on_white(img: image::DynamicImage) -> Vec<u8> {
-        if !img.color().has_alpha() {
-            return img.into_rgb8().into_raw();
-        }
-        let rgba = img.into_rgba8();
-        let (w, h) = rgba.dimensions();
-        let mut rgb = Vec::with_capacity((w as usize).saturating_mul(h as usize).saturating_mul(3));
-        for px in rgba.pixels() {
-            let [r, g, b, a] = px.0;
-            if a == 255 {
-                rgb.extend_from_slice(&[r, g, b]);
-            } else if a == 0 {
-                rgb.extend_from_slice(&[255, 255, 255]);
-            } else {
-                let alpha = a as u16;
-                let inv = 255u16 - alpha;
-                rgb.push(((r as u16 * alpha + 255 * inv) / 255) as u8);
-                rgb.push(((g as u16 * alpha + 255 * inv) / 255) as u8);
-                rgb.push(((b as u16 * alpha + 255 * inv) / 255) as u8);
-            }
-        }
-        rgb
-    }
-
-    /// 高速サムネイル生成
-    pub fn generate_fast_thumbnail(
-        path: impl AsRef<Path>,
-        max_width: u32,
-        max_height: u32,
-    ) -> CoreResult<Vec<u8>> {
-        let raw_bytes = Self::extract_first_image_fast(path)?;
-        Self::encode_raw_bytes_to_jpeg(raw_bytes, max_width, max_height)
-    }
-
-    /// アーカイブを走査し、ページ数・メディア種別判定・先頭画像サムネイル生成を行う
-    pub fn inspect_and_generate_fast_thumbnail(
-        path: impl AsRef<Path>,
-        max_width: u32,
-        max_height: u32,
-    ) -> CoreResult<FastInspectResult> {
-        let path = path.as_ref();
-        let format = SupportedFormat::from_path(path);
-        if path.extension().is_some() && format.is_none() {
-            return Err(CoreError::UnsupportedFormat(path.to_path_buf()));
-        }
-        if format == Some(SupportedFormat::Pdf) {
-            let (extracted, page_count) =
-                pdf::extract_pdf_first_image_and_count_for_thumbnail(path)?;
-            let (thumb, cover_dhash) = match extracted {
-                pdf::PdfExtractedImage::EncodedBytes(raw_bytes) => {
-                    Self::encode_raw_bytes_to_jpeg_with_dhash(raw_bytes, max_width, max_height)?
-                }
-                pdf::PdfExtractedImage::Decoded(img) => {
-                    let (src_w, src_h) = img.dimensions();
-                    Self::validate_image_dimensions(src_w, src_h)?;
-                    let rgb = Self::flatten_image_to_rgb8_on_white(img);
-                    Self::resize_rgb8_to_jpeg_and_dhash(
-                        &rgb,
-                        src_w,
-                        src_h,
-                        max_width,
-                        max_height,
-                    )?
-                }
-            };
-            return Ok(FastInspectResult {
-                thumbnail_bytes: Some(thumb),
-                page_count,
-                media_type: MediaType::Image,
-                cover_dhash,
-            });
-        }
-        if format.is_some_and(SupportedFormat::is_single_video) {
-            return single_video::extract_single_video_thumbnail_fast(path, max_width, max_height);
-        }
-        if matches!(format, Some(SupportedFormat::SevenZ | SupportedFormat::Cb7)) {
-            return sevenz::inspect_sevenz_and_generate_fast_thumbnail(path, max_width, max_height);
-        }
-
-        zip::inspect_zip_and_generate_fast_thumbnail(path, max_width, max_height)
-    }
-
-    /// 単体動画ファイルから高速サムネイル生成
-    pub fn extract_single_video_thumbnail_fast(
-        path: impl AsRef<Path>,
-        max_width: u32,
-        max_height: u32,
-    ) -> CoreResult<FastInspectResult> {
-        single_video::extract_single_video_thumbnail_fast(path, max_width, max_height)
-    }
-
-    /// 指定ページのサムネイル生成
-    pub fn generate_page_thumbnail(
-        &self,
-        page_index: usize,
-        max_width: u32,
-        max_height: u32,
-    ) -> CoreResult<Vec<u8>> {
-        let entry = self
-            .entries
-            .get(page_index)
-            .ok_or_else(|| CoreError::NoValidImages(self.path.clone()))?;
-        let raw_bytes = self.extract_page_bytes(page_index)?;
-        if is_video_entry(&entry.name) {
-            crate::video::extract_video_thumbnail_bytes(&raw_bytes, max_width, max_height)
-        } else {
-            Self::encode_raw_bytes_to_jpeg(raw_bytes, max_width, max_height)
-        }
-    }
-
-    /// 表紙画像（先頭ページ）から高速にサムネイルを生成する
-    pub fn generate_thumbnail(&self, max_width: u32, max_height: u32) -> CoreResult<Vec<u8>> {
-        self.generate_page_thumbnail(0, max_width, max_height)
-    }
-
-    /// RGB8 バイト列をスレッドローカル Resizer（Bilinear）で高速縮小し、直接 JPEG エンコードと dHash 算出を行う
-    pub(crate) fn resize_rgb8_to_jpeg_and_dhash(
-        src_rgb: &[u8],
-        src_w: u32,
-        src_h: u32,
-        max_width: u32,
-        max_height: u32,
-    ) -> CoreResult<(Vec<u8>, Option<u64>)> {
-        if src_w == 0 || src_h == 0 || max_width == 0 || max_height == 0 {
-            return Err(CoreError::NoValidImages(PathBuf::from("Zero dimension image")));
-        }
-        // 縦サイズ（max_height）を基準にアスペクト比を維持して縮小する（拡大はしない）
-        let ratio = (max_height as f64 / src_h as f64).min(1.0);
-        let dst_w = ((src_w as f64 * ratio).round() as u32).max(1);
-        let dst_h = ((src_h as f64 * ratio).round() as u32).max(1);
-
-        let (resized_buf, owned_buf);
-        if dst_w == src_w && dst_h == src_h {
-            resized_buf = src_rgb;
-        } else {
-            let resize_opts =
-                ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
-            let src_image = ImageRef::new(src_w, src_h, src_rgb, PixelType::U8x3).map_err(|e| {
-                CoreError::Image(image::ImageError::Parameter(
-                    image::error::ParameterError::from_kind(
-                        image::error::ParameterErrorKind::Generic(e.to_string()),
-                    ),
-                ))
-            })?;
-            let mut dst_image =
-                fast_image_resize::images::Image::new(dst_w, dst_h, PixelType::U8x3);
-
-            THUMB_RESIZER
-                .with(|resizer_cell| {
-                    resizer_cell
-                        .borrow_mut()
-                        .resize(&src_image, &mut dst_image, Some(&resize_opts))
-                })
-                .map_err(|e| {
-                    CoreError::Image(image::ImageError::Parameter(
-                        image::error::ParameterError::from_kind(
-                            image::error::ParameterErrorKind::Generic(e.to_string()),
-                        ),
-                    ))
-                })?;
-            owned_buf = dst_image.into_vec();
-            resized_buf = &owned_buf;
-        }
-
-        let dhash = Self::compute_dhash_from_rgb8(resized_buf, dst_w, dst_h);
-
-        let mut output_bytes = Vec::with_capacity(16 * 1024);
-        let mut encoder =
-            JpegEncoder::new_with_quality(&mut output_bytes, THUMBNAIL_JPEG_QUALITY);
-        encoder.encode(
-            resized_buf,
-            dst_w,
-            dst_h,
-            ExtendedColorType::Rgb8,
-        )?;
-
-        Ok((output_bytes, dhash))
-    }
-
-    /// RGB8 バイト列をスレッドローカル Resizer（Bilinear）で高速縮小し直接 JPEG エンコードする
-    pub(crate) fn resize_rgb8_and_encode_jpeg(
-        src_rgb: &[u8],
-        src_w: u32,
-        src_h: u32,
-        max_width: u32,
-        max_height: u32,
-    ) -> CoreResult<Vec<u8>> {
-        let (jpeg, _) =
-            Self::resize_rgb8_to_jpeg_and_dhash(src_rgb, src_w, src_h, max_width, max_height)?;
-        Ok(jpeg)
-    }
-
-    /// RGB8 バイト列から表紙ビジュアル類似判定用の 64-bit dHash (9x8 水平輝度勾配ハッシュ) を算出する
-    /// 単色・白紙・黒ベタ画像（輝度ダイナミックレンジ 16 未満）は誤検知防止のため None を返す
-    pub fn compute_dhash_from_rgb8(
-        src_rgb: &[u8],
-        src_w: u32,
-        src_h: u32,
-    ) -> Option<u64> {
-        if src_w == 0 || src_h == 0 {
-            return None;
-        }
-        let resize_opts =
-            ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
-        let src_image = ImageRef::new(src_w, src_h, src_rgb, PixelType::U8x3).ok()?;
-        let mut dst_image = fast_image_resize::images::Image::new(9, 8, PixelType::U8x3);
-
-        THUMB_RESIZER
-            .with(|resizer_cell| {
-                resizer_cell
-                    .borrow_mut()
-                    .resize(&src_image, &mut dst_image, Some(&resize_opts))
-            })
-            .ok()?;
-
-        let buf = dst_image.buffer();
-        if buf.len() < 9 * 8 * 3 {
-            return None;
-        }
-
-        let mut luma = [0u8; 72];
-        let mut min_l = 255u8;
-        let mut max_l = 0u8;
-
-        for i in 0..72 {
-            let r = buf[i * 3] as u32;
-            let g = buf[i * 3 + 1] as u32;
-            let b = buf[i * 3 + 2] as u32;
-            let y = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
-            luma[i] = y;
-            if y < min_l {
-                min_l = y;
-            }
-            if y > max_l {
-                max_l = y;
-            }
-        }
-
-        // 単色無地（白紙や黒ベタ等）は誤マッチを防ぐため除外
-        if max_l.saturating_sub(min_l) < 16 {
-            return None;
-        }
-
-        let mut hash = 0u64;
-        for row in 0..8 {
-            for col in 0..8 {
-                let idx = row * 9 + col;
-                if luma[idx] > luma[idx + 1] {
-                    hash |= 1u64 << (row * 8 + col);
-                }
-            }
-        }
-        // 単色無地以外の画像で dHash が 0 になった場合はセンチネル(0)と衝突しないよう 1 へ正規化 (MV-062)
-        Some(if hash == 0 { 1 } else { hash })
-    }
-
-    /// 任意の画像バイト列（JPEG/PNG/WebP等）から 64-bit dHash を算出する
-    pub fn compute_dhash_from_image_bytes(raw_bytes: &[u8]) -> Option<u64> {
-        let reader = image::ImageReader::new(Cursor::new(raw_bytes))
-            .with_guessed_format()
-            .ok()?;
-        let format = reader.format();
-        let (rgb_bytes, w, h) = Self::decode_to_rgb8(raw_bytes, format).ok()?;
-        Self::compute_dhash_from_rgb8(&rgb_bytes, w, h)
-    }
-
-    /// 64-bit dHash をフロントエンド転送用の16桁16進数文字列に変換する
-    #[inline]
-    pub fn format_dhash_hex(hash: u64) -> String {
-        format!("{:016x}", hash)
-    }
-
     /// pixivうごイラの全フレーム画像バイト列を高速一括展開
     pub fn extract_ugoira_frames_bytes(&self) -> CoreResult<Vec<Vec<u8>>> {
         let ugoira = self
@@ -2457,77 +1524,6 @@ impl MangaArchive {
             _ => Err(CoreError::NoValidImages(self.path.clone())),
         }
     }
-}
-
-/// macOS 特有のシステムファイルかどうかを判定
-#[inline]
-pub(crate) fn is_macos_system_entry(path: &str) -> bool {
-    path.starts_with("__MACOSX/")
-        || path.starts_with("__MACOSX\\")
-        || path.contains("/__MACOSX/")
-        || path.contains("\\__MACOSX\\")
-        || path.contains("/._")
-        || path.contains("\\._")
-        || path.starts_with("._")
-}
-
-/// サムネイル生成用の静止画エントリ判定（動画を除外）
-pub(crate) fn is_valid_static_image_entry(path: &str) -> bool {
-    if is_macos_system_entry(path) {
-        return false;
-    }
-    let path_lower = path.to_ascii_lowercase();
-    path_lower.ends_with(".jpg")
-        || path_lower.ends_with(".jpeg")
-        || path_lower.ends_with(".png")
-        || path_lower.ends_with(".webp")
-        || path_lower.ends_with(".bmp")
-        || path_lower.ends_with(".gif")
-}
-
-/// サポート対象の動画エントリかどうかを判定する（WebM, MP4, M4V）
-pub fn is_video_entry(path: &str) -> bool {
-    if is_macos_system_entry(path) {
-        return false;
-    }
-    let path_lower = path.to_ascii_lowercase();
-    path_lower.ends_with(".webm")
-        || path_lower.ends_with(".mp4")
-        || path_lower.ends_with(".m4v")
-}
-
-/// 有効な画像／動画エントリかどうかを判定する
-pub fn is_valid_image_entry(path: &str) -> bool {
-    is_valid_static_image_entry(path) || is_video_entry(path)
-}
-
-/// ZIPエントリパスの正規化
-pub(crate) fn normalize_zip_entry_path(path: &str) -> String {
-    path.replace('\\', "/")
-        .trim_start_matches('/')
-        .to_ascii_lowercase()
-}
-
-/// パーセントエンコードされたURLパスをデコード
-pub(crate) fn percent_decode_path(input: &str) -> String {
-    let raw = input.as_bytes();
-    let mut bytes = Vec::with_capacity(raw.len());
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == b'%' && i + 2 < raw.len() {
-            if let (Some(h), Some(l)) = (
-                (raw[i + 1] as char).to_digit(16),
-                (raw[i + 2] as char).to_digit(16),
-            ) {
-                bytes.push(((h << 4) | l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        bytes.push(raw[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[cfg(test)]

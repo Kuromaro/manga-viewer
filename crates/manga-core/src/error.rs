@@ -110,3 +110,13 @@ pub enum CoreError {
 
 /// `manga-core` で標準的に使用する [`Result`] 型エイリアス
 pub type CoreResult<T> = Result<T, CoreError>;
+
+impl CoreError {
+    /// サイズ上限超過エラー（`ZipBombDetected`）を構築する内部ヘルパー
+    pub(crate) fn zip_bomb(entry_name: impl Into<String>, max_size: u64) -> Self {
+        Self::ZipBombDetected {
+            entry_name: entry_name.into(),
+            max_size,
+        }
+    }
+}

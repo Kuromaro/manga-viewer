@@ -1,18 +1,18 @@
 //! Windows 標準 WinHTTP ヘルパーモジュール（アップデート確認・ダウンロード・ブラウザ起動）。
 
-#[cfg(not(windows))]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::sync::atomic::AtomicBool;
 
 #[cfg(windows)]
 mod win_impl {
-    use std::ffi::{c_void, OsStr};
+    use std::ffi::c_void;
     use std::fs::{self, File};
     use std::io::Write;
-    use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{append_part_suffix, resolve_redirect_url};
 
     use manga_core::{is_trusted_update_url, parse_trusted_https_url};
     use windows::core::PCWSTR;
@@ -50,12 +50,7 @@ mod win_impl {
         }
     }
 
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
+    use crate::platform::windows::to_wide_null;
 
     fn query_status_code(request: *mut c_void) -> Result<u32, String> {
         let mut status: u32 = 0;
@@ -161,6 +156,9 @@ mod win_impl {
         }
 
         let mut current_url = initial_url.to_string();
+        let initial_host = parse_trusted_https_url(initial_url)
+            .ok()
+            .map(|(h, _, _)| h.to_ascii_lowercase());
         let headers_w = if extra_headers.is_empty() {
             None
         } else {
@@ -169,6 +167,9 @@ mod win_impl {
 
         for _ in 0..=MAX_REDIRECTS {
             let (host, port, path) = parse_trusted_https_url(&current_url)?;
+            let is_same_origin = initial_host
+                .as_deref()
+                .is_some_and(|orig| orig == host.to_ascii_lowercase());
             let host_w = to_wide_null(&host);
             let path_w = to_wide_null(&path);
             let verb_w = to_wide_null("GET");
@@ -198,17 +199,23 @@ mod win_impl {
             // リダイレクト先を毎回ホワイトリスト検証するため自動リダイレクトを無効化する
             let disable_feature: u32 = WINHTTP_DISABLE_REDIRECTS;
             unsafe {
-                let _ = WinHttpSetOption(
+                WinHttpSetOption(
                     Some(request.0),
                     WINHTTP_OPTION_DISABLE_FEATURE,
                     Some(std::slice::from_raw_parts(
                         &disable_feature as *const u32 as *const u8,
                         std::mem::size_of::<u32>(),
                     )),
-                );
+                )
+                .map_err(|e| format!("Failed to disable automatic HTTP redirects: {e}"))?;
             }
 
-            let headers_slice = headers_w.as_deref();
+            // 別ホストへのリダイレクト時は追加ヘッダー（将来の認証ヘッダー等）を送らない
+            let headers_slice = if is_same_origin {
+                headers_w.as_deref()
+            } else {
+                None
+            };
             unsafe {
                 WinHttpSendRequest(
                     request.0,
@@ -227,11 +234,7 @@ mod win_impl {
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 let raw_location = query_header_string(request.0, WINHTTP_QUERY_LOCATION, None)
                     .ok_or_else(|| "Redirect response missing Location header".to_string())?;
-                let next_url = if raw_location.starts_with('/') {
-                    format!("https://{host}{raw_location}")
-                } else {
-                    raw_location
-                };
+                let next_url = resolve_redirect_url(&host, &raw_location)?;
                 if !is_trusted_update_url(&next_url) {
                     return Err(format!("Blocked redirect to untrusted URL: {next_url}"));
                 }
@@ -310,7 +313,7 @@ mod win_impl {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create directory: {e}"))?;
         }
-        let part_path = dest_path.with_extension("part");
+        let part_path = append_part_suffix(dest_path);
         let mut file = File::create(&part_path)
             .map_err(|e| format!("Failed to create temp file: {e}"))?;
         let mut downloaded: u64 = 0;
@@ -433,3 +436,69 @@ mod win_impl {
 }
 
 pub use win_impl::{download_to_file, open_https_get, open_url_in_browser, read_response_to_vec};
+
+fn resolve_redirect_url(current_host: &str, raw_location: &str) -> Result<String, String> {
+    if raw_location.starts_with("//") {
+        return Err(format!(
+            "Rejected protocol-relative redirect Location: {raw_location}"
+        ));
+    }
+    if raw_location.starts_with('/') {
+        Ok(format!("https://{current_host}{raw_location}"))
+    } else {
+        Ok(raw_location.to_string())
+    }
+}
+
+fn append_part_suffix(dest_path: &Path) -> PathBuf {
+    let mut os = dest_path.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_redirect_url_rejects_protocol_relative_and_keeps_host() {
+        assert_eq!(
+            resolve_redirect_url("github.com", "/Kuromaro/manga-viewer/releases").unwrap(),
+            "https://github.com/Kuromaro/manga-viewer/releases"
+        );
+        assert!(resolve_redirect_url("github.com", "//evil.example.com/x").is_err());
+        assert_eq!(
+            resolve_redirect_url("github.com", "https://objects.githubusercontent.com/abc").unwrap(),
+            "https://objects.githubusercontent.com/abc"
+        );
+        for bad in [
+            "http://github.com/Kuromaro/manga-viewer/releases/download/v1/a.zip",
+            "javascript:alert(1)",
+            "file:///C:/Windows/System32/cmd.exe",
+            "https://evil.example.com/a.zip",
+            "https://github.com/Kuromaro/manga-viewer-evil/releases/download/v1/a.zip",
+        ] {
+            let resolved = resolve_redirect_url("github.com", bad).unwrap();
+            assert!(
+                !manga_core::is_trusted_update_url(&resolved),
+                "untrusted redirect URL must be rejected: {resolved}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_part_suffix_preserves_original_extension() {
+        assert_eq!(
+            append_part_suffix(Path::new("app.exe")),
+            PathBuf::from("app.exe.part")
+        );
+        assert_eq!(
+            append_part_suffix(Path::new("app.zip")),
+            PathBuf::from("app.zip.part")
+        );
+        assert_ne!(
+            append_part_suffix(Path::new("app.exe")),
+            append_part_suffix(Path::new("app.zip"))
+        );
+    }
+}

@@ -330,8 +330,9 @@ pub fn parse_ugoira_metadata(
             .or_else(|| base_to_index.get(&base_key))
             .copied();
         if let Some(page_index) = resolved_idx {
+            const MAX_UGOIRA_FRAME_DELAY_MS: u64 = 60_000;
             let delay = if rf.delay.is_finite() && rf.delay >= 0.0 {
-                rf.delay.round() as u64
+                (rf.delay.round() as u64).min(MAX_UGOIRA_FRAME_DELAY_MS)
             } else {
                 0
             };
@@ -485,7 +486,8 @@ pub fn extract_first_zip_video_range(
             });
         }
         let data_start_opt = raw_entry.data_start();
-        let is_stored = raw_entry.compression() == CompressionMethod::Stored
+        let is_stored = !raw_entry.encrypted()
+            && raw_entry.compression() == CompressionMethod::Stored
             && raw_entry.compressed_size() == size;
         if is_stored {
             data_start_opt.map(|data_start| ZipEntryLocation {
@@ -748,4 +750,21 @@ pub fn inspect_zip_and_generate_fast_thumbnail(
 ) -> CoreResult<FastInspectResult> {
     let prefetched = prefetch_zip_cover_bytes(path)?;
     decode_prefetched_zip_cover(prefetched, max_width, max_height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ugoira_metadata_clamps_extreme_delay() {
+        let entries = vec![ArchiveImageEntry {
+            name: "000000.jpg".to_string(),
+            zip_index: 0,
+            uncompressed_size: 100,
+        }];
+        let json = br#"{"frames":[{"file":"000000.jpg","delay":1e20}]}"#;
+        let meta = parse_ugoira_metadata(json, &entries).unwrap();
+        assert_eq!(meta.frames[0].delay, 60_000);
+    }
 }

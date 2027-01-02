@@ -17,8 +17,15 @@ use zip::write::{SimpleFileOptions, ZipWriter};
 pub struct TestLibraryEnv {
     pub _temp_dir: TempDir,
     pub manga_dir: PathBuf,
+    pub config_base: PathBuf,
     pub cache_dir: PathBuf,
     pub config_manager: Arc<Mutex<ConfigManager>>,
+}
+
+impl Drop for TestLibraryEnv {
+    fn drop(&mut self) {
+        let _ = manga_core::store::clear_cache_stores(&self.cache_dir);
+    }
 }
 
 impl TestLibraryEnv {
@@ -37,6 +44,7 @@ impl TestLibraryEnv {
         Self {
             _temp_dir: temp_dir,
             manga_dir,
+            config_base,
             cache_dir,
             config_manager: Arc::new(Mutex::new(config_mgr)),
         }
@@ -45,6 +53,24 @@ impl TestLibraryEnv {
     pub fn write_zip_book(&self, file_name: &str, page_count: usize, pattern_id: u8) -> PathBuf {
         let path = self.manga_dir.join(file_name);
         write_test_zip(&path, page_count, pattern_id);
+        path
+    }
+
+    pub fn write_epub_book(&self, file_name: &str) -> PathBuf {
+        let path = self.manga_dir.join(file_name);
+        write_test_epub(&path);
+        path
+    }
+
+    pub fn write_pdf_book(&self, file_name: &str, page_sizes: &[(u32, u32)]) -> PathBuf {
+        let path = self.manga_dir.join(file_name);
+        write_test_pdf(&path, page_sizes);
+        path
+    }
+
+    pub fn write_ugoira_book(&self, file_name: &str, frame_count: usize) -> PathBuf {
+        let path = self.manga_dir.join(file_name);
+        write_test_ugoira(&path, frame_count);
         path
     }
 
@@ -64,7 +90,6 @@ pub fn write_test_zip(path: &Path, page_count: usize, pattern_id: u8) {
         // 縦長 (40x60) の簡易 PNG ページを生成
         let mut png_bytes = Vec::new();
         {
-            use std::io::Write as _;
             let mut raw_rgb = vec![0u8; 40 * 60 * 3];
             for y in 0..60usize {
                 for x in 0..40usize {
@@ -79,8 +104,7 @@ pub fn write_test_zip(path: &Path, page_count: usize, pattern_id: u8) {
                     raw_rgb[idx + 2] = 255u8.saturating_sub(v);
                 }
             }
-            // 外部 image クレートを増やさず最小限の無圧縮 PNG を構築する代わりに、
-            // manga-core 経由ではなくテスト用 zlib/CRC で最小 PNG を生成する
+            // 無圧縮 PNG（zlib stored block）をテスト用ヘルパーで直接生成する
             let width: u32 = 40;
             let height: u32 = 60;
             let mut scanlines = Vec::with_capacity((width * 3 + 1) as usize * height as usize);
@@ -119,11 +143,183 @@ pub fn write_test_zip(path: &Path, page_count: usize, pattern_id: u8) {
             write_png_chunk(&mut png_bytes, b"IHDR", &ihdr);
             write_png_chunk(&mut png_bytes, b"IDAT", &zlib);
             write_png_chunk(&mut png_bytes, b"IEND", &[]);
-            let _ = Cursor::new(&mut png_bytes).flush();
         }
         zip.start_file(format!("{:03}.png", i + 1), options).unwrap();
         zip.write_all(&png_bytes).unwrap();
     }
+    zip.finish().unwrap();
+}
+
+fn encode_solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::RgbaImage::from_pixel(width, height, image::Rgba(rgba))
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+fn encode_solid_jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::RgbImage::from_pixel(width, height, image::Rgb(rgb))
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Jpeg)
+        .unwrap();
+    out
+}
+
+/// spine 順がファイル名昇順と逆になる 2 ページ EPUB を生成する
+pub fn write_test_epub(path: &Path) {
+    let file = File::create(path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    zip.start_file("mimetype", stored).unwrap();
+    zip.write_all(b"application/epub+zip").unwrap();
+
+    zip.start_file("META-INF/container.xml", deflated).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+    )
+    .unwrap();
+
+    zip.start_file("OEBPS/content.opf", deflated).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:e2e-test-epub</dc:identifier>
+    <dc:title>E2E Test EPUB</dc:title>
+    <dc:language>ja</dc:language>
+  </metadata>
+  <manifest>
+    <item id="p1" href="z_cover.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p2" href="a_page2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="img1" href="z_cover.png" media-type="image/png"/>
+    <item id="img2" href="a_page2.png" media-type="image/png"/>
+  </manifest>
+  <spine>
+    <itemref idref="p1"/>
+    <itemref idref="p2"/>
+  </spine>
+</package>"#,
+    )
+    .unwrap();
+
+    zip.start_file("OEBPS/z_cover.xhtml", deflated).unwrap();
+    zip.write_all(br#"<html><body><img src="z_cover.png"/></body></html>"#)
+        .unwrap();
+    zip.start_file("OEBPS/a_page2.xhtml", deflated).unwrap();
+    zip.write_all(br#"<html><body><img src="a_page2.png"/></body></html>"#)
+        .unwrap();
+
+    zip.start_file("OEBPS/z_cover.png", stored).unwrap();
+    zip.write_all(&encode_solid_png(40, 60, [220, 80, 60, 255]))
+        .unwrap();
+    zip.start_file("OEBPS/a_page2.png", stored).unwrap();
+    zip.write_all(&encode_solid_png(80, 40, [60, 120, 220, 255]))
+        .unwrap();
+
+    zip.finish().unwrap();
+}
+
+/// 埋め込み JPEG 画像 XObject を持つ最小限の PDF 1.4 を生成する
+pub fn write_test_pdf(path: &Path, page_sizes: &[(u32, u32)]) {
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+
+    let page_count = page_sizes.len();
+    let total_objs = 2 + page_count * 2;
+    let mut offsets = vec![0usize; total_objs + 1];
+
+    // 1: Catalog
+    offsets[1] = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    // 2: Pages
+    offsets[2] = pdf.len();
+    let kids: String = (0..page_count)
+        .map(|i| format!("{} 0 R", 3 + i * 2))
+        .collect::<Vec<_>>()
+        .join(" ");
+    pdf.extend_from_slice(
+        format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n")
+            .as_bytes(),
+    );
+
+    for (i, &(w, h)) in page_sizes.iter().enumerate() {
+        let page_id = 3 + i * 2;
+        let img_id = 4 + i * 2;
+        let jpeg = encode_solid_jpeg(
+            w,
+            h,
+            [
+                ((40 + i * 60) % 256) as u8,
+                120,
+                220usize.saturating_sub(i * 50) as u8,
+            ],
+        );
+
+        offsets[page_id] = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 {img_id} 0 R >> >> /MediaBox [0 0 {w} {h}] >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+
+        offsets[img_id] = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                jpeg.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&jpeg);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", total_objs + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for &offset in offsets.iter().skip(1) {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            total_objs + 1
+        )
+        .as_bytes(),
+    );
+
+    fs::write(path, pdf).unwrap();
+}
+
+/// animation.json と複数 PNG フレームを含むうごイラ ZIP を生成する
+pub fn write_test_ugoira(path: &Path, frame_count: usize) {
+    let file = File::create(path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+
+    let frames_json: Vec<String> = (0..frame_count)
+        .map(|i| format!(r#"{{"file":"{i:02}.png","delay":50}}"#))
+        .collect();
+    let anim_json = format!(r#"{{"frames":[{}]}}"#, frames_json.join(","));
+    zip.start_file("animation.json", stored).unwrap();
+    zip.write_all(anim_json.as_bytes()).unwrap();
+
+    for i in 0..frame_count {
+        let color = [((i * 80) % 255) as u8, 100, 200u8.saturating_sub((i * 50) as u8), 255];
+        zip.start_file(format!("{i:02}.png"), stored).unwrap();
+        zip.write_all(&encode_solid_png(40, 60, color)).unwrap();
+    }
+
     zip.finish().unwrap();
 }
 

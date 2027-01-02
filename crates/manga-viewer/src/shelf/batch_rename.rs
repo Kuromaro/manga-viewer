@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use manga_core::{format_clean_book_base_name, BookNameParser, LibraryManager, MangaBookItem};
 
 use crate::i18n;
-use crate::shelf::dialogs::validate_and_build_new_filename;
+use crate::shelf::naming::{
+    find_matching_bracket_close, normalize_token_key, split_file_name,
+    validate_and_build_new_filename,
+};
 
 static BATCH_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -58,14 +61,6 @@ impl BatchRenamePreview {
     }
 }
 
-/// ファイル名を `(base, ext)` に分割する
-pub fn split_file_name(file_name: &str) -> (&str, &str) {
-    match file_name.rfind('.') {
-        Some(dot) if dot > 0 => (&file_name[..dot], &file_name[dot..]),
-        _ => (file_name, ""),
-    }
-}
-
 /// 選択した全書籍のベース名に共通して出現するトップレベル括弧トークン（`[...]` / `(...)`）を抽出する。
 /// 全角括弧は半角括弧として比較し、表示用の文字列は先頭の書籍から採用する。
 pub fn collect_common_bracket_tokens(books: &[MangaBookItem]) -> Vec<String> {
@@ -100,58 +95,19 @@ pub fn collect_common_bracket_tokens(books: &[MangaBookItem]) -> Vec<String> {
         .collect()
 }
 
-fn normalize_token_key(token: &str) -> String {
-    token
-        .chars()
-        .map(|c| match c {
-            '［' => '[',
-            '］' => ']',
-            '（' => '(',
-            '）' => ')',
-            '\u{3000}' | '\t' => ' ',
-            other => other,
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
 fn extract_bracket_tokens(base: &str) -> Vec<String> {
     let chars: Vec<(usize, char)> = base.char_indices().collect();
     let mut tokens = Vec::new();
     let mut i = 0usize;
 
     while i < chars.len() {
-        let (start_byte, c) = chars[i];
-        let close_pair = match c {
-            '[' | '［' => Some(('[' , ']', '［', '］')),
-            '(' | '（' => Some(('(', ')', '（', '）')),
-            _ => None,
-        };
-        if let Some((o1, c1, o2, c2)) = close_pair {
-            let mut depth = 1usize;
-            let mut j = i + 1;
-            while j < chars.len() {
-                let (_, ch) = chars[j];
-                if ch == o1 || ch == o2 {
-                    depth += 1;
-                } else if ch == c1 || ch == c2 {
-                    depth -= 1;
-                    if depth == 0 {
-                        let (end_byte, end_ch) = chars[j];
-                        let token = &base[start_byte..end_byte + end_ch.len_utf8()];
-                        tokens.push(token.to_string());
-                        break;
-                    }
-                }
-                j += 1;
-            }
-            if depth == 0 {
-                i = j + 1;
-                continue;
-            }
+        if let Some(j) = find_matching_bracket_close(&chars, i) {
+            let (start_byte, _) = chars[i];
+            let (end_byte, end_ch) = chars[j];
+            let token = &base[start_byte..end_byte + end_ch.len_utf8()];
+            tokens.push(token.to_string());
+            i = j + 1;
+            continue;
         }
         i += 1;
     }
@@ -173,40 +129,19 @@ pub fn replace_bracket_token_in_base(base: &str, target_token: &str, replacement
     let mut replaced_any = false;
 
     while i < chars.len() {
-        let (start_byte, c) = chars[i];
-        let close_pair = match c {
-            '[' | '［' => Some(('[', ']', '［', '］')),
-            '(' | '（' => Some(('(', ')', '（', '）')),
-            _ => None,
-        };
-        if let Some((o1, c1, o2, c2)) = close_pair {
-            let mut depth = 1usize;
-            let mut j = i + 1;
-            while j < chars.len() {
-                let (_, ch) = chars[j];
-                if ch == o1 || ch == o2 {
-                    depth += 1;
-                } else if ch == c1 || ch == c2 {
-                    depth -= 1;
-                    if depth == 0 {
-                        let (end_byte, end_ch) = chars[j];
-                        let end_excl = end_byte + end_ch.len_utf8();
-                        let token = &base[start_byte..end_excl];
-                        if normalize_token_key(token) == target_key {
-                            out.push_str(&base[cursor..start_byte]);
-                            out.push_str(replacement);
-                            cursor = end_excl;
-                            replaced_any = true;
-                        }
-                        break;
-                    }
-                }
-                j += 1;
+        if let Some(j) = find_matching_bracket_close(&chars, i) {
+            let (start_byte, _) = chars[i];
+            let (end_byte, end_ch) = chars[j];
+            let end_excl = end_byte + end_ch.len_utf8();
+            let token = &base[start_byte..end_excl];
+            if normalize_token_key(token) == target_key {
+                out.push_str(&base[cursor..start_byte]);
+                out.push_str(replacement);
+                cursor = end_excl;
+                replaced_any = true;
             }
-            if depth == 0 {
-                i = j + 1;
-                continue;
-            }
+            i = j + 1;
+            continue;
         }
         i += 1;
     }
@@ -780,13 +715,8 @@ mod tests {
 
     #[test]
     fn swap_rename_succeeds_via_two_phase_apply() {
-        let dir = std::env::temp_dir().join(format!(
-            "mv_batch_rename_test_{}_{}",
-            std::process::id(),
-            BATCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let cache_dir = dir.join("cache");
         std::fs::create_dir_all(&cache_dir).unwrap();
 
@@ -823,19 +753,12 @@ mod tests {
         assert_eq!(outcome.renamed.len(), 2);
         assert_eq!(std::fs::read(&p_a).unwrap(), b"content-b");
         assert_eq!(std::fs::read(&p_b).unwrap(), b"content-a");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn two_phase_rename_rolls_back_staged_files_when_first_phase_fails() {
-        let dir = std::env::temp_dir().join(format!(
-            "mv_batch_rollback_test_{}_{}",
-            std::process::id(),
-            BATCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let cache_dir = dir.join("cache");
         std::fs::create_dir_all(&cache_dir).unwrap();
 
@@ -874,8 +797,6 @@ mod tests {
         // a.zip は退避された一時名ではなく元の名前・内容のまま残っていること
         assert!(p_a.exists());
         assert_eq!(std::fs::read(&p_a).unwrap(), b"content-a");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1040,5 +961,108 @@ mod tests {
         assert_eq!(store.read_bytes(&new_key_b).unwrap(), vec![1, 2, 3]);
         assert_eq!(store.read_bytes(&new_key_a).unwrap(), vec![4, 5, 6]);
         let _ = manga_core::store::clear_cache_stores(&cache_dir);
+    }
+
+    #[test]
+    fn preview_supports_clean_format_common_token_and_validation_error() {
+        let books = vec![
+            book("[作者A]  テスト　作品  [DL版].zip"),
+            book("[作者A] 別の作品 [DL版].cbz"),
+        ];
+        // CleanFormat
+        let clean = build_batch_rename_preview(
+            &books,
+            &books,
+            BatchRenameMode::CleanFormat,
+            &BatchRenameParams::default(),
+        );
+        assert_eq!(clean.error_count, 0);
+        assert!(clean.rows[0].new_file_name.ends_with(".zip"));
+        assert!(!clean.rows[0].new_file_name.contains("  "));
+
+        // CommonToken（削除）
+        let common = build_batch_rename_preview(
+            &books,
+            &books,
+            BatchRenameMode::CommonToken,
+            &BatchRenameParams {
+                selected_common_token: Some("[DL版]".to_string()),
+                common_token_replacement: String::new(),
+                ..BatchRenameParams::default()
+            },
+        );
+        assert_eq!(common.error_count, 0);
+        assert_eq!(common.changed_count, 2);
+        assert!(!common.rows[0].new_file_name.contains("[DL版]"));
+        assert!(!common.rows[1].new_file_name.contains("[DL版]"));
+
+        // 無効ファイル名バリデーション（予約名 CON）
+        let single = vec![book("ok.zip")];
+        let invalid = build_batch_rename_preview(
+            &single,
+            &single,
+            BatchRenameMode::Replace,
+            &BatchRenameParams {
+                find: "ok".to_string(),
+                replace: "CON".to_string(),
+                ..BatchRenameParams::default()
+            },
+        );
+        assert_eq!(invalid.error_count, 1);
+        assert!(!invalid.can_submit());
+    }
+
+    #[test]
+    fn three_way_cycle_rename_preserves_distinct_files_and_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let p_a = dir.join("a.zip");
+        let p_b = dir.join("b.zip");
+        let p_c = dir.join("c.zip");
+        std::fs::write(&p_a, b"1").unwrap();
+        std::fs::write(&p_b, b"22").unwrap();
+        std::fs::write(&p_c, b"333").unwrap();
+
+        let preview = BatchRenamePreview {
+            rows: vec![
+                BatchRenamePreviewRow {
+                    path: p_a.clone(),
+                    old_file_name: "a.zip".into(),
+                    new_file_name: "b.zip".into(),
+                    extension: ".zip".into(),
+                    changed: true,
+                    error: None,
+                },
+                BatchRenamePreviewRow {
+                    path: p_b.clone(),
+                    old_file_name: "b.zip".into(),
+                    new_file_name: "c.zip".into(),
+                    extension: ".zip".into(),
+                    changed: true,
+                    error: None,
+                },
+                BatchRenamePreviewRow {
+                    path: p_c.clone(),
+                    old_file_name: "c.zip".into(),
+                    new_file_name: "a.zip".into(),
+                    extension: ".zip".into(),
+                    changed: true,
+                    error: None,
+                },
+            ],
+            changed_count: 3,
+            error_count: 0,
+        };
+
+        let outcome = apply_batch_rename(&preview, &cache_dir, &BookNameParser::default());
+        assert!(outcome.failed.is_empty());
+        assert!(outcome.stranded.is_empty());
+        assert_eq!(outcome.renamed.len(), 3);
+        assert_eq!(std::fs::read(&p_a).unwrap(), b"333");
+        assert_eq!(std::fs::read(&p_b).unwrap(), b"1");
+        assert_eq!(std::fs::read(&p_c).unwrap(), b"22");
     }
 }

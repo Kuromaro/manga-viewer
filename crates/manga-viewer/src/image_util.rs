@@ -286,9 +286,60 @@ fn fit_raw_mitchell(
 }
 
 /// `DynamicImage` を GPUI DirectX 11 アトラス用の BGRA `RenderImage` へ変換する。
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn dynamic_image_to_render_image(img: DynamicImage) -> Arc<RenderImage> {
     dynamic_image_to_render_image_fitted(img, None)
+}
+
+fn expand_luma8_to_4ch(raw: Vec<u8>) -> Vec<u8> {
+    let mut out = vec![0u8; raw.len().saturating_mul(4)];
+    let (dst_pixels, _) = out.as_chunks_mut::<4>();
+    for (dst, g) in dst_pixels.iter_mut().zip(raw) {
+        *dst = [g, g, g, 255];
+    }
+    out
+}
+
+fn expand_rgb8_to_4ch(raw: &[u8], bgr_order: bool) -> Vec<u8> {
+    let (src_pixels, _) = raw.as_chunks::<3>();
+    let mut out = vec![0u8; src_pixels.len().saturating_mul(4)];
+    let (dst_pixels, _) = out.as_chunks_mut::<4>();
+    if bgr_order {
+        for (dst, &[r, g, b]) in dst_pixels.iter_mut().zip(src_pixels) {
+            *dst = [b, g, r, 255];
+        }
+    } else {
+        for (dst, &[r, g, b]) in dst_pixels.iter_mut().zip(src_pixels) {
+            *dst = [r, g, b, 255];
+        }
+    }
+    out
+}
+
+fn open_limited_image_reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>, String> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
+    Ok(reader)
+}
+
+fn validate_image_dimensions(w: u32, h: u32) -> Result<(), String> {
+    if w == 0 || h == 0 {
+        return Err("画像寸法が 0 です".to_string());
+    }
+    if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
+        return Err(format!("画像寸法が上限を超えています: {}x{}", w, h));
+    }
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(format!("画像画素数が上限を超えています: {}x{}", w, h));
+    }
+    Ok(())
 }
 
 /// `DynamicImage` を必要に応じて Mitchell フィルタで物理サイズへ縮小し、BGRA `RenderImage` へ変換する。
@@ -302,24 +353,13 @@ pub fn dynamic_image_to_render_image_fitted(
             let (src_w, src_h) = gray.dimensions();
             let (w, h, raw) =
                 fit_raw_mitchell(gray.into_raw(), src_w, src_h, target_box, PixelType::U8, 1);
-            let mut out = vec![0u8; raw.len().saturating_mul(4)];
-            let (dst_pixels, _) = out.as_chunks_mut::<4>();
-            for (dst, g) in dst_pixels.iter_mut().zip(raw) {
-                *dst = [g, g, g, 255];
-            }
-            rgba_buffer_or_fallback(w, h, out)
+            rgba_buffer_or_fallback(w, h, expand_luma8_to_4ch(raw))
         }
         DynamicImage::ImageRgb8(rgb) => {
             let (src_w, src_h) = rgb.dimensions();
             let (w, h, raw) =
                 fit_raw_mitchell(rgb.into_raw(), src_w, src_h, target_box, PixelType::U8x3, 3);
-            let (src_pixels, _) = raw.as_chunks::<3>();
-            let mut out = vec![0u8; src_pixels.len().saturating_mul(4)];
-            let (dst_pixels, _) = out.as_chunks_mut::<4>();
-            for (dst, &[r, g, b]) in dst_pixels.iter_mut().zip(src_pixels) {
-                *dst = [b, g, r, 255];
-            }
-            rgba_buffer_or_fallback(w, h, out)
+            rgba_buffer_or_fallback(w, h, expand_rgb8_to_4ch(&raw, true))
         }
         other => {
             let mut rgba = other.into_rgba8();
@@ -340,32 +380,9 @@ pub fn dynamic_image_to_render_image_fitted(
     Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(bgra), 1)))
 }
 
-/// エンコード済み画像バイト列を寸法・メモリ上限付きでデコードし `RenderImage` へ変換する。
-#[allow(dead_code)]
-pub fn decode_bytes_to_render_image(bytes: &[u8]) -> Result<Arc<RenderImage>, String> {
-    decode_bytes_to_render_image_fitted(bytes, None)
-}
-
-/// エンコード済み画像バイト列を寸法・メモリ上限付きでデコードし、必要に応じて長辺を Mitchell フィルタで縮小して `RenderImage` へ変換する。
-#[allow(dead_code)]
-pub fn decode_bytes_to_render_image_capped(
-    bytes: &[u8],
-    max_side: Option<u32>,
-) -> Result<Arc<RenderImage>, String> {
-    decode_bytes_to_render_image_fitted(bytes, max_side.map(|s| (s, s)))
-}
-
 /// エンコード済み画像バイト列を寸法・メモリ上限付きで `DynamicImage` へデコードする。
 fn decode_bytes_to_dynamic_image(bytes: &[u8]) -> Result<DynamicImage, String> {
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
-    reader.limits(limits);
-
+    let reader = open_limited_image_reader(bytes)?;
     let img = reader.decode().map_err(|e| e.to_string())?;
     let pixels = (img.width() as u64).saturating_mul(img.height() as u64);
     if pixels > MAX_IMAGE_PIXELS {
@@ -453,24 +470,13 @@ fn dynamic_image_to_thumbnail_render_image(
                 let cropped = crop_raw_horizontal(gray.as_raw(), src_w, src_h, x_start, crop_w, 1);
                 let (w, h, raw) =
                     resize_raw_mitchell(cropped, crop_w, src_h, dst_w, dst_h, PixelType::U8, 1);
-                let mut out = vec![0u8; raw.len().saturating_mul(4)];
-                let (dst_pixels, _) = out.as_chunks_mut::<4>();
-                for (dst, g) in dst_pixels.iter_mut().zip(raw) {
-                    *dst = [g, g, g, 255];
-                }
-                rgba_buffer_or_fallback(w, h, out)
+                rgba_buffer_or_fallback(w, h, expand_luma8_to_4ch(raw))
             }
             DynamicImage::ImageRgb8(rgb) => {
                 let cropped = crop_raw_horizontal(rgb.as_raw(), src_w, src_h, x_start, crop_w, 3);
                 let (w, h, raw) =
                     resize_raw_mitchell(cropped, crop_w, src_h, dst_w, dst_h, PixelType::U8x3, 3);
-                let (src_pixels, _) = raw.as_chunks::<3>();
-                let mut out = vec![0u8; src_pixels.len().saturating_mul(4)];
-                let (dst_pixels, _) = out.as_chunks_mut::<4>();
-                for (dst, &[r, g, b]) in dst_pixels.iter_mut().zip(src_pixels) {
-                    *dst = [b, g, r, 255];
-                }
-                rgba_buffer_or_fallback(w, h, out)
+                rgba_buffer_or_fallback(w, h, expand_rgb8_to_4ch(&raw, true))
             }
             other => {
                 let rgba = other.into_rgba8();
@@ -575,16 +581,7 @@ pub fn probe_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let (w, h) = reader.into_dimensions().map_err(|e| e.to_string())?;
-    if w == 0 || h == 0 {
-        return Err("画像寸法が 0 です".to_string());
-    }
-    if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
-        return Err(format!("画像寸法が上限を超えています: {}x{}", w, h));
-    }
-    let pixels = (w as u64).saturating_mul(h as u64);
-    if pixels > MAX_IMAGE_PIXELS {
-        return Err(format!("画像画素数が上限を超えています: {}x{}", w, h));
-    }
+    validate_image_dimensions(w, h)?;
     Ok((w, h))
 }
 
@@ -595,48 +592,12 @@ pub fn decode_bytes_to_rgba8_fitted(
     target_box: Option<(u32, u32)>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
     let img = decode_bytes_to_dynamic_image(bytes)?;
-    let rgba = match img {
-        DynamicImage::ImageLuma8(gray) => {
-            let (src_w, src_h) = gray.dimensions();
-            let (w, h, raw) =
-                fit_raw_mitchell(gray.into_raw(), src_w, src_h, target_box, PixelType::U8, 1);
-            let mut out = vec![0u8; raw.len().saturating_mul(4)];
-            let (dst_pixels, _) = out.as_chunks_mut::<4>();
-            for (dst, g) in dst_pixels.iter_mut().zip(raw) {
-                *dst = [g, g, g, 255];
-            }
-            return Ok((w, h, out));
-        }
-        DynamicImage::ImageRgb8(rgb) => {
-            let (src_w, src_h) = rgb.dimensions();
-            let (w, h, raw) =
-                fit_raw_mitchell(rgb.into_raw(), src_w, src_h, target_box, PixelType::U8x3, 3);
-            let (src_pixels, _) = raw.as_chunks::<3>();
-            let mut out = vec![0u8; src_pixels.len().saturating_mul(4)];
-            let (dst_pixels, _) = out.as_chunks_mut::<4>();
-            for (dst, &[r, g, b]) in dst_pixels.iter_mut().zip(src_pixels) {
-                *dst = [r, g, b, 255];
-            }
-            return Ok((w, h, out));
-        }
-        other => {
-            let mut rgba = other.into_rgba8();
-            if let Some((max_w, max_h)) = target_box {
-                if let Some((dst_w, dst_h)) =
-                    compute_downscale_target(rgba.width(), rgba.height(), max_w, max_h)
-                {
-                    rgba = resize_rgba_mitchell(rgba, dst_w, dst_h);
-                }
-            }
-            rgba
-        }
-    };
+    let rgba = dynamic_image_to_rgba8_fitted(img, target_box);
     let (w, h) = rgba.dimensions();
     Ok((w, h, rgba.into_raw()))
 }
 
 /// `DynamicImage` を必要に応じて元チャンネル数のまま Mitchell 縮小し、RGBA8 バッファへ変換する（GPU アップロード用）。
-#[cfg(windows)]
 fn dynamic_image_to_rgba8_fitted(
     img: DynamicImage,
     target_box: Option<(u32, u32)>,
@@ -646,24 +607,13 @@ fn dynamic_image_to_rgba8_fitted(
             let (src_w, src_h) = gray.dimensions();
             let (w, h, raw) =
                 fit_raw_mitchell(gray.into_raw(), src_w, src_h, target_box, PixelType::U8, 1);
-            let mut out = vec![0u8; raw.len().saturating_mul(4)];
-            let (dst_pixels, _) = out.as_chunks_mut::<4>();
-            for (dst, g) in dst_pixels.iter_mut().zip(raw) {
-                *dst = [g, g, g, 255];
-            }
-            rgba_buffer_or_fallback(w, h, out)
+            rgba_buffer_or_fallback(w, h, expand_luma8_to_4ch(raw))
         }
         DynamicImage::ImageRgb8(rgb) => {
             let (src_w, src_h) = rgb.dimensions();
             let (w, h, raw) =
                 fit_raw_mitchell(rgb.into_raw(), src_w, src_h, target_box, PixelType::U8x3, 3);
-            let (src_pixels, _) = raw.as_chunks::<3>();
-            let mut out = vec![0u8; src_pixels.len().saturating_mul(4)];
-            let (dst_pixels, _) = out.as_chunks_mut::<4>();
-            for (dst, &[r, g, b]) in dst_pixels.iter_mut().zip(src_pixels) {
-                *dst = [r, g, b, 255];
-            }
-            rgba_buffer_or_fallback(w, h, out)
+            rgba_buffer_or_fallback(w, h, expand_rgb8_to_4ch(&raw, false))
         }
         other => {
             let mut rgba = other.into_rgba8();
@@ -686,27 +636,10 @@ pub fn decode_bytes_to_visual_frame(
     cpu_target_box: Option<(u32, u32)>,
     gpu_cap_box: Option<(u32, u32)>,
 ) -> Result<VisualFrame, String> {
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
-    reader.limits(limits);
-
+    let reader = open_limited_image_reader(bytes)?;
     let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 {
-        return Err("画像寸法が 0 です".to_string());
-    }
-    if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
-        return Err(format!("画像寸法が上限を超えています: {}x{}", w, h));
-    }
-    let pixels = (w as u64).saturating_mul(h as u64);
-    if pixels > MAX_IMAGE_PIXELS {
-        return Err(format!("画像画素数が上限を超えています: {}x{}", w, h));
-    }
+    validate_image_dimensions(w, h)?;
 
     let img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     #[cfg(windows)]
@@ -803,20 +736,24 @@ mod tests {
 
     #[test]
     fn downscales_dynamic_image_with_mitchell_to_target_box() {
-        let buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
-            ImageBuffer::from_pixel(400, 200, Rgba([10, 20, 30, 255]));
+        let buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(400, 200, |x, _y| {
+            if x < 200 {
+                Rgba([220, 20, 30, 255])
+            } else {
+                Rgba([10, 40, 230, 255])
+            }
+        });
         let render =
             dynamic_image_to_render_image_fitted(DynamicImage::ImageRgba8(buf), Some((100, 100)));
         let sz = render.size(0);
         assert_eq!((sz.width.0, sz.height.0), (100, 50));
-        // バッファ全体が BGRA 変換済みであること
+        // 左右非対称パターンにより座標・BGRA 色順が保たれていること
         let bytes = render.as_bytes(0).unwrap();
         assert_eq!(bytes.len(), 100 * 50 * 4);
-        assert!(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|px| *px == [30, 20, 10, 255]));
+        let left = &bytes[10 * 4..10 * 4 + 4];
+        let right = &bytes[90 * 4..90 * 4 + 4];
+        assert_eq!(left, &[30, 20, 220, 255]);
+        assert_eq!(right, &[230, 40, 10, 255]);
     }
 
     #[test]
@@ -855,18 +792,29 @@ mod tests {
     #[test]
     fn decode_bytes_to_visual_frame_single_pass_handles_png_jpeg_and_luma() {
         let mut png_bytes = Vec::new();
-        ImageBuffer::from_pixel(40, 20, Rgba([10u8, 20, 30, 255]))
+        ImageBuffer::from_pixel(40, 20, Rgba([220u8, 40, 20, 255]))
             .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
             .unwrap();
         let f_png = decode_bytes_to_visual_frame(&png_bytes, Some((20, 20)), Some((20, 20))).unwrap();
         assert_eq!(f_png.dimensions(), Some((20, 10)));
+        if let VisualFrame::CpuImage(ref img) = f_png {
+            let px = &img.as_bytes(0).unwrap()[0..4];
+            assert_eq!(px, &[20, 40, 220, 255], "PNG は BGRA 順で格納されるべき");
+        }
 
         let mut jpg_bytes = Vec::new();
-        ImageBuffer::from_pixel(40, 20, image::Rgb([15u8, 25, 35]))
+        ImageBuffer::from_pixel(40, 20, image::Rgb([220u8, 40, 20]))
             .write_to(&mut Cursor::new(&mut jpg_bytes), image::ImageFormat::Jpeg)
             .unwrap();
         let f_jpg = decode_bytes_to_visual_frame(&jpg_bytes, Some((20, 20)), Some((20, 20))).unwrap();
         assert_eq!(f_jpg.dimensions(), Some((20, 10)));
+        if let VisualFrame::CpuImage(ref img) = f_jpg {
+            let px = &img.as_bytes(0).unwrap()[0..4];
+            assert!(
+                px[2] > 180 && px[0] < 60 && px[3] == 255,
+                "JPEG は BGRA 順で赤優位になるべき: {px:?}"
+            );
+        }
 
         let mut luma_bytes = Vec::new();
         ImageBuffer::from_pixel(40, 20, image::Luma([88u8]))
@@ -875,6 +823,10 @@ mod tests {
         let f_luma =
             decode_bytes_to_visual_frame(&luma_bytes, Some((20, 20)), Some((20, 20))).unwrap();
         assert_eq!(f_luma.dimensions(), Some((20, 10)));
+        if let VisualFrame::CpuImage(ref img) = f_luma {
+            let px = &img.as_bytes(0).unwrap()[0..4];
+            assert_eq!(px, &[88, 88, 88, 255], "Luma はグレー BGRA 順になるべき");
+        }
 
         #[cfg(windows)]
         {

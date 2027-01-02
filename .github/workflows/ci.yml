@@ -28,7 +28,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run Clippy (perf-log feature)
+        run: cargo clippy --workspace --all-targets --features manga-viewer/perf-log --locked -- -D warnings
 
       - name: Run tests
         run: cargo test --workspace --locked
+
+      - name: Run tests (perf-log feature)
+        run: cargo test --workspace --features manga-viewer/perf-log --locked

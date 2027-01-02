@@ -59,6 +59,14 @@ async fn settings_tabs_theme_language_and_ng_keywords_via_ui_clicks(cx: &mut Tes
     );
     click_selector(&mut vcx, "theme-card-2");
     assert!(!app.read_with(&vcx, |a, _| a.theme_is_dark()));
+    assert!(
+        vcx.debug_bounds("theme-card-2-check-badge").is_some(),
+        "選択カード（theme-card-2）上にチェックバッジが描画されていること"
+    );
+    assert!(
+        vcx.debug_bounds("theme-card-1-check-badge").is_none(),
+        "非選択カード（theme-card-1）上にはチェックバッジが描画されないこと"
+    );
     click_selector(&mut vcx, "theme-card-1");
     assert!(app.read_with(&vcx, |a, _| a.theme_is_dark()));
 
@@ -82,6 +90,26 @@ async fn settings_tabs_theme_language_and_ng_keywords_via_ui_clicks(cx: &mut Tes
     click_selector(&mut vcx, "btn-submit-ng");
     assert!(
         modal.read_with(&vcx, |m, _| m.ng_keywords().iter().any(|k| k == "除外ワード本"))
+    );
+    // NG キーワードは設定へ永続化され、書籍自体は非表示にならずキーワード抽出対象から除外されること
+    let persisted_ng = env.config_manager.lock().config().ng_keywords.clone();
+    assert!(
+        persisted_ng.iter().any(|k| k == "除外ワード本"),
+        "NG キーワードが config_manager に反映されるべき: {persisted_ng:?}"
+    );
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_scanning() && s.filtered_book_count() == 2
+        })
+    }));
+    let extracted = manga_core::search::extract_categorized_keywords(
+        "[作者B] 除外ワード本.zip",
+        &persisted_ng,
+    );
+    assert!(
+        !extracted.iter().any(|k| k.text == "除外ワード本"),
+        "登録済み NG キーワードはキーワード抽出から除外されるべき: {extracted:?}"
     );
 
     // 閉じるボタン実クリックでモーダルが閉じること
@@ -140,5 +168,57 @@ async fn settings_clear_cache_confirm_dialog_via_ui_clicks(cx: &mut TestAppConte
         app.read_with(&vcx, |a, _| a.last_toast_message().map(|s| s.to_string())),
         Some(i18n::t().settings_cache_cleared.to_string())
     );
+    assert!(vcx.simulate_close());
+}
+
+#[gpui::test]
+async fn settings_persists_changes_to_disk_and_applies_translations(cx: &mut TestAppContext) {
+    use manga_core::{ConfigManager, Language, StoragePaths, ThemeMode};
+
+    let _locale = LocaleGuard::set(Locale::Ja);
+    let env = TestLibraryEnv::new();
+
+    let (app, mut vcx) = open_app_window(
+        cx,
+        &env,
+        PlatformHooks::headless_test(),
+        Some(env.manga_dir.clone()),
+    );
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| !a.shelf_entity().read(cx).is_scanning())
+    }));
+
+    click_selector(&mut vcx, "btn-settings");
+    let modal = app
+        .read_with(&vcx, |a, _| a.settings_modal_entity().cloned())
+        .unwrap();
+
+    // 日本語時のラベルを確認後、ライトテーマ＋英語へ切替
+    assert_eq!(i18n::t().settings_title, "環境設定");
+    assert_eq!(i18n::t().settings_tab_appearance, "外観・表示");
+    click_selector(&mut vcx, "theme-card-2");
+    click_selector(&mut vcx, "language-card-2");
+    assert_eq!(i18n::current_locale(), Locale::En);
+    assert_eq!(i18n::t().settings_title, "Settings");
+    assert_eq!(i18n::t().settings_tab_appearance, "Appearance");
+
+    // NG キーワードを登録
+    click_selector(&mut vcx, "settings-tab-3");
+    let ng_input = modal.read_with(&vcx, |m, _| m.ng_input_entity().clone());
+    ng_input.update(&mut vcx, |i, cx| i.set_text("persist_ng", cx));
+    vcx.run_until_parked();
+    click_selector(&mut vcx, "btn-submit-ng");
+    assert!(modal.read_with(&vcx, |m, _| m.ng_keywords().iter().any(|k| k == "persist_ng")));
+
+    // settings.toml を別 ConfigManager で再読込してディスク永続化を検証
+    let reloaded = ConfigManager::new(StoragePaths::from_custom_base(&env.config_base, true));
+    assert_eq!(reloaded.config().theme, ThemeMode::Light);
+    assert_eq!(reloaded.config().language, Language::En);
+    assert!(
+        reloaded.config().ng_keywords.iter().any(|k| k == "persist_ng"),
+        "再読込後の設定に NG キーワードが永続化されているべき: {:?}",
+        reloaded.config().ng_keywords
+    );
+
     assert!(vcx.simulate_close());
 }

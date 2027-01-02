@@ -248,22 +248,36 @@ impl TextInput {
         }
     }
 
+    /// 選択範囲がある場合にそれを削除し、カーソル・レイアウト・変更イベントを更新する。
+    fn delete_selected_range(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.selected_range.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        let range = self.sanitize_range(self.selected_range.clone());
+        self.content.replace_range(range.clone(), "");
+        self.finish_edit(range.start, cx);
+        true
+    }
+
+    /// 編集後のカーソル位置・選択解除・IME クリア・レイアウト無効化・イベント通知を共通化する。
+    fn finish_edit(&mut self, cursor: usize, cx: &mut Context<Self>) {
+        self.selected_range = cursor..cursor;
+        self.selection_anchor = cursor;
+        self.is_selecting = false;
+        self.marked_range = None;
+        self.last_layout = None;
+        cx.emit(TextInputEvent::Changed);
+        cx.notify();
+    }
+
     pub fn cut_selection(&mut self, cx: &mut Context<Self>) {
         let sel = self.selected_text().to_string();
         if sel.is_empty() {
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(sel));
-        self.push_undo();
-        let range = self.sanitize_range(self.selected_range.clone());
-        self.content.replace_range(range.clone(), "");
-        self.selected_range = range.start..range.start;
-        self.selection_anchor = range.start;
-        self.is_selecting = false;
-        self.marked_range = None;
-        self.last_layout = None;
-        cx.emit(TextInputEvent::Changed);
-        cx.notify();
+        self.delete_selected_range(cx);
     }
 
     pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -276,69 +290,35 @@ impl TextInput {
     }
 
     fn clamp_to_char_boundary(&self, offset: usize) -> usize {
-        let mut idx = offset.min(self.content.len());
-        while idx > 0 && !self.content.is_char_boundary(idx) {
-            idx -= 1;
-        }
-        idx
+        crate::ui::text_buffer::clamp_to_char_boundary(&self.content, offset)
     }
 
     fn sanitize_range(&self, range: Range<usize>) -> Range<usize> {
-        let a = self.clamp_to_char_boundary(range.start);
-        let b = self.clamp_to_char_boundary(range.end);
-        if a <= b {
-            a..b
-        } else {
-            b..a
-        }
+        crate::ui::text_buffer::sanitize_range(&self.content, range)
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
-        let idx = self.clamp_to_char_boundary(offset);
-        self.content[..idx].encode_utf16().count()
+        crate::ui::text_buffer::offset_to_utf16(&self.content, offset)
     }
 
     fn offset_from_utf16(&self, utf16_offset: usize) -> usize {
-        let mut utf16_count = 0;
-        for (byte_idx, ch) in self.content.char_indices() {
-            if utf16_count >= utf16_offset {
-                return byte_idx;
-            }
-            utf16_count += ch.len_utf16();
-        }
-        self.content.len()
+        crate::ui::text_buffer::offset_from_utf16(&self.content, utf16_offset)
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+        crate::ui::text_buffer::range_to_utf16(&self.content, range)
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        crate::ui::text_buffer::range_from_utf16(&self.content, range_utf16)
     }
 
     fn prev_char_boundary(&self, offset: usize) -> usize {
-        let clamped = self.clamp_to_char_boundary(offset);
-        if clamped == 0 {
-            return 0;
-        }
-        self.content[..clamped]
-            .char_indices()
-            .next_back()
-            .map(|(idx, _)| idx)
-            .unwrap_or(0)
+        crate::ui::text_buffer::prev_char_boundary(&self.content, offset)
     }
 
     fn next_char_boundary(&self, offset: usize) -> usize {
-        let clamped = self.clamp_to_char_boundary(offset);
-        if clamped >= self.content.len() {
-            return self.content.len();
-        }
-        let mut iter = self.content[clamped..].char_indices();
-        iter.next();
-        iter.next()
-            .map(|(rel, _)| clamped + rel)
-            .unwrap_or(self.content.len())
+        crate::ui::text_buffer::next_char_boundary(&self.content, offset)
     }
 
     fn selected_text(&self) -> &str {
@@ -454,48 +434,22 @@ impl TextInput {
                 cx.stop_propagation();
             }
             "backspace" => {
-                if !self.selected_range.is_empty() {
-                    self.push_undo();
-                    let range = self.sanitize_range(self.selected_range.clone());
-                    self.content.replace_range(range.clone(), "");
-                    self.selected_range = range.start..range.start;
-                    self.selection_anchor = range.start;
-                    self.last_layout = None;
-                    cx.emit(TextInputEvent::Changed);
-                    cx.notify();
-                } else if self.selected_range.start > 0 {
+                if !self.delete_selected_range(cx) && self.selected_range.start > 0 {
                     self.push_undo();
                     let cur = self.clamp_to_char_boundary(self.selected_range.start);
                     let prev = self.prev_char_boundary(cur);
                     self.content.replace_range(prev..cur, "");
-                    self.selected_range = prev..prev;
-                    self.selection_anchor = prev;
-                    self.last_layout = None;
-                    cx.emit(TextInputEvent::Changed);
-                    cx.notify();
+                    self.finish_edit(prev, cx);
                 }
                 cx.stop_propagation();
             }
             "delete" => {
-                if !self.selected_range.is_empty() {
-                    self.push_undo();
-                    let range = self.sanitize_range(self.selected_range.clone());
-                    self.content.replace_range(range.clone(), "");
-                    self.selected_range = range.start..range.start;
-                    self.selection_anchor = range.start;
-                    self.last_layout = None;
-                    cx.emit(TextInputEvent::Changed);
-                    cx.notify();
-                } else if self.selected_range.end < self.content.len() {
+                if !self.delete_selected_range(cx) && self.selected_range.end < self.content.len() {
                     self.push_undo();
                     let cur = self.clamp_to_char_boundary(self.selected_range.end);
                     let next = self.next_char_boundary(cur);
                     self.content.replace_range(cur..next, "");
-                    self.selected_range = cur..cur;
-                    self.selection_anchor = cur;
-                    self.last_layout = None;
-                    cx.emit(TextInputEvent::Changed);
-                    cx.notify();
+                    self.finish_edit(cur, cx);
                 }
                 cx.stop_propagation();
             }
@@ -973,5 +927,41 @@ impl Render for TextInput {
                     .size_full(),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{EntityInputHandler, TestAppContext};
+
+    use super::TextInput;
+
+    #[gpui::test]
+    async fn text_input_undo_redo_clears_redo_on_new_edit_and_handles_ime(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_window, cx| TextInput::new(cx, "placeholder"));
+
+        window
+            .update(cx, |ti, window, cx| {
+                ti.replace_text_in_range(None, "abc", window, cx);
+                assert_eq!(ti.text(), "abc");
+                ti.replace_text_in_range(None, "def", window, cx);
+                assert_eq!(ti.text(), "abcdef");
+
+                assert!(ti.undo(cx));
+                assert_eq!(ti.text(), "abc");
+
+                // 新規編集が入ると Redo スタックがクリアされること
+                ti.replace_text_in_range(None, "XYZ", window, cx);
+                assert_eq!(ti.text(), "abcXYZ");
+                assert!(!ti.redo(cx));
+
+                // IME 変換開始〜確定解除
+                ti.replace_and_mark_text_in_range(None, "かな", None, window, cx);
+                assert!(ti.marked_range.is_some());
+                ti.unmark_text(window, cx);
+                assert!(ti.marked_range.is_none());
+                assert!(ti.text().ends_with("かな"));
+            })
+            .unwrap();
     }
 }

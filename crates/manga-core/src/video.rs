@@ -61,10 +61,21 @@ pub fn yuv420_to_rgb(
         return Vec::new();
     };
 
-    let required_y = (height - 1).saturating_mul(y_stride).saturating_add(width);
+    let Some(required_y) = (height - 1)
+        .checked_mul(y_stride)
+        .and_then(|v| v.checked_add(width))
+    else {
+        return Vec::new();
+    };
     let max_uv_row = (height - 1) / 2;
     let max_uv_col = (width - 1) / 2;
-    let required_uv = max_uv_row.saturating_mul(uv_stride).saturating_add(max_uv_col).saturating_add(1);
+    let Some(required_uv) = max_uv_row
+        .checked_mul(uv_stride)
+        .and_then(|v| v.checked_add(max_uv_col))
+        .and_then(|v| v.checked_add(1))
+    else {
+        return Vec::new();
+    };
 
     if y_plane.len() < required_y || u_plane.len() < required_uv || v_plane.len() < required_uv {
         // バッファ長が不足している破損フレームは黒ベタ誤キャッシュを防ぐため空ベクタで拒否 (MV-080)
@@ -612,5 +623,35 @@ mod tests {
         assert!(jpeg.starts_with(&[0xFF, 0xD8]));
         let decoded = image::load_from_memory(&jpeg).unwrap().into_rgb8();
         assert_eq!(decoded.dimensions(), (2, 2));
+    }
+
+    #[test]
+    fn test_avcc_and_ebsp_parsing_edge_cases() {
+        // EBSP 0x00 0x00 0x03 0x01 -> RBSP 0x00 0x00 0x01
+        let rbsp = ebsp_to_rbsp(&[0x00, 0x00, 0x03, 0x01, 0x02]);
+        assert_eq!(rbsp.as_ref(), &[0x00, 0x00, 0x01, 0x02]);
+
+        // forbidden_zero_bit (0x80) が立っている NAL は拒否
+        assert!(raw_nal_to_unit(&[0x85, 0x01]).is_none());
+
+        // 1/2/4 バイト長プレフィックス・切り詰め・長さ0
+        let nals_1 = parse_avcc_to_nals_with_len_size(&[0x02, 0x65, 0x88, 0x00, 0x65], 1);
+        assert_eq!(nals_1.len(), 1);
+        let nals_2 = parse_avcc_to_nals_with_len_size(&[0x00, 0x02, 0x67, 0x42, 0x00, 0x05, 0x68], 2);
+        assert_eq!(nals_2.len(), 1);
+        let nals_4 = parse_avcc_to_nals(&[0x00, 0x00, 0x00, 0x02, 0x68, 0xCE]);
+        assert_eq!(nals_4.len(), 1);
+    }
+
+    #[test]
+    fn test_extract_video_thumbnail_bytes_rejects_invalid_inputs() {
+        assert!(matches!(
+            extract_video_thumbnail_bytes(b"", 160, 160),
+            Err(CoreError::UnsupportedFormat(_))
+        ));
+        assert!(matches!(
+            extract_video_thumbnail_bytes(b"not a video container at all", 160, 160),
+            Err(CoreError::UnsupportedFormat(_))
+        ));
     }
 }

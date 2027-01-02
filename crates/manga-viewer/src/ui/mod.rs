@@ -4,6 +4,7 @@ pub mod icon;
 pub mod image_cache;
 pub mod modal;
 pub mod scrollbar;
+mod text_buffer;
 pub mod text_context_menu;
 pub mod text_input;
 pub mod theme;

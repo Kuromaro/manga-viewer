@@ -191,9 +191,18 @@ pub fn launch_updater_for_release(
     }
 
     let safe_tag = sanitize_release_tag_dir(&release.tag_name)?;
-    let work_dir = update_temp_root().join(safe_tag);
-    if work_dir.exists() {
-        let _ = fs::remove_dir_all(&work_dir);
+    let temp_root = update_temp_root();
+    let work_dir = temp_root.join(safe_tag);
+    if !manga_core::is_path_strictly_within_root(&work_dir, &temp_root) {
+        return Err("Resolved update work directory is outside the temp root".to_string());
+    }
+    if let Ok(meta) = work_dir.symlink_metadata() {
+        let remove_res = if meta.file_type().is_dir() {
+            fs::remove_dir_all(&work_dir)
+        } else {
+            fs::remove_file(&work_dir)
+        };
+        remove_res.map_err(|e| format!("Failed to clean existing update work directory: {e}"))?;
     }
     fs::create_dir_all(&work_dir)
         .map_err(|e| format!("Failed to create update work directory: {e}"))?;

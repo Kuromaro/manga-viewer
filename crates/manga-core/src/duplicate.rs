@@ -900,4 +900,37 @@ mod tests {
             &key_c.volume_tokens
         ));
     }
+
+    #[test]
+    fn test_multi_index_hashing_matches_brute_force_over_256_books() {
+        let mut books = Vec::with_capacity(270);
+        // 決定論的に散らした 64-bit ハッシュを生成し、特定ペアのみハミング距離 3 (閾値 5 以内) に設定
+        for i in 0..270u64 {
+            let hash = if i == 10 {
+                0xA5A5_5A5A_1234_5678u64
+            } else if i == 250 {
+                0xA5A5_5A5A_1234_5678u64 ^ 0b10101 // distance = 3
+            } else {
+                // 互いに十分離れた疑似ハッシュ（SplitMix64 1ステップ）
+                let mut z = (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            };
+            // 巻数トークンの衝突による Level 3 除外を避けるため英字のみのファイル名を使用
+            let c0 = (b'a' + (i / 26) as u8) as char;
+            let c1 = (b'a' + (i % 26) as u8) as char;
+            books.push(make_book(
+                &format!("book_{c0}{c1}.zip"),
+                100_000 + i * 97,
+                Some(20),
+                Some(&format!("{hash:016x}")),
+            ));
+        }
+        // visual_threshold = 5 && len > 256 で Multi-Index Hashing 経路を通る
+        let res = detect_duplicate_books(&books, 5);
+        assert_eq!(res.group_count, 1);
+        // duplicate_indices はグループ内で file_size 降順に並ぶ（250 > 10）
+        assert_eq!(res.duplicate_indices, vec![250, 10]);
+    }
 }

@@ -292,7 +292,10 @@ fn parse_epub_opf_internal<R: Read + std::io::Seek>(
                                 {
                                     if let Ok(fp) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                                         let resolved = resolve_zip_relative_path("", fp.trim());
-                                        if !resolved.is_empty() {
+                                        if !resolved.is_empty()
+                                            && norm_to_actual
+                                                .contains_key(&normalize_zip_entry_path(&resolved))
+                                        {
                                             return Some(resolved);
                                         }
                                     }

@@ -817,4 +817,5 @@ fn test_commit_pending_thumbnail_chunk_isolates_failures_for_single_retry() {
     assert_eq!(failed_items[0].0, "bad.zip");
     assert_eq!(failed_items[0].1, "tok_bad");
     assert_eq!(failed_items[0].7, vec![4, 5, 6]);
+    crate::store::clear_cache_stores(dir.path()).unwrap();
 }

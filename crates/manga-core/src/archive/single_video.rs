@@ -41,7 +41,14 @@ pub fn extract_single_video_bytes(path: &Path, file_size: u64) -> CoreResult<Vec
         });
     }
     let mut buffer = Vec::with_capacity(actual_size as usize);
-    std::io::Read::take(file, MAX_VIDEO_UNCOMPRESSED_SIZE).read_to_end(&mut buffer)?;
+    let max_read = MAX_VIDEO_UNCOMPRESSED_SIZE.saturating_add(1);
+    std::io::Read::take(file, max_read).read_to_end(&mut buffer)?;
+    if buffer.len() as u64 > MAX_VIDEO_UNCOMPRESSED_SIZE {
+        return Err(CoreError::ZipBombDetected {
+            entry_name: path.to_string_lossy().to_string(),
+            max_size: MAX_VIDEO_UNCOMPRESSED_SIZE,
+        });
+    }
     Ok(buffer)
 }
 
@@ -85,7 +92,14 @@ pub fn extract_single_video_range(
                 return Ok(MediaRangeResult::partial(buffer, actual_size, 0, actual_end));
             }
             let mut buffer = Vec::with_capacity(actual_size as usize);
-            std::io::Read::take(file, MAX_VIDEO_UNCOMPRESSED_SIZE).read_to_end(&mut buffer)?;
+            std::io::Read::take(file, MAX_VIDEO_UNCOMPRESSED_SIZE.saturating_add(1))
+                .read_to_end(&mut buffer)?;
+            if buffer.len() as u64 > MAX_VIDEO_UNCOMPRESSED_SIZE {
+                return Err(CoreError::ZipBombDetected {
+                    entry_name: path.to_string_lossy().to_string(),
+                    max_size: MAX_VIDEO_UNCOMPRESSED_SIZE,
+                });
+            }
             Ok(MediaRangeResult::full(buffer))
         }
     }
@@ -153,7 +167,14 @@ pub fn extract_first_single_video_fast(path: impl AsRef<Path>) -> CoreResult<Opt
         });
     }
     let mut buffer = Vec::with_capacity(size.min(MAX_VIDEO_UNCOMPRESSED_SIZE) as usize);
-    std::io::Read::take(file, MAX_VIDEO_UNCOMPRESSED_SIZE).read_to_end(&mut buffer)?;
+    std::io::Read::take(file, MAX_VIDEO_UNCOMPRESSED_SIZE.saturating_add(1))
+        .read_to_end(&mut buffer)?;
+    if buffer.len() as u64 > MAX_VIDEO_UNCOMPRESSED_SIZE {
+        return Err(CoreError::ZipBombDetected {
+            entry_name: path.to_string_lossy().to_string(),
+            max_size: MAX_VIDEO_UNCOMPRESSED_SIZE,
+        });
+    }
     Ok(Some(buffer))
 }
 
@@ -198,11 +219,22 @@ pub fn extract_first_single_video_range(
                 let len = size.min(MAX_SINGLE_VIDEO_RANGE_CHUNK);
                 let mut buffer = Vec::with_capacity(len as usize);
                 std::io::Read::take(file, len).read_to_end(&mut buffer)?;
-                let actual_end = buffer.len().saturating_sub(1) as u64;
-                MediaRangeResult::partial(buffer, size, 0, actual_end)
+                if buffer.is_empty() {
+                    MediaRangeResult::unsatisfiable(size)
+                } else {
+                    let actual_end = buffer.len() as u64 - 1;
+                    MediaRangeResult::partial(buffer, size, 0, actual_end)
+                }
             } else {
                 let mut buffer = Vec::with_capacity(size as usize);
-                std::io::Read::take(file, MAX_VIDEO_UNCOMPRESSED_SIZE).read_to_end(&mut buffer)?;
+                std::io::Read::take(file, MAX_VIDEO_UNCOMPRESSED_SIZE.saturating_add(1))
+                    .read_to_end(&mut buffer)?;
+                if buffer.len() as u64 > MAX_VIDEO_UNCOMPRESSED_SIZE {
+                    return Err(CoreError::ZipBombDetected {
+                        entry_name: path.to_string_lossy().to_string(),
+                        max_size: MAX_VIDEO_UNCOMPRESSED_SIZE,
+                    });
+                }
                 MediaRangeResult::full(buffer)
             }
         }

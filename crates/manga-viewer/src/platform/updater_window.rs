@@ -538,11 +538,18 @@ where
 }
 
 fn load_manifest(path: &Path) -> Result<UpdateManifest, String> {
+    let temp_root = super::updater::update_temp_root();
+    if !manga_core::is_path_strictly_within_root(path, &temp_root) {
+        return Err(format!(
+            "Manifest path is outside the allowed update temp directory: {}",
+            path.display()
+        ));
+    }
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read manifest {}: {e}", path.display()))?;
     let manifest: UpdateManifest =
         serde_json::from_str(&raw).map_err(|e| format!("Failed to parse manifest JSON: {e}"))?;
-    manifest.validate()?;
+    manifest.validate_with_temp_root(&temp_root)?;
     Ok(manifest)
 }
 

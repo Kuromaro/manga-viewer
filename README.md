@@ -184,7 +184,7 @@ cargo build --release -p manga-viewer --locked
 - **MIT License** ([LICENSE-MIT](LICENSE-MIT) または https://opensource.org/licenses/MIT)
 - **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) または https://opensource.org/licenses/LICENSE-2.0)
 
-Copyright (c) 2026 Kuromaro
+Copyright (c) 2026-2027 Kuromaro
 
 ### サードパーティ製アセット
 - **UI アイコン**: [Lucide](https://lucide.dev/)（ISC License / 一部は [Feather](https://feathericons.com/) 由来、MIT License）

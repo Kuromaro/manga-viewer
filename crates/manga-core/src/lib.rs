@@ -68,12 +68,14 @@ pub use search::{
     validate_file_name, CategorizedKeyword, KeywordCategory, ParsedSearchTokens,
 };
 pub use update::{
-    apply_portable_files_with_rollback, compute_file_sha256, extract_portable_zip_safe,
-    is_protected_portable_rel_path, is_trusted_update_url, parse_github_release_json,
-    parse_sha256sums, parse_trusted_https_url, sanitize_release_tag_dir, sanitize_zip_rel_path,
-    should_auto_check, should_notify_update, ReleaseInfo, UpdateAsset, UpdateChannelKind,
-    UpdateManifest, UpdateVersion, AUTO_UPDATE_CHECK_INTERVAL_SECS, GITHUB_LATEST_RELEASE_API_URL,
-    GITHUB_RELEASES_PAGE_URL, MAX_CHECKSUMS_BYTES, MAX_UPDATE_ASSET_BYTES,
+    apply_portable_files_with_rollback, compute_file_sha256, compute_sha256_from_reader,
+    extract_portable_zip_safe, extract_portable_zip_safe_from_reader,
+    is_path_strictly_within_root, is_protected_portable_rel_path, is_trusted_update_url,
+    parse_github_release_json, parse_sha256sums, parse_trusted_https_url,
+    sanitize_release_tag_dir, sanitize_zip_rel_path, should_auto_check, should_notify_update,
+    ReleaseInfo, UpdateAsset, UpdateChannelKind, UpdateManifest, UpdateVersion,
+    AUTO_UPDATE_CHECK_INTERVAL_SECS, GITHUB_LATEST_RELEASE_API_URL, GITHUB_RELEASES_PAGE_URL,
+    MAX_CHECKSUMS_BYTES, MAX_UPDATE_ASSET_BYTES,
 };
 pub use watcher::{ShelfChangeEvent, ShelfWatcher};
 

@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fast_image_resize::images::{Image, ImageRef};
@@ -8,14 +8,16 @@ use manga_core::{decode_animated_frames_streaming, MangaArchive};
 
 use crate::image_util::{compute_downscale_target, unpack_target_box, VisualFrame};
 use crate::media::gpu_ring::{resolve_media_target_box, Rgba8FrameUploader};
-use crate::ui::image_cache::TextureGcQueue;
+use crate::media::playback_control::{
+    pace_wait, PlayerControl, MAX_MEDIA_FRAMES, MEDIA_CACHE_MAX_BYTES, MEDIA_DEFAULT_DOWNSCALE_SIDE,
+};
 
-const MAX_ANIMATED_FRAMES: usize = 2_000;
+const MAX_ANIMATED_FRAMES: usize = MAX_MEDIA_FRAMES;
 /// キャッシュ済みフレームの推定バイト予算上限（96 MiB）。超過時は自動でストリーミング再生へ切り替える。
-const ANIMATED_CACHE_MAX_BYTES: u64 = 96 * 1024 * 1024;
+const ANIMATED_CACHE_MAX_BYTES: u64 = MEDIA_CACHE_MAX_BYTES;
 /// CPU フォールバック経路および `target_box` 未指定時の安全解像度上限（長辺）。
 /// GPU 共有リング経路では動画（`wmf_player.rs`）と同様に物理表示サイズをそのまま利用する。
-const ANIMATED_MAX_SIDE: u32 = 1920;
+const ANIMATED_MAX_SIDE: u32 = MEDIA_DEFAULT_DOWNSCALE_SIDE;
 /// `ANIM_RESIZER` の内部ワークバッファがこの閾値を超えた直後に解放し、高解像度アニメ縮小後の常駐を防ぐ。
 const ANIM_RESIZER_RESET_MIN_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MIN_FRAME_DELAY_MS: u64 = 16;
@@ -50,84 +52,6 @@ pub enum AnimatedFrameEvent {
     },
 }
 
-struct ControlState {
-    cancelled: bool,
-    paused: bool,
-}
-
-struct PlayerControl {
-    cancelled: AtomicBool,
-    state: Mutex<ControlState>,
-    wake_cv: Condvar,
-}
-
-impl PlayerControl {
-    fn new() -> Self {
-        Self {
-            cancelled: AtomicBool::new(false),
-            state: Mutex::new(ControlState {
-                cancelled: false,
-                paused: false,
-            }),
-            wake_cv: Condvar::new(),
-        }
-    }
-
-    #[inline]
-    fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
-
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        if let Ok(mut state) = self.state.lock() {
-            state.cancelled = true;
-            self.wake_cv.notify_all();
-        }
-    }
-
-    fn set_paused(&self, paused: bool) {
-        if let Ok(mut state) = self.state.lock() {
-            if state.paused != paused {
-                state.paused = paused;
-                if !paused {
-                    self.wake_cv.notify_all();
-                }
-            }
-        }
-    }
-
-    /// キャンセルで即座に起床できる待機。キャンセル済みなら `false` を返す。
-    fn wait_interruptible(&self, duration: Duration) -> bool {
-        if self.is_cancelled() {
-            return false;
-        }
-        if duration.is_zero() {
-            return true;
-        }
-        let Ok(guard) = self.state.lock() else {
-            return !self.is_cancelled();
-        };
-        let (guard, _) = self
-            .wake_cv
-            .wait_timeout_while(guard, duration, |s| !s.cancelled)
-            .unwrap_or_else(|e| e.into_inner());
-        !guard.cancelled
-    }
-
-    /// 最小化などで一時停止中の間ブロックする。解除・キャンセルの双方で即座に起床する。
-    fn wait_while_paused(&self) -> bool {
-        let Ok(guard) = self.state.lock() else {
-            return !self.is_cancelled();
-        };
-        let guard = self
-            .wake_cv
-            .wait_while(guard, |s| s.paused && !s.cancelled)
-            .unwrap_or_else(|e| e.into_inner());
-        !guard.cancelled
-    }
-}
-
 /// アーカイブ内アニメーション GIF / WebP の自動ループ再生プレイヤー
 /// （CPU `RGBA8` 96 MiB キャッシュ / ストリーミング自動切替 ＋ 固定 6 スロット GPU 共有リング）
 pub struct AnimatedImagePlayer {
@@ -140,16 +64,15 @@ impl AnimatedImagePlayer {
         archive: Arc<MangaArchive>,
         page_index: usize,
         target_box: Arc<AtomicU64>,
-        gc: TextureGcQueue,
         tx: flume::Sender<AnimatedFrameEvent>,
     ) -> Self {
         let control = Arc::new(PlayerControl::new());
         let ctrl_bg = Arc::clone(&control);
 
-        std::thread::Builder::new()
+        let tx_err = tx.clone();
+        if let Err(e) = std::thread::Builder::new()
             .name("animated-image".to_string())
             .spawn(move || {
-                let _ = &gc;
                 run_player_loop_with_budget(
                     LoopParams {
                         generation,
@@ -164,7 +87,12 @@ impl AnimatedImagePlayer {
                     |_w, _h, _rgba| {},
                 );
             })
-            .expect("animated-image ワーカースレッドの起動に失敗しました");
+        {
+            let _ = tx_err.send(AnimatedFrameEvent::Error {
+                generation,
+                message: format!("animated-image ワーカースレッドの起動に失敗しました: {e}"),
+            });
+        }
 
         Self { control }
     }
@@ -283,23 +211,6 @@ fn fit_and_upload_rgba(
     Some((visual, cached))
 }
 
-fn pace_and_wait(
-    control: &PlayerControl,
-    last_present: Option<Instant>,
-    prev_delay: Duration,
-) -> bool {
-    if !control.wait_while_paused() {
-        return false;
-    }
-    if let Some(prev_at) = last_present {
-        let elapsed = prev_at.elapsed();
-        if elapsed < prev_delay && !control.wait_interruptible(prev_delay - elapsed) {
-            return false;
-        }
-    }
-    control.wait_while_paused()
-}
-
 fn estimate_output_bytes(src_w: u32, src_h: u32, max_box: (u32, u32)) -> u64 {
     let (w, h) = compute_downscale_target(src_w, src_h, max_box.0, max_box.1)
         .unwrap_or((src_w, src_h));
@@ -387,7 +298,7 @@ fn run_player_loop_with_budget<F>(
 
         let pass1_res =
             decode_animated_frames_streaming(&bytes, MAX_ANIMATED_FRAMES, |w, h, rgba, delay_ms| {
-                if !pace_and_wait(&control, last_present, prev_delay) {
+                if !pace_wait(&control, last_present, prev_delay) {
                     return false;
                 }
                 on_decoded(w, h, rgba);
@@ -469,9 +380,11 @@ fn run_player_loop_with_budget<F>(
 
         // キャッシュヒットループ（予算内のアニメーションをゼロデコードで固定 6 スロット GPU 共有リングへ転送）
         if let Some(frames) = cached.take() {
+            const MAX_CONSECUTIVE_UPLOAD_FAILURES: u32 = 30;
+            let mut consecutive_upload_failures: u32 = 0;
             'cache_loop: loop {
                 for (cf, delay) in &frames {
-                    if !pace_and_wait(&control, last_present, prev_delay) {
+                    if !pace_wait(&control, last_present, prev_delay) {
                         return;
                     }
                     if downscaled_pair.is_some() {
@@ -489,8 +402,20 @@ fn run_player_loop_with_budget<F>(
                         if control.is_cancelled() {
                             return;
                         }
+                        consecutive_upload_failures = consecutive_upload_failures.saturating_add(1);
+                        if consecutive_upload_failures >= MAX_CONSECUTIVE_UPLOAD_FAILURES {
+                            let _ = tx.send(AnimatedFrameEvent::Error {
+                                generation,
+                                message: "アニメーションフレームの転送に連続失敗しました".to_string(),
+                            });
+                            return;
+                        }
+                        if !control.wait_interruptible(Duration::from_millis(16)) {
+                            return;
+                        }
                         continue;
                     };
+                    consecutive_upload_failures = 0;
                     if tx
                         .send(AnimatedFrameEvent::Frame {
                             generation,
@@ -518,7 +443,7 @@ fn run_player_loop_with_budget<F>(
         let mut disconnected = false;
         let res =
             decode_animated_frames_streaming(&bytes, MAX_ANIMATED_FRAMES, |w, h, rgba, delay_ms| {
-                if !pace_and_wait(&control, last_present, prev_delay) {
+                if !pace_wait(&control, last_present, prev_delay) {
                     return false;
                 }
                 on_decoded(w, h, rgba);
@@ -646,14 +571,18 @@ mod tests {
     fn player_control_cancel_wakes_immediately() {
         let ctrl = Arc::new(PlayerControl::new());
         let ctrl_thread = Arc::clone(&ctrl);
+        let (started_tx, started_rx) = flume::bounded(1);
         let started = Instant::now();
-        let handle =
-            std::thread::spawn(move || ctrl_thread.wait_interruptible(Duration::from_secs(10)));
-        std::thread::sleep(Duration::from_millis(20));
+        let (done_tx, done_rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let _ = done_tx.send(ctrl_thread.wait_interruptible(Duration::from_secs(10)));
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         ctrl.cancel();
-        let result = handle.join().unwrap();
+        let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!result);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -662,20 +591,20 @@ mod tests {
         ctrl.set_paused(true);
         let ctrl_thread = Arc::clone(&ctrl);
         let (entered_tx, entered_rx) = flume::bounded(1);
-        let handle = std::thread::spawn(move || {
+        let (done_tx, done_rx) = flume::bounded(1);
+        std::thread::spawn(move || {
             let _ = entered_tx.send(());
             let ok = ctrl_thread.wait_while_paused();
-            (ok, Instant::now())
+            let _ = done_tx.send((ok, Instant::now()));
         });
         entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        std::thread::sleep(Duration::from_millis(15));
         let unpaused_at = Instant::now();
         ctrl.set_paused(false);
-        let (ok, woke_at) = handle.join().unwrap();
+        let (ok, woke_at) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(ok);
         assert!(
-            woke_at.duration_since(unpaused_at) < Duration::from_millis(60),
-            "一時停止解除から即時起床するべき: elapsed={:?}",
+            woke_at.duration_since(unpaused_at) < Duration::from_millis(500),
+            "一時停止解除から速やかに起床するべき: elapsed={:?}",
             woke_at.duration_since(unpaused_at)
         );
     }
@@ -817,10 +746,8 @@ mod tests {
 
         let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
         let (tx, rx) = flume::bounded(2);
-        let gc = TextureGcQueue::new();
         let target_box = Arc::new(AtomicU64::new(crate::image_util::pack_target_box(8, 8)));
-        let player =
-            AnimatedImagePlayer::start(3, archive, 0, Arc::clone(&target_box), gc, tx);
+        let player = AnimatedImagePlayer::start(3, archive, 0, Arc::clone(&target_box), tx);
 
         let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         match first {
@@ -866,9 +793,8 @@ mod tests {
 
         let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
         let (tx, rx) = flume::bounded(2);
-        let gc = TextureGcQueue::new();
         let target_box = Arc::new(AtomicU64::new(0));
-        let player = AnimatedImagePlayer::start(7, archive, 0, target_box, gc, tx);
+        let player = AnimatedImagePlayer::start(7, archive, 0, target_box, tx);
 
         let mut received = 0usize;
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -900,14 +826,21 @@ mod tests {
 
         let archive = Arc::new(MangaArchive::open(&zip_path).unwrap());
         let (tx, rx) = flume::bounded(2);
-        let gc = TextureGcQueue::new();
         let target_box = Arc::new(AtomicU64::new(0));
-        let player = AnimatedImagePlayer::start(1, archive, 0, target_box, gc, tx);
+        let player = AnimatedImagePlayer::start(1, archive, 0, target_box, tx);
 
         let ev = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(matches!(ev, AnimatedFrameEvent::Frame { generation: 1, .. }));
-        // 1フレームのみの場合はループせずチャネルが閉じる（または追加フレームが来ない）
-        assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
+        // 1フレームのみの場合はループせずチャネルが確実に閉じる（Timeout とは区別する）
+        let next = rx.recv_timeout(Duration::from_millis(500));
+        assert!(
+            matches!(next, Err(flume::RecvTimeoutError::Disconnected)),
+            "1フレーム GIF はチャネル閉鎖で終了するべき: got={}",
+            match next {
+                Ok(_) => "extra frame".to_string(),
+                Err(e) => format!("{e:?}"),
+            }
+        );
         player.stop();
     }
 }

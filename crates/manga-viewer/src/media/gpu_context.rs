@@ -89,6 +89,14 @@ mod win_impl {
         }
     }
 
+    /// YUV 系フォーマット（NV12 / P010）で寸法を偶数へ切り上げる。
+    pub(crate) fn align_video_dimension(val: u32, format: VideoSharedFormat) -> u32 {
+        match format {
+            VideoSharedFormat::Nv12 | VideoSharedFormat::P010 => val.saturating_add(1) & !1,
+            VideoSharedFormat::Bgra8 | VideoSharedFormat::Rgba8 => val,
+        }
+    }
+
     /// 動画共有リングバッファの 1 スロット
     #[derive(Clone)]
     pub struct SharedVideoSlot {
@@ -447,12 +455,8 @@ mod win_impl {
             format: VideoSharedFormat,
             count: usize,
         ) -> Result<Vec<SharedVideoSlot>, String> {
-            let (tex_w, tex_h) = match format {
-                VideoSharedFormat::Nv12 | VideoSharedFormat::P010 => {
-                    ((width + 1) & !1, (height + 1) & !1)
-                }
-                VideoSharedFormat::Bgra8 | VideoSharedFormat::Rgba8 => (width, height),
-            };
+            let tex_w = align_video_dimension(width, format);
+            let tex_h = align_video_dimension(height, format);
             if tex_w == 0 || tex_h == 0 || count == 0 {
                 return Err("動画リングバッファの寸法またはスロット数が不正です".to_string());
             }
@@ -549,5 +553,7 @@ mod win_impl {
     }
 }
 
+#[cfg(windows)]
+pub(crate) use win_impl::align_video_dimension;
 #[cfg(windows)]
 pub use win_impl::{GpuMediaContext, SharedVideoSlot, VideoSharedFormat};

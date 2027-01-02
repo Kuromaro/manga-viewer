@@ -295,4 +295,12 @@ mod tests {
             "Expected Upserted for after.zip; got {events:?}"
         );
     }
+
+    #[test]
+    fn test_is_batch_rename_temp_path() {
+        assert!(is_batch_rename_temp_path(Path::new(".__mv_batch_0_abc.zip")));
+        assert!(is_batch_rename_temp_path(Path::new("books/.__mv_batch_tmp")));
+        assert!(!is_batch_rename_temp_path(Path::new("normal_book.zip")));
+        assert!(!is_batch_rename_temp_path(Path::new("books/volume_01.cbz")));
+    }
 }

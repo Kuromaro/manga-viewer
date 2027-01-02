@@ -77,7 +77,10 @@ async fn reader_open_navigate_switch_adjacent_and_return_to_shelf(cx: &mut TestA
         app.read_with(&vcx, |a, _| a.current_book_path().cloned()),
         Some(book1)
     );
-    assert!(app.read_with(&vcx, |a, _| a.last_toast_message().is_some()));
+    assert_eq!(
+        app.read_with(&vcx, |a, _| a.last_toast_message().map(str::to_string)),
+        Some(manga_viewer::i18n::t().app_first_book.to_string())
+    );
 
     // 次の本（02.zip）へ切替
     vcx.simulate_keystrokes("pagedown");
@@ -355,4 +358,148 @@ async fn reader_forces_single_spread_for_animated_portrait_gif_in_zip(cx: &mut T
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
     assert!(!app.read_with(&vcx, |a, _| a.is_reader_active()));
+    assert!(vcx.simulate_close());
+}
+
+#[gpui::test]
+async fn reader_opens_epub_pdf_and_ugoira_books(cx: &mut TestAppContext) {
+    let _locale = LocaleGuard::set(Locale::Ja);
+    let env = TestLibraryEnv::new();
+    let epub = env.write_epub_book("01_sample.epub");
+    let pdf = env.write_pdf_book("02_sample.pdf", &[(40, 60), (40, 60)]);
+    let ugoira = env.write_ugoira_book("03_sample.zip", 3);
+
+    // EPUB の spine 順（z_cover.png -> a_page2.png）が保持されていることを先に確認
+    let epub_archive = manga_core::MangaArchive::open(&epub).unwrap();
+    assert_eq!(epub_archive.page_count(), 2);
+    assert!(
+        epub_archive.entries()[0].name.ends_with("z_cover.png"),
+        "EPUB の先頭ページは spine 順で z_cover.png になるべき: {:?}",
+        epub_archive.entries()
+    );
+    assert!(
+        epub_archive.entries()[1].name.ends_with("a_page2.png"),
+        "EPUB の2ページ目は spine 順で a_page2.png になるべき: {:?}",
+        epub_archive.entries()
+    );
+    drop(epub_archive);
+
+    let (app, mut vcx) = open_app_window(
+        cx,
+        &env,
+        PlatformHooks::headless_test(),
+        Some(env.manga_dir.clone()),
+    );
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let s = a.shelf_entity().read(cx);
+            !s.is_scanning() && s.total_book_count() == 3
+        })
+    }));
+
+    // 1. EPUB を開いて Single モードでページ送りし、エラーなしを確認
+    vcx.simulate_keystrokes("enter");
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let r = a.reader_entity().read(cx);
+            a.is_reader_active()
+                && a.current_book_path() == Some(&epub)
+                && !r.is_opening_book()
+                && r.total_pages() == 2
+        })
+    }));
+    assert!(
+        !app.read_with(&vcx, |a, _| a.last_toast_is_error()),
+        "EPUB 閲覧でエラートーストが出ないべき: {:?}",
+        app.read_with(&vcx, |a, _| a.last_toast_message().map(str::to_string))
+    );
+    vcx.simulate_keystrokes("v");
+    vcx.run_until_parked();
+    assert_eq!(
+        app.read_with(&vcx, |a, cx| a.reader_entity().read(cx).view_mode()),
+        ViewMode::Single
+    );
+    vcx.simulate_keystrokes("left");
+    vcx.run_until_parked();
+    assert_eq!(
+        app.read_with(&vcx, |a, cx| a.reader_entity().read(cx).current_spread_idx()),
+        1
+    );
+
+    // 2. 次の本（PDF）へ切り替えて 2 ページ読めることを確認
+    vcx.simulate_keystrokes("pagedown");
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let r = a.reader_entity().read(cx);
+            a.is_reader_active()
+                && a.current_book_path() == Some(&pdf)
+                && !r.is_opening_book()
+                && r.total_pages() == 2
+        })
+    }));
+    assert!(
+        !app.read_with(&vcx, |a, _| a.last_toast_is_error()),
+        "PDF 閲覧でエラートーストが出ないべき: {:?}",
+        app.read_with(&vcx, |a, _| a.last_toast_message().map(str::to_string))
+    );
+    vcx.simulate_keystrokes("left");
+    vcx.run_until_parked();
+    assert_eq!(
+        app.read_with(&vcx, |a, cx| a.reader_entity().read(cx).current_spread_idx()),
+        1
+    );
+
+    // 3. 次の本（うごイラ ZIP）へ切り替えてうごイラモードで開き、異常なく本棚へ復帰できることを確認
+    vcx.simulate_keystrokes("pagedown");
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            let r = a.reader_entity().read(cx);
+            a.is_reader_active()
+                && a.current_book_path() == Some(&ugoira)
+                && !r.is_opening_book()
+                && r.total_pages() == 3
+                && r.is_ugoira_active()
+        })
+    }));
+    assert!(
+        !app.read_with(&vcx, |a, _| a.last_toast_is_error()),
+        "非 ZIP / うごイラ閲覧でエラートーストが出ないべき: {:?}",
+        app.read_with(&vcx, |a, _| a.last_toast_message().map(str::to_string))
+    );
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!app.read_with(&vcx, |a, _| a.is_reader_active()));
+    assert!(vcx.simulate_close());
+}
+
+#[gpui::test]
+async fn reader_fullscreen_toggle_and_close_button_via_real_view(cx: &mut TestAppContext) {
+    let _locale = LocaleGuard::set(Locale::Ja);
+    let env = TestLibraryEnv::new();
+    let book = env.write_zip_book("[作者A] 全画面検証.zip", 2, 0);
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let close_calls_cb = Arc::clone(&close_calls);
+    let mut hooks = PlatformHooks::headless_test();
+    hooks.close_own_window = Arc::new(move || {
+        close_calls_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let (app, mut vcx) = open_app_window(cx, &env, hooks, Some(book));
+    assert!(wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+        app.read_with(cx, |a, cx| {
+            a.is_reader_active() && !a.reader_entity().read(cx).is_opening_book()
+        })
+    }));
+
+    hover_point(&mut vcx, 640.0, 8.0);
+    assert!(app.read_with(&vcx, |a, cx| a.reader_entity().read(cx).is_top_hud_visible()));
+    click_selector(&mut vcx, "hud-btn-fullscreen");
+
+    let is_fs = vcx.update(|window, _| window.is_fullscreen());
+    assert!(is_fs, "hud-btn-fullscreen クリックでウィンドウが全画面状態になるべき");
+
+    click_selector(&mut vcx, "win-ctrl-close-fullscreen");
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+    assert!(vcx.simulate_close());
 }

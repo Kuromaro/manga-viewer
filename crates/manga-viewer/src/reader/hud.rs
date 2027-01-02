@@ -1,6 +1,6 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use manga_core::{FrontMatterSpec, ImageDimension, PageSpread, ViewMode};
+use manga_core::ViewMode;
 
 use crate::i18n;
 use crate::ui::components::{kbd_hint, tooltip_view};
@@ -10,314 +10,22 @@ use crate::ui::titlebar::{
     render_fullscreen_close_control, render_window_controls, CONTROL_BTN_HEIGHT,
 };
 
+pub use super::layout_math::{
+    compute_dummy_blank_size, compute_narrow_right_page_frame, compute_paired_spread_sizes,
+    fit_size_in_half_stage, fit_size_in_stage, format_spread_current_page_text,
+    resolve_cover_menu_options, resolve_step_next_page_state, rtl_scrubber_target_page,
+    CoverMenuOption, NARROW_RIGHT_PAGE_RATIO_THRESHOLD,
+};
+
 const TOP_BAR_PAD_LEFT_PX: f32 = 14.0;
 const TOP_BAR_GAP_PX: f32 = 8.0;
 const TOP_BAR_BTN_HEIGHT_PX: f32 = 32.0;
-
-/// 見開き 2 枚表示時に右ページを細幅とみなす比率しきい値（`layoutUtils.ts` 準拠）
-pub const NARROW_RIGHT_PAGE_RATIO_THRESHOLD: f32 = 0.85;
 
 /// 下部アイランド HUD のボタン識別子（上向きツールチップ管理用）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudButtonId {
     StepNext,
     Settings,
-}
-
-/// 設定フライアウト内の表紙設定オプション
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoverMenuOption {
-    pub label: &'static str,
-    pub page_index: usize,
-    pub key_hint: Option<String>,
-}
-
-/// ステージ全体 (`stage_w × stage_h`) にアスペクト比維持で収まる描画サイズ `(width, height)` を算出する
-pub fn fit_size_in_stage(
-    nat_w: f32,
-    nat_h: f32,
-    stage_w: f32,
-    stage_h: f32,
-) -> Option<(f32, f32)> {
-    if nat_w <= 0.0 || nat_h <= 0.0 || stage_w <= 0.0 || stage_h <= 0.0 {
-        return None;
-    }
-    let scale = (stage_w / nat_w).min(stage_h / nat_h);
-    Some(((nat_w * scale).round(), (nat_h * scale).round()))
-}
-
-/// 見開き半面 (`stage_w / 2.0 × stage_h`) にアスペクト比維持で収まる描画サイズ `(width, height)` を算出する
-pub fn fit_size_in_half_stage(
-    nat_w: f32,
-    nat_h: f32,
-    stage_w: f32,
-    stage_h: f32,
-) -> Option<(f32, f32)> {
-    if nat_w <= 0.0 || nat_h <= 0.0 || stage_w <= 0.0 || stage_h <= 0.0 {
-        return None;
-    }
-    let half_w = stage_w / 2.0;
-    let scale = (half_w / nat_w).min(stage_h / nat_h);
-    Some(((nat_w * scale).round(), (nat_h * scale).round()))
-}
-
-/// 片側単独表示時の白紙ダミーページサイズを算出する（`layoutUtils.ts` `computeDummyBlankSize` 準拠）
-pub fn compute_dummy_blank_size(
-    spread: &PageSpread,
-    nat_w: f32,
-    nat_h: f32,
-    stage_w: f32,
-    stage_h: f32,
-    fallback_portrait: Option<ImageDimension>,
-) -> Option<(f32, f32)> {
-    let PageSpread::Spread {
-        right_page,
-        left_page,
-    } = spread
-    else {
-        return None;
-    };
-    let is_left_only = left_page.is_some() && right_page.is_none();
-    let is_right_only = right_page.is_some() && left_page.is_none();
-    if !is_left_only && !is_right_only {
-        return None;
-    }
-
-    let (mut eff_w, mut eff_h) = (nat_w, nat_h);
-    if eff_w <= 0.0 || eff_h <= 0.0 {
-        if let Some(fb) = fallback_portrait {
-            if fb.width > 0 && fb.height > 0 {
-                let mut fb_w = fb.width as f32;
-                let fb_h = fb.height as f32;
-                if fb_w > fb_h {
-                    fb_w /= 2.0;
-                }
-                eff_w = fb_w;
-                eff_h = fb_h;
-            }
-        }
-    }
-
-    fit_size_in_half_stage(eff_w, eff_h, stage_w, stage_h)
-}
-
-/// 見開き 2 枚表示時に、左右ページの高さ（上端・下端）を揃えてステージに収める描画サイズを算出する。
-/// 戻り値は `((left_w, common_h), (right_w, common_h))`。
-pub fn compute_paired_spread_sizes(
-    left_dim: ImageDimension,
-    right_dim: ImageDimension,
-    stage_w: f32,
-    stage_h: f32,
-) -> Option<((f32, f32), (f32, f32))> {
-    if left_dim.width == 0
-        || left_dim.height == 0
-        || right_dim.width == 0
-        || right_dim.height == 0
-        || stage_w <= 0.0
-        || stage_h <= 0.0
-    {
-        return None;
-    }
-    let a_l = left_dim.width as f32 / left_dim.height as f32;
-    let a_r = right_dim.width as f32 / right_dim.height as f32;
-    let aspect_sum = a_l + a_r;
-    if !aspect_sum.is_finite() || aspect_sum <= 0.0 {
-        return None;
-    }
-    let mut h = stage_h.min(stage_w / aspect_sum).floor().max(1.0);
-    let mut lw = (h * a_l).floor().max(1.0);
-    let mut rw = (h * a_r).floor().max(1.0);
-    while lw + rw > stage_w && h > 1.0 {
-        let next_h = (h - 1.0).max(1.0);
-        if next_h == h {
-            break;
-        }
-        h = next_h;
-        lw = (h * a_l).floor().max(1.0);
-        rw = (h * a_r).floor().max(1.0);
-    }
-    Some(((lw, h), (rw, h)))
-}
-
-/// 見開き 2 枚表示時に右ページが左ページ幅の 85% 以下の細幅である場合、
-/// 左ページの描画サイズに合わせた白地枠サイズを算出する（`layoutUtils.ts` `computeNarrowRightPageFrame` 準拠）
-pub fn compute_narrow_right_page_frame(
-    spread: &PageSpread,
-    left_dim: Option<ImageDimension>,
-    right_dim: Option<ImageDimension>,
-    stage_w: f32,
-    stage_h: f32,
-) -> Option<(f32, f32)> {
-    let PageSpread::Spread {
-        right_page: Some(_),
-        left_page: Some(_),
-    } = spread
-    else {
-        return None;
-    };
-    let (l, r) = (left_dim?, right_dim?);
-    if l.width == 0 || l.height == 0 || r.width == 0 || r.height == 0 {
-        return None;
-    }
-    let left_aspect = l.width as f32 / l.height as f32;
-    let right_aspect = r.width as f32 / r.height as f32;
-    if right_aspect > left_aspect * NARROW_RIGHT_PAGE_RATIO_THRESHOLD {
-        return None;
-    }
-    fit_size_in_half_stage(l.width as f32, l.height as f32, stage_w, stage_h)
-}
-
-/// 現在のスプレッド状態に応じた表紙設定メニュー項目を解決する（`layoutUtils.ts` `resolveCoverMenuOptions` 準拠）
-pub fn resolve_cover_menu_options(
-    spread: Option<&PageSpread>,
-    fallback_page_index: usize,
-    cover_key_hint: Option<String>,
-) -> Vec<CoverMenuOption> {
-    let s = i18n::t();
-    let Some(spread) = spread else {
-        return vec![CoverMenuOption {
-            label: s.reader_set_cover_current,
-            page_index: fallback_page_index,
-            key_hint: cover_key_hint,
-        }];
-    };
-
-    match *spread {
-        PageSpread::Spread {
-            right_page: Some(rp),
-            left_page: Some(lp),
-        } => vec![
-            CoverMenuOption {
-                label: s.reader_set_cover_right,
-                page_index: rp,
-                key_hint: cover_key_hint,
-            },
-            CoverMenuOption {
-                label: s.reader_set_cover_left,
-                page_index: lp,
-                key_hint: None,
-            },
-        ],
-        PageSpread::Spread {
-            right_page: Some(rp),
-            left_page: None,
-        } => vec![CoverMenuOption {
-            label: s.reader_set_cover_current,
-            page_index: rp,
-            key_hint: cover_key_hint,
-        }],
-        PageSpread::Spread {
-            right_page: None,
-            left_page: Some(lp),
-        } => vec![CoverMenuOption {
-            label: s.reader_set_cover_current,
-            page_index: lp,
-            key_hint: cover_key_hint,
-        }],
-        PageSpread::Single { page_index } => vec![CoverMenuOption {
-            label: s.reader_set_cover_current,
-            page_index,
-            key_hint: cover_key_hint,
-        }],
-        PageSpread::Spread {
-            right_page: None,
-            left_page: None,
-        } => vec![CoverMenuOption {
-            label: s.reader_set_cover_current,
-            page_index: fallback_page_index,
-            key_hint: cover_key_hint,
-        }],
-    }
-}
-
-/// スプレッドの現在ページ表記を生成する（日本の漫画見開きは `左-右` 順：`ReaderView.svelte` L535 準拠）
-pub fn format_spread_current_page_text(spread: Option<&PageSpread>) -> String {
-    match spread {
-        Some(PageSpread::Single { page_index }) => format!("{}", page_index + 1),
-        Some(PageSpread::Spread {
-            right_page: Some(rp),
-            left_page: Some(lp),
-        }) => format!("{}-{}", lp + 1, rp + 1),
-        Some(PageSpread::Spread {
-            left_page: Some(lp),
-            right_page: None,
-        }) => format!("{}", lp + 1),
-        Some(PageSpread::Spread {
-            right_page: Some(rp),
-            left_page: None,
-        }) => format!("{}", rp + 1),
-        _ => "1".to_string(),
-    }
-}
-
-/// RTL シークバー（右端＝先頭 0、左端＝末尾 total-1）のクリック比率から対象ページインデックスを算出する
-pub fn rtl_scrubber_target_page(rel_x_0_to_1: f32, total_pages: usize) -> usize {
-    if total_pages <= 1 {
-        return 0;
-    }
-    let rtl_progress = (1.0 - rel_x_0_to_1).clamp(0.0, 1.0);
-    let max_idx = total_pages - 1;
-    ((rtl_progress * max_idx as f32).round() as usize).min(max_idx)
-}
-
-/// 「1ページ進む」実行時の次基準ページと `FrontMatterSpec` を算出する（`layoutUtils.ts` `resolveStepNextPageState` 準拠）
-pub fn resolve_step_next_page_state(
-    current_spread: Option<&PageSpread>,
-    total_pages: usize,
-    view_mode: ViewMode,
-    front_matter: Option<FrontMatterSpec>,
-) -> Option<(usize, FrontMatterSpec, bool)> {
-    let spread = current_spread?;
-    if total_pages == 0 {
-        return None;
-    }
-    let fm = front_matter.unwrap_or(FrontMatterSpec {
-        body_start: 2,
-        pair_prev_with_body: true,
-    });
-    let current_first = match *spread {
-        PageSpread::Single { page_index } => page_index,
-        PageSpread::Spread {
-            right_page,
-            left_page,
-        } => right_page.or(left_page).unwrap_or(0),
-    };
-    if current_first + 1 >= total_pages {
-        return None;
-    }
-
-    if view_mode == ViewMode::Single || matches!(spread, PageSpread::Single { .. }) {
-        return Some((current_first + 1, fm, false));
-    }
-
-    if let PageSpread::Spread {
-        right_page: None,
-        left_page: Some(lp),
-    } = *spread
-    {
-        if lp == fm.body_start && !fm.pair_prev_with_body {
-            let next_fm = FrontMatterSpec {
-                body_start: fm.body_start + 1,
-                pair_prev_with_body: true,
-            };
-            return Some((fm.body_start, next_fm, true));
-        }
-    }
-
-    let next_fm = if fm.pair_prev_with_body {
-        FrontMatterSpec {
-            body_start: fm.body_start.saturating_sub(1).max(1),
-            pair_prev_with_body: false,
-        }
-    } else {
-        FrontMatterSpec {
-            body_start: fm.body_start + 1,
-            pair_prev_with_body: true,
-        }
-    };
-    let changed = next_fm.body_start != fm.body_start
-        || next_fm.pair_prev_with_body != fm.pair_prev_with_body;
-    Some((current_first + 1, next_fm, changed))
 }
 
 /// 上部ガラス調バーの表示パラメータ
@@ -447,6 +155,7 @@ pub fn render_top_bar(
                 .child(
                     div()
                         .id("hud-btn-fullscreen")
+                        .debug_selector(|| "hud-btn-fullscreen".to_string())
                         .w(px(TOP_BAR_BTN_HEIGHT_PX))
                         .h(px(TOP_BAR_BTN_HEIGHT_PX))
                         .flex_shrink_0()

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,11 +9,14 @@ use crate::image_util::{
     compute_downscale_target, decode_bytes_to_rgba8_fitted, probe_image_dimensions, VisualFrame,
 };
 use crate::media::gpu_ring::{resolve_media_target_box, Rgba8FrameUploader};
+use crate::media::playback_control::{
+    pace_wait, PlayerControl, MAX_MEDIA_FRAMES, MEDIA_CACHE_MAX_BYTES, MEDIA_DEFAULT_DOWNSCALE_SIDE,
+};
 use crate::ui::image_cache::TextureGcQueue;
 
-const MAX_UGOIRA_FRAMES: usize = 2_000;
+const MAX_UGOIRA_FRAMES: usize = MAX_MEDIA_FRAMES;
 /// CPU 側 2 モード切替閾値およびストリーミング先読みバイト上限（96 MiB、`animated_player.rs` と統一）。
-const UGOIRA_CACHE_MAX_BYTES: u64 = 96 * 1024 * 1024;
+const UGOIRA_CACHE_MAX_BYTES: u64 = MEDIA_CACHE_MAX_BYTES;
 /// 未キャッシュのソリッド 7z で縮小フォールバック安全弁が発動する際の総予算上限（256 MiB）。
 const UGOIRA_SOLID_FALLBACK_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// ストリーミングモード時の先読み最大フレーム数。
@@ -21,7 +24,7 @@ const UGOIRA_STREAM_LOOKAHEAD: usize = 12;
 /// 動画プレイヤー（`wmf_player.rs`）と揃えた GPU 共有リングバッファは `media::gpu_ring::Rgba8FrameUploader` を利用する。
 /// CPU フォールバック経路および `target_box` 未指定時の安全解像度上限（長辺）。
 /// GPU 共有リング経路では動画（`wmf_player.rs`）と同様に物理表示サイズをそのまま利用する。
-const UGOIRA_DOWNSCALE_SIDE: u32 = 1920;
+const UGOIRA_DOWNSCALE_SIDE: u32 = MEDIA_DEFAULT_DOWNSCALE_SIDE;
 
 /// うごイラプレイヤーから UI へ通知されるイベント
 pub enum UgoiraEvent {
@@ -127,92 +130,6 @@ impl DecodedRgbaFrame {
     }
 }
 
-struct ControlState {
-    cancelled: bool,
-    paused: bool,
-}
-
-struct PlayerControl {
-    cancelled: AtomicBool,
-    paused: AtomicBool,
-    state: Mutex<ControlState>,
-    wake_cv: Condvar,
-}
-
-impl PlayerControl {
-    fn new() -> Self {
-        Self {
-            cancelled: AtomicBool::new(false),
-            paused: AtomicBool::new(false),
-            state: Mutex::new(ControlState {
-                cancelled: false,
-                paused: false,
-            }),
-            wake_cv: Condvar::new(),
-        }
-    }
-
-    #[inline]
-    fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Acquire)
-    }
-
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        if let Ok(mut state) = self.state.lock() {
-            state.cancelled = true;
-            self.wake_cv.notify_all();
-        }
-    }
-
-    fn set_paused(&self, paused: bool) {
-        if self.paused.swap(paused, Ordering::AcqRel) != paused {
-            if let Ok(mut state) = self.state.lock() {
-                state.paused = paused;
-                if !paused {
-                    self.wake_cv.notify_all();
-                }
-            }
-        }
-    }
-
-    fn wait_interruptible(&self, duration: Duration) -> bool {
-        if self.is_cancelled() {
-            return false;
-        }
-        if duration.is_zero() {
-            return true;
-        }
-        let Ok(guard) = self.state.lock() else {
-            return !self.is_cancelled();
-        };
-        let (guard, _) = self
-            .wake_cv
-            .wait_timeout_while(guard, duration, |s| !s.cancelled)
-            .unwrap_or_else(|e| e.into_inner());
-        !guard.cancelled
-    }
-
-    fn wait_while_paused(&self) -> bool {
-        if !self.is_paused() {
-            return !self.is_cancelled();
-        }
-        let Ok(guard) = self.state.lock() else {
-            return !self.is_cancelled();
-        };
-        let guard = self
-            .wake_cv
-            .wait_while(guard, |s| s.paused && !s.cancelled)
-            .unwrap_or_else(|e| e.into_inner());
-        !guard.cancelled
-    }
-}
-
 struct FrameUploader(Rgba8FrameUploader);
 
 impl FrameUploader {
@@ -243,15 +160,23 @@ struct FullCacheState {
     workers_done: bool,
 }
 
+const MAX_UGOIRA_FRAME_DELAY_MS: u64 = 60_000;
+
 struct StreamWindowState {
     head_idx: usize,
     pages: HashMap<usize, Arc<DecodedRgbaFrame>>,
-    in_flight: HashSet<usize>,
+    in_flight: HashMap<usize, u64>,
     total_bytes: u64,
     error: Option<String>,
 }
 
 impl StreamWindowState {
+    fn in_flight_bytes(&self) -> u64 {
+        self.in_flight
+            .values()
+            .fold(0u64, |acc, &b| acc.saturating_add(b))
+    }
+
     fn evict_outside_window(&mut self, lookahead: usize, frames: &[UgoiraFrame]) {
         if frames.is_empty() {
             self.pages.clear();
@@ -281,6 +206,7 @@ impl StreamWindowState {
         lookahead: usize,
         frames: &[UgoiraFrame],
         budget_bytes: u64,
+        est_frame_bytes: u64,
     ) -> Option<usize> {
         let len = frames.len();
         if len == 0 {
@@ -290,31 +216,19 @@ impl StreamWindowState {
         for off in 0..span {
             let idx = (self.head_idx + off) % len;
             let page_idx = frames[idx].page_index;
-            if self.pages.contains_key(&page_idx) || self.in_flight.contains(&page_idx) {
+            if self.pages.contains_key(&page_idx) || self.in_flight.contains_key(&page_idx) {
                 continue;
             }
             // 先頭フレーム（必須の 1 枚）だけは予算チェックをバイパスしてデッドロックを防ぐ
-            if off > 0 && self.total_bytes >= budget_bytes {
+            let projected_bytes = self.total_bytes.saturating_add(self.in_flight_bytes());
+            if off > 0 && projected_bytes >= budget_bytes {
                 return None;
             }
-            self.in_flight.insert(page_idx);
+            self.in_flight.insert(page_idx, est_frame_bytes);
             return Some(page_idx);
         }
         None
     }
-}
-
-fn pace_wait(control: &PlayerControl, last_present: Option<Instant>, prev_delay: Duration) -> bool {
-    if !control.wait_while_paused() {
-        return false;
-    }
-    if let Some(last) = last_present {
-        let elapsed = last.elapsed();
-        if elapsed < prev_delay && !control.wait_interruptible(prev_delay - elapsed) {
-            return false;
-        }
-    }
-    control.wait_while_paused()
 }
 
 struct PlaybackContext<'a> {
@@ -589,7 +503,7 @@ fn run_streaming_mode(
         Mutex::new(StreamWindowState {
             head_idx: 0,
             pages: initial_pages,
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             total_bytes: first_bytes,
             error: None,
         }),
@@ -649,9 +563,12 @@ fn run_streaming_mode(
                         if st.error.is_some() {
                             return;
                         }
-                        if let Some(p) =
-                            st.next_page_to_decode(lookahead, frames_ref, UGOIRA_CACHE_MAX_BYTES)
-                        {
+                        if let Some(p) = st.next_page_to_decode(
+                            lookahead,
+                            frames_ref,
+                            UGOIRA_CACHE_MAX_BYTES,
+                            first_bytes,
+                        ) {
                             break Some(p);
                         }
                         if control_ref.is_paused() {
@@ -855,7 +772,8 @@ impl UgoiraPlayer {
         let resize_info = Arc::new(Mutex::new(None));
         let resize_info_bg = Arc::clone(&resize_info);
 
-        let _ = std::thread::Builder::new()
+        let tx_err = tx.clone();
+        if let Err(e) = std::thread::Builder::new()
             .name("ugoira-player".to_string())
             .spawn(move || {
                 if meta.frames.is_empty() {
@@ -980,7 +898,7 @@ impl UgoiraPlayer {
                 let delays: Vec<Duration> = meta
                     .frames
                     .iter()
-                    .map(|f| Duration::from_millis(f.delay.max(10)))
+                    .map(|f| Duration::from_millis(f.delay.clamp(10, MAX_UGOIRA_FRAME_DELAY_MS)))
                     .collect();
 
                 let ctx = PlaybackContext {
@@ -1001,7 +919,13 @@ impl UgoiraPlayer {
                         run_streaming_mode(ctx, lookahead, &mut uploader);
                     }
                 }
+            })
+        {
+            let _ = tx_err.send(UgoiraEvent::Error {
+                generation,
+                message: format!("うごイラワーカースレッドの起動に失敗しました: {e}"),
             });
+        }
 
         Self {
             control,
@@ -1154,7 +1078,7 @@ impl UgoiraPlayerState {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use manga_core::UgoiraFrame;
@@ -1344,7 +1268,7 @@ mod tests {
         let mut st = StreamWindowState {
             head_idx: 0,
             pages: HashMap::new(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             total_bytes: 0,
             error: None,
         };
@@ -1353,7 +1277,14 @@ mod tests {
         st.total_bytes = 128;
 
         // 予算 128 bytes なので先読みは止まる
-        assert_eq!(st.next_page_to_decode(3, &frames, 128), None);
+        assert_eq!(st.next_page_to_decode(3, &frames, 128, 64), None);
+
+        // in_flight 分も含めて予算超過なら先読みを止める
+        st.pages.remove(&1);
+        st.total_bytes = 64;
+        st.in_flight.insert(1, 64);
+        assert_eq!(st.next_page_to_decode(3, &frames, 128, 64), None);
+        st.in_flight.remove(&1);
 
         // head_idx が 2 に進むと 0, 1 が即座に解放され bytes が 0 に戻る
         st.head_idx = 2;
@@ -1362,7 +1293,7 @@ mod tests {
         assert_eq!(st.total_bytes, 0);
 
         // head_idx 自身の必須フレームが先頭で取得される
-        assert_eq!(st.next_page_to_decode(3, &frames, 64), Some(2));
+        assert_eq!(st.next_page_to_decode(3, &frames, 64, 64), Some(2));
     }
 
     #[test]
@@ -1479,5 +1410,6 @@ mod tests {
             "ストリーミングモードで 2 周目以降も再生すべき: received={received:?}"
         );
         assert_eq!(&received[..4], &[0, 1, 2, 3]);
+        assert_eq!(&received[4..7], &[0, 1, 2]);
     }
 }

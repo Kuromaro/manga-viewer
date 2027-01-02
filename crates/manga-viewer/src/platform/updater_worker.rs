@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use manga_core::{
-    apply_portable_files_with_rollback, compute_file_sha256, extract_portable_zip_safe,
-    parse_sha256sums, UpdateChannelKind, UpdateManifest, MAX_CHECKSUMS_BYTES,
-    MAX_UPDATE_ASSET_BYTES,
+    apply_portable_files_with_rollback, compute_sha256_from_reader,
+    extract_portable_zip_safe_from_reader, parse_sha256sums, UpdateChannelKind, UpdateManifest,
+    MAX_CHECKSUMS_BYTES, MAX_UPDATE_ASSET_BYTES,
 };
 
 use super::updater::CURRENT_APP_VERSION;
@@ -224,9 +224,18 @@ pub(super) fn run_update_sequence(
         return;
     }
 
-    // 4. SHA-256 検証
+    // 4. SHA-256 検証（TOCTOU 対策: 書き込み/削除共有を禁止した単一ハンドルを保持したまま検証・適用）
     emit(WorkerEvent::Verifying);
-    let actual_hash = match compute_file_sha256(&asset_path) {
+    let mut asset_file = match open_read_exclusive_for_update(&asset_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = format!("Failed to lock downloaded file for verification: {e}");
+            write_error_log(&manifest.work_dir, &msg);
+            emit(WorkerEvent::Failed(msg));
+            return;
+        }
+    };
+    let actual_hash = match compute_sha256_from_reader(&mut asset_file) {
         Ok(h) => h,
         Err(e) => {
             let msg = format!("Failed to compute SHA-256: {e}");
@@ -236,6 +245,7 @@ pub(super) fn run_update_sequence(
         }
     };
     if actual_hash != expected_hash {
+        drop(asset_file);
         let _ = fs::remove_file(&asset_path);
         let msg = "SHA-256 verification failed. Downloaded file was discarded.".to_string();
         write_error_log(&manifest.work_dir, &msg);
@@ -243,11 +253,15 @@ pub(super) fn run_update_sequence(
         return;
     }
 
-    // 5. 更新適用
+    // 5. 更新適用（ポータブル版は同一ハンドルから展開、インストーラー版はハンドル保持したまま起動・終了待機）
     emit(WorkerEvent::Applying);
     let apply_res: Result<(), String> = match manifest.channel {
-        UpdateChannelKind::Installer => apply_installer_silent(&asset_path),
-        UpdateChannelKind::Portable => apply_portable_package(&asset_path, manifest),
+        UpdateChannelKind::Installer => {
+            let res = apply_installer_silent(&asset_path);
+            drop(asset_file);
+            res
+        }
+        UpdateChannelKind::Portable => apply_portable_package_from_file(asset_file, manifest),
     };
     if let Err(err) = apply_res {
         write_error_log(&manifest.work_dir, &err);
@@ -268,7 +282,6 @@ pub(super) fn run_update_sequence(
 #[cfg(windows)]
 fn apply_installer_silent(setup_exe: &Path) -> Result<(), String> {
     use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
 
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
@@ -276,9 +289,7 @@ fn apply_installer_silent(setup_exe: &Path) -> Result<(), String> {
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    fn to_wide_null(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(std::iter::once(0)).collect()
-    }
+    use crate::platform::windows::to_wide_null;
 
     let verb = to_wide_null(OsStr::new("open"));
     let file = to_wide_null(setup_exe.as_os_str());
@@ -324,13 +335,140 @@ fn apply_installer_silent(_setup_exe: &Path) -> Result<(), String> {
     Err("Installer execution is only supported on Windows".to_string())
 }
 
-fn apply_portable_package(zip_path: &Path, manifest: &UpdateManifest) -> Result<(), String> {
+fn open_read_exclusive_for_update(path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ のみ許可し、検証〜実行/展開中の書き込み・差し替え・削除を禁止する
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(path)
+    }
+}
+
+fn apply_portable_package_from_file(
+    mut zip_file: fs::File,
+    manifest: &UpdateManifest,
+) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    zip_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Failed to rewind verified update zip: {e}"))?;
     let install_dir = manifest
         .target_exe
         .parent()
         .ok_or_else(|| "Target executable parent directory not found".to_string())?;
     let stage_dir = manifest.work_dir.join("staged");
-    extract_portable_zip_safe(zip_path, &stage_dir)?;
+    extract_portable_zip_safe_from_reader(zip_file, &stage_dir)?;
     apply_portable_files_with_rollback(&stage_dir, install_dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn open_read_exclusive_for_update_blocks_write_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("pkg.zip");
+        fs::write(&file_path, b"payload").unwrap();
+
+        let _held = open_read_exclusive_for_update(&file_path).unwrap();
+        #[cfg(windows)]
+        {
+            let write_attempt = fs::OpenOptions::new().write(true).open(&file_path);
+            assert!(
+                write_attempt.is_err(),
+                "FILE_SHARE_READ 保持中は書き込みオープンが拒否されるべき"
+            );
+        }
+        let read_attempt = fs::File::open(&file_path);
+        assert!(read_attempt.is_ok(), "共有読み取りは許可されるべき");
+    }
+
+    #[test]
+    fn apply_portable_package_from_file_extracts_and_rejects_missing_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_dir = dir.path().join("install");
+        fs::create_dir_all(&install_dir).unwrap();
+        let target_exe = install_dir.join("manga-viewer.exe");
+        let work_dir = dir.path().join("work");
+
+        let make_manifest = || UpdateManifest {
+            version: "9.9.9".to_string(),
+            tag_name: "v9.9.9".to_string(),
+            channel: UpdateChannelKind::Portable,
+            asset_name: "manga-viewer-v9.9.9-windows-x64.zip".to_string(),
+            asset_url: "https://github.com/Kuromaro/manga-viewer/releases/download/v9.9.9/manga-viewer-v9.9.9-windows-x64.zip".to_string(),
+            asset_size: 100,
+            checksums_url: "https://github.com/Kuromaro/manga-viewer/releases/download/v9.9.9/SHA256SUMS.txt".to_string(),
+            html_url: "https://github.com/Kuromaro/manga-viewer/releases/tag/v9.9.9".to_string(),
+            target_exe: target_exe.clone(),
+            parent_pid: 0,
+            work_dir: work_dir.clone(),
+            is_dark: true,
+            locale_ja: true,
+        };
+
+        // 正常 ZIP
+        let ok_zip_path = dir.path().join("ok.zip");
+        {
+            let mut zw = zip::ZipWriter::new(fs::File::create(&ok_zip_path).unwrap());
+            zw.start_file("manga-viewer.exe", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"NEW_EXE").unwrap();
+            zw.finish().unwrap();
+        }
+        let ok_file = open_read_exclusive_for_update(&ok_zip_path).unwrap();
+        apply_portable_package_from_file(ok_file, &make_manifest()).unwrap();
+        assert_eq!(fs::read(&target_exe).unwrap(), b"NEW_EXE");
+
+        // manga-viewer.exe 欠落 ZIP
+        let bad_zip_path = dir.path().join("bad.zip");
+        {
+            let mut zw = zip::ZipWriter::new(fs::File::create(&bad_zip_path).unwrap());
+            zw.start_file("README.md", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"NO_EXE").unwrap();
+            zw.finish().unwrap();
+        }
+        let bad_file = open_read_exclusive_for_update(&bad_zip_path).unwrap();
+        let err = apply_portable_package_from_file(bad_file, &make_manifest()).unwrap_err();
+        assert!(err.contains("does not contain manga-viewer.exe"), "got: {err}");
+    }
+
+    #[test]
+    fn run_update_sequence_rejects_invalid_manifest_and_writes_error_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = UpdateManifest {
+            version: "not-a-semver".to_string(),
+            tag_name: "v1.0.0".to_string(),
+            channel: UpdateChannelKind::Portable,
+            asset_name: "a.zip".to_string(),
+            asset_url: "http://evil.example/a.zip".to_string(),
+            asset_size: 0,
+            checksums_url: "http://evil.example/SHA256SUMS.txt".to_string(),
+            html_url: "http://evil.example".to_string(),
+            target_exe: dir.path().join("manga-viewer.exe"),
+            parent_pid: 0,
+            work_dir: dir.path().join("work"),
+            is_dark: true,
+            locale_ja: true,
+        };
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = flume::bounded(4);
+        run_update_sequence(&manifest, &cancel, &tx);
+        let ev = rx.try_recv().unwrap();
+        assert!(matches!(ev, WorkerEvent::Failed(_)));
+        assert!(manifest.work_dir.join("update-error.log").is_file());
+    }
 }
